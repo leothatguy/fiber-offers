@@ -163,6 +163,59 @@ test("credentials that do not check out are looked up a limited number of times"
   });
 });
 
+test("junk from an address does not shut out the good keys and sessions it shares that address with", async () => {
+  const store = new InMemoryOfferStore();
+  await withResolver({ store }, async ({ baseUrl }) => {
+    const backend = await makeKey(baseUrl, "manage");
+    assert.equal((await send(baseUrl, "GET", "/offers", undefined, bearer(backend.token))).status, 200);
+
+    // Someone else behind the same address sends junk until it is blocked.
+    for (let index = 0; index < 25; index += 1) {
+      await send(baseUrl, "GET", "/health", undefined, bearer(`fok_${"b".repeat(15)}${"cdefghijklmnopqrstuvwxyz2"[index]}_${"y".repeat(43)}`));
+    }
+    const unknown = `fok_${"c".repeat(16)}_${"z".repeat(43)}`;
+    assert.equal((await send(baseUrl, "GET", "/offers", undefined, bearer(unknown))).status, 429);
+
+    // The key seen working is still served, and still checked: revoking it
+    // stops it at once.
+    assert.equal((await send(baseUrl, "GET", "/offers", undefined, bearer(backend.token))).status, 200);
+    // So is a session opened now, on this resolver.
+    const cookie = await signIn(baseUrl, backend.token);
+    assert.equal((await send(baseUrl, "GET", "/offers", undefined, { cookie })).status, 200);
+    await send(baseUrl, "DELETE", `/operator/keys/${backend.id}`, undefined, root());
+    assert.equal((await send(baseUrl, "GET", "/offers", undefined, bearer(backend.token))).status, 401);
+    assert.equal((await send(baseUrl, "GET", "/offers", undefined, { cookie })).status, 401);
+  });
+});
+
+test("an ended session's cookie is cleared, and repeating it costs one lookup", async () => {
+  const store = new InMemoryOfferStore();
+  let lookups = 0;
+  const getOperatorSession = store.getOperatorSession.bind(store);
+  store.getOperatorSession = async (id) => {
+    lookups += 1;
+    return getOperatorSession(id);
+  };
+  await withResolver({ store }, async ({ baseUrl, offerId }) => {
+    const cookie = await signIn(baseUrl, (await makeKey(baseUrl, "read")).token);
+    await fetch(`${baseUrl}/operator/sessions`, { method: "DELETE", headers: { ...root() } });
+    lookups = 0;
+
+    // A tab left open keeps polling a public read with the dead cookie.
+    const first = await fetch(`${baseUrl}/offers/${offerId}`, { headers: { cookie } });
+    assert.equal(first.status, 200);
+    assert.match(first.headers.get("set-cookie"), /^fiber_offers_operator=; .*Max-Age=0/);
+    for (let index = 0; index < 30; index += 1) {
+      assert.equal((await fetch(`${baseUrl}/offers/${offerId}`, { headers: { cookie } })).status, 200);
+    }
+    assert.equal(lookups, 1);
+    // It never counted as more than one failure, so a key never seen before
+    // from this address is still looked up and served.
+    const fresh = await makeKey(baseUrl, "read");
+    assert.equal((await send(baseUrl, "GET", "/offers", undefined, bearer(fresh.token))).status, 200);
+  });
+});
+
 test("a credential the store cannot check grants nothing", async () => {
   const store = new InMemoryOfferStore();
   await withResolver({ store }, async ({ baseUrl }) => {

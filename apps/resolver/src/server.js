@@ -33,6 +33,7 @@ import {
   TERMINAL_RESOLUTION_STATUSES
 } from "./resolution-rules.js";
 import {
+  CredentialMemory,
   ENV_KEY_ID,
   ENV_KEY_NAME,
   envKeyFingerprint,
@@ -181,8 +182,10 @@ export function createServer(options = {}) {
     ),
     enforceNodeOwnership: options.enforceNodeOwnership ?? invoiceAdapter.mode === "fiber-rpc",
     invoiceLocks: new Map(),
-    // Client address -> until when its credentials are not looked up.
-    authFailureBlocks: new Map()
+    // Client address -> until when credentials it has not shown to be good
+    // are not looked up.
+    authFailureBlocks: new Map(),
+    credentialMemory: new CredentialMemory()
   };
   const backgroundWorkers = createBackgroundWorkers(context, {
     ...backgroundWorkerOptionsFromEnv(process.env),
@@ -615,6 +618,9 @@ async function handleRequest(request, response, context) {
   }
 
   const { route: selected, params } = matched;
+  if (sessionCookieOf(request) && (await operatorOf(request, context)).stale_cookie) {
+    response.setHeader("set-cookie", sessionCookieHeader("", 0, isSecureRequest(request)));
+  }
   const operator = selected.access === "public" ? undefined : await requireScope(request, context, selected.access);
   if (selected.rateLimit?.reads) {
     // A read is limited loosely, and not at all for the operator, whose
@@ -697,6 +703,7 @@ async function loginOperator({ request, response, context }) {
     secret_hash: session.secret_hash,
     expires_at: new Date(Date.now() + ttl * 1000).toISOString()
   });
+  context.credentialMemory.rememberValid(CredentialMemory.fingerprint("session", session.value));
   logOperatorAction(context, request, operator, "session.opened", { session_id: session.id });
   response.writeHead(204, {
     "cache-control": "no-store",
@@ -792,13 +799,13 @@ async function disableOffer({ request, response, context, params, origin }) {
     reason: body.reason || undefined
   });
   const username = await context.store.getUsernameForOffer(params.offerId);
-  sendJson(response, 200, offerResponse(entry, origin, username, { operator: true }));
+  sendJson(response, 200, offerResponse(entry, origin, username, { operator: await isOperator(request, context) }));
 }
 
-async function enableOffer({ response, context, params, origin }) {
+async function enableOffer({ request, response, context, params, origin }) {
   const entry = await context.store.enableOffer(params.offerId);
   const username = await context.store.getUsernameForOffer(params.offerId);
-  sendJson(response, 200, offerResponse(entry, origin, username, { operator: true }));
+  sendJson(response, 200, offerResponse(entry, origin, username, { operator: await isOperator(request, context) }));
 }
 
 // The demo page points its sample webhook here. Entries are trimmed to what
@@ -880,7 +887,7 @@ async function registerOffer({ request, response, context, origin }) {
     ownership
   });
 
-  sendJson(response, 201, offerResponse(entry, origin, body.username, { operator: true }));
+  sendJson(response, 201, offerResponse(entry, origin, body.username, { operator: await isOperator(request, context) }));
 }
 
 async function bindFiberAddress({ request, response, context, origin }) {
@@ -1006,7 +1013,7 @@ async function createDemoOffer(body, origin, context) {
   const entry = await context.store.upsertOffer(offer, encodedOffer, { username, ownership });
 
   return {
-    ...offerResponse(entry, origin, username, { operator: true }),
+    ...offerResponse(entry, origin, username),
     public_key_pem: keys.publicKeyPem,
     offer_private_key_pem: keys.privateKeyPem
   };
@@ -2710,12 +2717,27 @@ async function identifyOperator(request, context) {
   if (typeof key === "string" && key !== "") {
     // The root key is compared in memory, so it works with the store down.
     if (safeSecretEqual(key, context.apiKey)) return envKeyIdentity("key");
-    return lookUpCredential(request, context, anonymous, () => identifyKey(context, key));
+    return lookUpCredential(request, context, anonymous, CredentialMemory.fingerprint("key", key), () => identifyKey(context, key));
   }
 
-  const cookie = parseCookies(request.headers.cookie)[sessionCookieName(isSecureRequest(request))];
-  if (cookie) return lookUpCredential(request, context, anonymous, () => identifySession(context, cookie));
+  const cookie = sessionCookieOf(request);
+  if (cookie) {
+    const identity = await lookUpCredential(
+      request,
+      context,
+      anonymous,
+      CredentialMemory.fingerprint("session", cookie),
+      () => identifySession(context, cookie)
+    );
+    // A session that has ended is cleared from the browser, so it stops
+    // sending a cookie that can only fail.
+    return identity.invalid && !identity.unavailable && !identity.blocked ? { ...identity, stale_cookie: true } : identity;
+  }
   return anonymous;
+}
+
+function sessionCookieOf(request) {
+  return parseCookies(request.headers.cookie)[sessionCookieName(isSecureRequest(request))] || undefined;
 }
 
 function envKeyIdentity(via) {
@@ -2757,13 +2779,21 @@ async function identifySession(context, value) {
   };
 }
 
-// Checks a presented credential. A client that keeps presenting bad ones is
-// not looked up again until its window ends, and a store that cannot answer
-// grants nothing.
-async function lookUpCredential(request, context, anonymous, identify) {
+// Checks a presented credential against the store.
+//  - A credential that already failed is refused at once, and not counted again.
+//  - A client address that has presented too many new bad credentials gets no
+//    more lookups until its window ends, except for credentials this resolver
+//    has seen work. Those are still checked, so a revocation applies at once.
+//  - A store that cannot answer grants nothing.
+async function lookUpCredential(request, context, anonymous, fingerprint, identify) {
+  const memory = context.credentialMemory;
+  const now = Date.now();
+  if (memory.hasFailed(fingerprint, now)) return { ...anonymous, invalid: true };
   const address = clientAddressOf(request);
   const blockedUntil = context.authFailureBlocks.get(address);
-  if (blockedUntil > Date.now()) return { ...anonymous, invalid: true, blocked: true, retry_at: blockedUntil };
+  if (blockedUntil > now && !memory.wasValid(fingerprint, now)) {
+    return { ...anonymous, invalid: true, blocked: true, retry_at: blockedUntil };
+  }
   let identity;
   try {
     identity = await identify();
@@ -2771,7 +2801,11 @@ async function lookUpCredential(request, context, anonymous, identify) {
     context.logger.error?.(error);
     return { ...anonymous, invalid: true, unavailable: true };
   }
-  if (identity) return identity;
+  if (identity) {
+    memory.rememberValid(fingerprint);
+    return identity;
+  }
+  memory.rememberFailure(fingerprint);
   await noteAuthFailure(context, address);
   return { ...anonymous, invalid: true };
 }

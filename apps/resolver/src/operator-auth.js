@@ -113,6 +113,61 @@ export function presentedKey(request) {
   return Array.isArray(header) ? header[0] : header;
 }
 
+// What this process has learnt about the credentials it was shown, by a hash
+// of the whole value (never the ID alone, which others may know):
+//  - one that failed is refused again without asking the store, and is not
+//    counted against its client a second time;
+//  - one that worked is still checked against the store on every request, so
+//    a revocation applies at once, but a client address blocked for bad
+//    credentials does not shut it out.
+// Both are bounded, and forgotten after a while.
+export class CredentialMemory {
+  constructor(options = {}) {
+    this.maxEntries = options.maxEntries ?? 10000;
+    this.failedTtlMs = options.failedTtlMs ?? 60_000;
+    this.validTtlMs = options.validTtlMs ?? 3_600_000;
+    this.failed = new Map();
+    this.valid = new Map();
+  }
+
+  static fingerprint(kind, value) {
+    return hashSecret(`${kind}:${value}`);
+  }
+
+  hasFailed(fingerprint, now = Date.now()) {
+    return live(this.failed, fingerprint, now);
+  }
+
+  wasValid(fingerprint, now = Date.now()) {
+    return live(this.valid, fingerprint, now);
+  }
+
+  rememberFailure(fingerprint, now = Date.now()) {
+    this.valid.delete(fingerprint);
+    remember(this.failed, fingerprint, now + this.failedTtlMs, this.maxEntries);
+  }
+
+  rememberValid(fingerprint, now = Date.now()) {
+    this.failed.delete(fingerprint);
+    remember(this.valid, fingerprint, now + this.validTtlMs, this.maxEntries);
+  }
+}
+
+function live(map, fingerprint, now) {
+  const until = map.get(fingerprint);
+  if (until === undefined) return false;
+  if (until > now) return true;
+  map.delete(fingerprint);
+  return false;
+}
+
+// Insertion order is age order: the oldest entries go first when full.
+function remember(map, fingerprint, until, maxEntries) {
+  map.delete(fingerprint);
+  map.set(fingerprint, until);
+  while (map.size > maxEntries) map.delete(map.keys().next().value);
+}
+
 // A browser sends a cookie on a form post from any page of the same site, so a
 // write made with the session cookie must come from this resolver's own pages.
 // Fetch metadata says so directly; without it, the Origin header must match.
