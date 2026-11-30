@@ -333,6 +333,16 @@ test("operator access for every visitor needs demo mode, and stops short of admi
     assert.equal(body.key, null);
     assert.equal(body.demo_mode, true);
     assert.equal((await fetch(`${baseUrl}/offers`)).status, 200);
+    // A visitor may switch an offer off, but is not shown who did it, in the
+    // list or in the offer.
+    const [listed] = (await fetch(`${baseUrl}/offers`).then((response) => response.json())).offers;
+    assert.equal((await fetch(`${baseUrl}/offers/${listed.offer_id}/disable`, { method: "POST" })).status, 200);
+    const afterList = (await fetch(`${baseUrl}/offers`).then((response) => response.json())).offers[0];
+    assert.deepEqual([afterList.disabled, afterList.operator_disabled], [true, undefined]);
+    assert.equal((await fetch(`${baseUrl}/offers/${listed.offer_id}`).then((response) => response.json())).operator_disabled, undefined);
+    const withKey = await fetch(`${baseUrl}/offers`, { headers: { "x-api-key": API_KEY } }).then((response) => response.json());
+    assert.equal(withKey.offers[0].operator_disabled.key_id, undefined);
+    assert.ok(withKey.offers[0].operator_disabled.disabled_at);
     const keys = await fetch(`${baseUrl}/operator/keys`);
     assert.equal(keys.status, 403);
     assert.equal((await keys.json()).error.code, "INSUFFICIENT_SCOPE");

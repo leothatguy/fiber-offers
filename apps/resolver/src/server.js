@@ -825,11 +825,13 @@ async function receiveDemoWebhook({ request, response, context }) {
   response.end();
 }
 
-async function listOffers({ response, context, origin, url }) {
+async function listOffers({ request, response, context, origin, url }) {
   const page = await context.store.listOffersPage(pageOptions(url, "desc"));
   const names = await context.store.getUsernamesForOffers(page.items.map((entry) => entry.offer.offer_id));
+  // A demo's public visitors may read the list, but not who switched an offer off.
+  const operator = await isOperator(request, context);
   sendJson(response, 200, {
-    offers: page.items.map((entry) => offerListItem(entry, origin, names.get(entry.offer.offer_id))),
+    offers: page.items.map((entry) => offerListItem(entry, origin, names.get(entry.offer.offer_id), { operator })),
     ...nextCursor(page)
   });
 }
@@ -2923,7 +2925,7 @@ function offerValidity(offer) {
     : { valid: false, invalid_code: verification.code, invalid_reason: verification.message };
 }
 
-function offerListItem(entry, origin, username = undefined) {
+function offerListItem(entry, origin, username = undefined, options = {}) {
   const offer = entry.offer;
   const normalizedUsername = optionalUsername(username);
   return {
@@ -2936,7 +2938,7 @@ function offerListItem(entry, origin, username = undefined) {
     single_use: offer.single_use,
     disabled: entry.disabled,
     revoked_at: entry.revoked_at,
-    operator_disabled: entry.operator_disabled,
+    operator_disabled: options.operator ? entry.operator_disabled : undefined,
     fiber_address: normalizedUsername ? `${normalizedUsername}@${new URL(origin).host}` : undefined,
     payment_link: paymentLink(offer, origin),
     // False for an offer stored by an earlier version that no longer passes
