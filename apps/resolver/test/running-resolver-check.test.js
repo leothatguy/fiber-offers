@@ -58,6 +58,14 @@ test("the running-resolver check passes with the key and confirms the key is enf
   });
 });
 
+test("the running-resolver check passes against a demo that gives visitors the manage scope", async () => {
+  await withResolver({ apiKey: API_KEY, demoMode: true, publicOperatorAccess: true, logger: { error() {}, warn() {}, info() {} } }, async (url) => {
+    const { code, result, stderr } = await check(url, { apiKey: API_KEY });
+    assert.equal(code, 0, stderr);
+    assert.equal(result.api_key_enforced, true);
+  });
+});
+
 test("the running-resolver check fails, and says why, when it cannot do its work", async () => {
   await withResolver({ apiKey: API_KEY }, async (url) => {
     const withoutKey = await check(url);
