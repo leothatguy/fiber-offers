@@ -116,9 +116,14 @@ outcomes (cancelled, failed, expired) need `manage`.
 
 A missing or bad key or cookie answers `401 UNAUTHORIZED`. A valid one with too
 low a scope answers `403 INSUFFICIENT_SCOPE`, with `required_scope` and `scope`
-in `details`. Once a client has sent more than 20 keys or cookies that do not
-check out within one rate-limit window, operator routes answer it
-`429 RATE_LIMITED`, without looking anything up, until the window ends. If the
+in `details`. A key or cookie that does not check out is remembered for a
+minute: sending it again costs no lookup and counts once, and a dead session
+cookie is cleared in the response. Once an address has sent more than 20
+different bad keys or cookies within one rate-limit window, new ones from it
+get `429 RATE_LIMITED` on operator routes, without a lookup, until the window
+ends. Keys and sessions already seen working from that address are still
+served and still checked, so a shop backend behind the same NAT as a
+misbehaving client keeps working. If the
 database cannot check a named key or a session, nothing is granted: operator
 routes answer `503 AUTH_UNAVAILABLE`, which can be retried.
 

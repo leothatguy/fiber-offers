@@ -429,11 +429,16 @@ A request with no credential, or one that does not check out, gets
 }
 ```
 
-Once a client has presented more than 20 credentials that do not check out
-within one rate-limit window (`RESOLVER_RATE_LIMIT_WINDOW_MS`, a minute by
-default), it gets `429 RATE_LIMITED` on operator routes until the window ends,
-and its credentials are not looked up meanwhile. `RESOLVER_API_KEY` sent in a
-header still works, because it is compared in memory. If the store cannot
+A credential that does not check out is remembered for a minute, so sending
+it again is refused without a lookup and counts once. Once a client address
+has presented more than 20 different bad credentials within one rate-limit
+window (`RESOLVER_RATE_LIMIT_WINDOW_MS`, a minute by default), new credentials
+from it are not looked up until the window ends, and operator routes answer
+`429 RATE_LIMITED`. Keys and sessions the resolver has already seen work are
+still served, and still checked each time, so a shop backend sharing an
+address with a misbehaving client is not shut out. `RESOLVER_API_KEY` sent in
+a header always works, because it is compared in memory. A session cookie
+that no longer works is cleared in the response. If the store cannot
 check a credential, it grants nothing: operator routes answer
 `503 AUTH_UNAVAILABLE`, which can be retried, and public routes treat the
 caller as anonymous.

@@ -35,9 +35,10 @@ scope; named keys are made with `POST /operator/keys`.
 
 Without a valid key these routes answer `401 UNAUTHORIZED`. A valid key whose
 scope is too low gets `403 INSUFFICIENT_SCOPE`, with
-`details: { "required_scope", "scope" }`. After more than 20 bad credentials
-within one rate-limit window, a client gets `429 RATE_LIMITED` until the window
-ends. If the store cannot check a key, the answer is `503 AUTH_UNAVAILABLE`,
+`details: { "required_scope", "scope" }`. After more than 20 different bad
+credentials from one address within a rate-limit window, new credentials from
+it get `429 RATE_LIMITED` until the window ends; keys and sessions already seen
+working are still served. If the store cannot check a key, the answer is `503 AUTH_UNAVAILABLE`,
 and can be retried.
 
 Routes marked **demo** exist only when the resolver runs with
