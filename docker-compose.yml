@@ -45,8 +45,15 @@ services:
       FIBER_UDT_SCRIPTS: ${FIBER_UDT_SCRIPTS:-}
       FIBER_INVOICE_TTL_SECONDS: ${FIBER_INVOICE_TTL_SECONDS:-900}
       FIBER_RPC_TIMEOUT_MS: ${FIBER_RPC_TIMEOUT_MS:-15000}
+      # A Biscuit token limited to what the resolver calls; see "Fiber RPC
+      # Access" in docs/deployment.md.
+      FIBER_RPC_TOKEN: ${FIBER_RPC_TOKEN:-}
       RESOLVER_API_KEY: ${RESOLVER_API_KEY:-local-dev-api-key}
       RESOLVER_SECRET_ENCRYPTION_KEY: ${RESOLVER_SECRET_ENCRYPTION_KEY:-local-dev-encryption-key-change-me}
+      # Set only while changing the encryption key; see docs/deployment.md.
+      RESOLVER_SECRET_ENCRYPTION_KEY_PREVIOUS: ${RESOLVER_SECRET_ENCRYPTION_KEY_PREVIOUS:-}
+      # Public demos only; see "Demo mode" in docs/deployment.md.
+      RESOLVER_DEMO_MODE: ${RESOLVER_DEMO_MODE:-false}
       RESOLVER_PUBLIC_OPERATOR_ACCESS: ${RESOLVER_PUBLIC_OPERATOR_ACCESS:-false}
       RESOLVER_ALLOW_PRIVATE_WEBHOOKS: "false"
       RESOLVER_PUBLIC_URL: ${RESOLVER_PUBLIC_URL:-http://localhost:8787}

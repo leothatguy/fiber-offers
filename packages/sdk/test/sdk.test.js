@@ -1019,6 +1019,33 @@ test("fetches reconciliation CSV through the configured resolver", async () => {
   assert.equal(client.reconciliationCsvUrl(offerId), `http://resolver.test/offers/${offerId}/reconciliation.csv`);
 });
 
+test("a refused CSV request fails with the resolver's error code, like any other request", async () => {
+  const offerId = "0x" + "5".repeat(64);
+  const refusing = new FiberOffersClient({
+    resolverUrl: "http://resolver.test",
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "valid API key is required" } }), { status: 401 })
+  });
+  const broken = new FiberOffersClient({
+    resolverUrl: "http://resolver.test",
+    fetchImpl: async () => new Response("<html>Bad Gateway</html>", { status: 502 })
+  });
+
+  await assert.rejects(refusing.getReconciliationCsv(offerId), (error) => {
+    assert.equal(error.status, 401);
+    assert.equal(error.code, "UNAUTHORIZED");
+    assert.equal(error.message, "valid API key is required");
+    return true;
+  });
+  // Not the resolver's JSON: the status and text are still reported.
+  await assert.rejects(broken.getReconciliationCsv(offerId), (error) => {
+    assert.equal(error.status, 502);
+    assert.equal(error.code, undefined);
+    assert.match(error.message, /Bad Gateway/);
+    return true;
+  });
+});
+
 test("creates webhook subscriptions through the configured resolver", async () => {
   const offerId = "0x" + "6".repeat(64);
   const calls = [];
@@ -1247,6 +1274,40 @@ test("FiberRpcClient sends JSON-RPC requests with auth", async () => {
   assert.equal(calls[0].url, "http://fiber.test");
   assert.equal(calls[0].init.headers.authorization, "Basic YWxpY2U6c2VjcmV0");
   assert.equal(JSON.parse(calls[0].init.body).method, "node_info");
+});
+
+test("FiberRpcClient sends a Fiber Biscuit token as a bearer token", async () => {
+  const seen = [];
+  const fetchImpl = async (_url, init) => {
+    seen.push(init.headers.authorization);
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: "1", result: {} }), { status: 200 });
+  };
+
+  await new FiberRpcClient({ url: "http://fiber.test", token: " biscuit-token ", fetchImpl }).call("node_info");
+  // One Authorization header per request: the token wins over Basic credentials.
+  await new FiberRpcClient({ url: "http://fiber.test", token: "biscuit-token", username: "alice", password: "secret", fetchImpl }).call("node_info");
+  await new FiberRpcClient({ url: "http://fiber.test", token: "", fetchImpl }).call("node_info");
+
+  assert.deepEqual(seen, ["Bearer biscuit-token", "Bearer biscuit-token", undefined]);
+});
+
+test("createOffer authenticates to the node with RPC credentials, never the Fiber Address", async () => {
+  const seen = [];
+  const fetchImpl = async (_url, init) => {
+    seen.push(init.headers.authorization);
+    return new Response(
+      JSON.stringify({ jsonrpc: "2.0", id: "1", result: { pubkey: "02" + "a".repeat(64) } }),
+      { status: 200 }
+    );
+  };
+  const input = { resolver_url: "https://resolver.example", assets: [{ asset_type: "ckb", symbol: "CKB" }] };
+
+  // `username` names the Fiber Address to register; it is not sent to the node.
+  await createOffer(input, { fiberRpcUrl: "http://fiber.test", username: "coffee", fetchImpl });
+  await createOffer(input, { fiberRpcUrl: "http://fiber.test", username: "coffee", fiberRpcToken: "biscuit-token", fetchImpl });
+  await createOffer(input, { fiberRpcUrl: "http://fiber.test", fiberRpcUsername: "alice", fiberRpcPassword: "secret", fetchImpl });
+
+  assert.deepEqual(seen, [undefined, "Bearer biscuit-token", "Basic YWxpY2U6c2VjcmV0"]);
 });
 
 test("FiberRpcClient classifies failures so callers know whether to retry", async () => {

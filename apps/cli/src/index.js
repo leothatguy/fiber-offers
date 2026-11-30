@@ -114,17 +114,24 @@ async function initCommand(options, context) {
 
 async function doctorCommand(config, context) {
   const [health, nodeBody] = await Promise.all([
-    jsonRequest(context.fetchImpl, `${config.resolverUrl}/health`),
+    // The resolver names the node behind it to operators only, so the
+    // management key goes with this request (and with no other).
+    jsonRequest(context.fetchImpl, `${config.resolverUrl}/health`, {
+      headers: config.apiKey ? { "x-api-key": config.apiKey } : {}
+    }),
     jsonRequest(context.fetchImpl, config.fiberRpcUrl, {
       method: "POST",
+      headers: config.fiberRpcToken ? { authorization: `Bearer ${config.fiberRpcToken}` } : {},
       body: { jsonrpc: "2.0", id: "fiber-offers-doctor", method: "node_info", params: [] }
     })
   ]);
   const node = nodeBody.result;
   if (!node?.pubkey) throw cliError("Fiber node_info did not return pubkey", "FIBER_NODE_ID_UNAVAILABLE");
   const resolverNode = health.dependencies?.invoice_source?.node_id;
-  const sameNode = !resolverNode || resolverNode === node.pubkey;
-  const ready = health.ok === true && sameNode;
+  // Unknown when the resolver did not report its node: no key was sent, the
+  // key was wrong, or the resolver is in mock mode.
+  const sameNode = resolverNode ? resolverNode === node.pubkey : null;
+  const ready = health.ok === true && sameNode !== false;
   print(context.stdout, {
     ok: ready,
     resolver_url: config.resolverUrl,
@@ -133,6 +140,9 @@ async function doctorCommand(config, context) {
     fiber_node_id: node.pubkey,
     resolver_node_id: resolverNode,
     same_node: sameNode,
+    ...(sameNode === null
+      ? { note: "the resolver did not report its node; set RESOLVER_API_KEY to compare it with this node" }
+      : {}),
     peers: hexNumber(node.peers_count),
     channels: hexNumber(node.channel_count)
   });
@@ -156,7 +166,7 @@ async function createCommand(options, config, context) {
       ...(options.expiry ? { expiry: positiveInteger(options.expiry, "expiry") } : {}),
       single_use: options["single-use"]
     },
-    { fiberRpcUrl: config.fiberRpcUrl, fetchImpl: context.fetchImpl }
+    { fiberRpcUrl: config.fiberRpcUrl, fiberRpcToken: config.fiberRpcToken, fetchImpl: context.fetchImpl }
   );
   const keyPath = keyFile(config.keysDir, created.offer.offer_id);
   await writePrivateJson(keyPath, {
@@ -223,6 +233,9 @@ function configuration(options, cwd) {
       "Fiber RPC URL"
     ),
     apiKey: options["api-key"] ?? process.env.RESOLVER_API_KEY,
+    // A Fiber Biscuit token, for a node whose RPC requires one. Environment
+    // only: a token on the command line would show in the process list.
+    fiberRpcToken: process.env.FIBER_RPC_TOKEN || undefined,
     keysDir: resolve(cwd, options["keys-dir"] ?? ".fiber-offers/keys")
   };
 }
@@ -369,7 +382,11 @@ async function jsonRequest(fetchImpl, url, options = {}) {
   try {
     response = await fetchImpl(url, {
       method: options.method ?? "GET",
-      headers: { accept: "application/json", ...(options.body ? { "content-type": "application/json" } : {}) },
+      headers: {
+        accept: "application/json",
+        ...(options.body ? { "content-type": "application/json" } : {}),
+        ...(options.headers ?? {})
+      },
       body: options.body ? JSON.stringify(options.body) : undefined
     });
   } catch (error) {
@@ -453,6 +470,9 @@ Common options:
   --api-key KEY         Resolver management key (prefer RESOLVER_API_KEY)
   --keys-dir PATH       Lifecycle key directory (default: .fiber-offers/keys)
   -h, --help            Show this help
+
+Environment:
+  FIBER_RPC_TOKEN       Biscuit token, for a node whose RPC requires one
 `;
 }
 

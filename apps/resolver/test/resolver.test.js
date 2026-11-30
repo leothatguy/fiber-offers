@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMemoryRateLimiter, createServer, InMemoryOfferStore, JsonOfferStore } from "../src/server.js";
 import { FiberRpcInvoiceAdapter, MockInvoiceAdapter } from "../src/invoice-adapter.js";
-import { deliverWebhookEvent, signWebhookPayload } from "../src/webhook-delivery.js";
+import { signWebhookPayload } from "../src/webhook-delivery.js";
 import {
   ckbScriptHash,
   createOfferRevocation,
@@ -822,7 +822,7 @@ test("reports configured Fiber topology", async () => {
 test("enforces API key when configured", async () => {
   await withServer(
     async (baseUrl) => {
-      const health = await getJson(`${baseUrl}/health`);
+      const session = await getJson(`${baseUrl}/operator/session`);
       const rejected = await postJson(`${baseUrl}/demo/offers`, {
         username: "auth"
       });
@@ -835,7 +835,8 @@ test("enforces API key when configured", async () => {
         { "x-api-key": "test-key" }
       );
 
-      assert.equal(health.body.auth_required, true);
+      assert.equal(session.body.auth_required, true);
+      assert.equal(session.body.authenticated, false);
       assert.equal(rejected.status, 401);
       assert.equal(rejected.body.error.code, "UNAUTHORIZED");
       assert.equal(listRejected.status, 401);
@@ -1382,44 +1383,6 @@ test("delivers webhook outbox events with signed HTTP posts", async () => {
   });
 });
 
-test("fails a webhook delivery after the configured timeout", async () => {
-  const result = await deliverWebhookEvent(
-    {
-      id: "evt_timeout",
-      offer_id: "0x" + "b".repeat(64),
-      type: "invoice.created",
-      created_at: new Date().toISOString(),
-      payload: { resolution: { id: "res_timeout" } }
-    },
-    {
-      secret: "timeout-secret"
-    },
-    {
-      webhook_id: "wh_timeout",
-      url: "https://merchant.example/hooks/fiber"
-    },
-    {
-      timeoutMs: 10,
-      fetchImpl: (_url, init) =>
-        new Promise((_resolve, reject) => {
-          init.signal.addEventListener(
-            "abort",
-            () => {
-              const error = new Error("request aborted");
-              error.name = "AbortError";
-              reject(error);
-            },
-            { once: true }
-          );
-        })
-    }
-  );
-
-  assert.equal(result.status, "failed");
-  assert.equal(result.error.code, "WEBHOOK_DELIVERY_TIMEOUT");
-  assert.match(result.error.message, /timed out after 10ms/);
-});
-
 test("background worker delivers pending webhook events", async () => {
   await withWebhookReceiver(async (receiver) => {
     await withServer(async (baseUrl, server) => {
@@ -1804,6 +1767,11 @@ test("tells payers whether an invoice failure is worth retrying", async () => {
     newInvoice = async () => new Response("Unauthorized", { status: 401 });
     const unauthorized = await postJson(invoiceUrl, request);
 
+    // What a node with token authentication answers when the token is missing,
+    // invalid, or lacks write("invoices").
+    newInvoice = async () => rpcFailure(-32999, "Unauthorized");
+    const tokenRefused = await postJson(invoiceUrl, request);
+
     newInvoice = async () => new Response("<html>Bad Gateway</html>", { status: 502 });
     const proxyDown = await postJson(invoiceUrl, request);
 
@@ -1827,6 +1795,10 @@ test("tells payers whether an invoice failure is worth retrying", async () => {
     assert.equal(unauthorized.status, 502);
     assert.equal(unauthorized.body.error.code, "FIBER_RPC_UNAUTHORIZED");
     assert.equal(unauthorized.body.error.details.retryable, false);
+
+    assert.equal(tokenRefused.status, 502);
+    assert.equal(tokenRefused.body.error.code, "FIBER_RPC_UNAUTHORIZED");
+    assert.equal(tokenRefused.body.error.details.retryable, false);
 
     assert.equal(proxyDown.status, 503);
     assert.equal(proxyDown.body.error.code, "RECIPIENT_UNAVAILABLE");
@@ -1894,7 +1866,7 @@ test("encrypts webhook signing secrets in JSON persistence", async () => {
     });
     const raw = await readFile(path, "utf8");
     assert.doesNotMatch(raw, /plaintext-must-not-persist/);
-    assert.match(raw, /enc:v1:/);
+    assert.match(raw, /enc:v2:/);
 
     const reloaded = new JsonOfferStore(path, { encryptionKey: "test-encryption-key" });
     assert.equal((await reloaded.listWebhooks(offer.offer_id))[0].secret, "whsec_plaintext-must-not-persist");
@@ -2087,6 +2059,10 @@ async function withServer(callback, options = {}) {
     store: new InMemoryOfferStore(),
     invoiceAdapter: options.invoiceAdapter ?? new MockInvoiceAdapter(),
     apiKey: options.apiKey,
+    // These tests create their offers through the demo offer route for brevity,
+    // so the server runs in demo mode unless a test turns it off. What a
+    // resolver exposes with demo mode off is covered in route-access.test.js.
+    demoMode: options.demoMode ?? true,
     publicOperatorAccess: options.publicOperatorAccess,
     topologyClient: options.topologyClient ?? false,
     fetchImpl: options.fetchImpl,

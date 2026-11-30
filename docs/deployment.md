@@ -10,7 +10,7 @@ RESOLVER_RATE_LIMIT_MAX=120 \
 npm run dev
 ```
 
-When `RESOLVER_API_KEY` is set, protected write operations require:
+When `RESOLVER_API_KEY` is set, operator routes require:
 
 ```text
 Authorization: Bearer change-me
@@ -28,7 +28,49 @@ the login form long enough to complete that exchange and is never written to
 browser storage. CLI and backend integrations continue to use bearer or
 `x-api-key` authentication.
 
-Public read endpoints such as payment links, QR codes, readiness checks, receipts, and reconciliation reads remain open.
+### What is public and what needs the key
+
+Open to anyone, because a payer's wallet calls them:
+
+- offer lookup, Fiber Address lookup, the payment page and QR codes;
+- `POST /offers/:offer_id/check` and `POST /offers/:offer_id/invoice`;
+- one resolution and its receipt, addressed by the resolution ID that only the
+  payer who requested that invoice holds;
+- one subscription's recurrence status, addressed by the subscription ID that
+  is derived from the payer's own key;
+- revoking an offer, which is authorised by a signature from the offer's key;
+- `GET /health`, which says only whether the resolver is up.
+
+Everything else needs the key: registering and listing offers, Fiber Address
+binding, the list of an offer's resolutions, reconciliation exports, the
+recurrence summary across subscribers, settlement sync and status changes,
+webhooks, `GET /diagnostics` and `GET /topology`. An offer ID is printed in
+every payment link, so anything that lists an offer's payments would otherwise
+hand the merchant's payment history to anyone holding a link.
+
+Public responses carry the invoice and its payment hash, never the raw request
+sent to the Fiber node or its raw answer. `POST /offers/:offer_id/check` runs a
+route check on the payer node only for operators.
+
+The full table is `EXPECTED_ACCESS` in
+`apps/resolver/test/route-access.test.js`; that test fails if a route is added
+without stating who may call it.
+
+### Demo mode
+
+`RESOLVER_DEMO_MODE=true` switches on what exists for a public demo and has no
+place on a merchant's resolver. It is off by default, and the resolver prints a
+warning at startup when it is on.
+
+| With demo mode on | Why it is off by default |
+| --- | --- |
+| `POST /demo/offers` creates an offer with a key generated on the server and returns the private key | An offer's key should never be held by the resolver |
+| `POST` and `GET /demo/webhook-receiver`, a sample webhook inbox (last 50 deliveries, 64 KiB each, no request headers kept) | Unauthenticated writes |
+| `RESOLVER_PUBLIC_OPERATOR_ACCESS=true` gives every visitor an operator session | It makes every operator route public |
+| Anonymous `POST /offers/:offer_id/check` calls run route checks on `PAYER_FIBER_RPC_URL` | They run on the operator's own payer node and report its channels |
+
+`RESOLVER_PUBLIC_OPERATOR_ACCESS` is ignored, with a warning in the log, unless
+demo mode is on.
 
 ## Docker
 
@@ -72,9 +114,38 @@ instance, one Redis instance, a one-shot migration service, and a BullMQ worker.
 PostgreSQL and Redis data use separate named volumes.
 
 `RESOLVER_SECRET_ENCRYPTION_KEY` must be identical on every API and worker
-replica and remain stable across restarts. Rotate it with an explicit data
-reencryption procedure; simply changing the value makes existing webhook secrets
-undecryptable.
+replica and remain stable across restarts. Simply changing the value makes
+existing webhook secrets undecryptable; change it with the procedure below.
+
+### Secret encryption and key rotation
+
+Webhook signing secrets are stored as `enc:v2:<salt>:<iv>:<tag>:<ciphertext>`:
+AES-256-GCM under a key derived from `RESOLVER_SECRET_ENCRYPTION_KEY` with
+scrypt and the salt stored beside the value. Someone holding a copy of the
+database cannot test guesses at the configured key cheaply.
+
+To change the key:
+
+1. Set `RESOLVER_SECRET_ENCRYPTION_KEY` to the new key and
+   `RESOLVER_SECRET_ENCRYPTION_KEY_PREVIOUS` to the old one on every API and
+   worker replica, and restart them together. They now read secrets under
+   either key and write under the new one.
+2. Run `npm run secrets:rotate` with the same two variables (and
+   `DATABASE_URL`). It rewrites every stored secret under the new key, checks
+   that each one reads back with the new key alone, and prints how many it
+   rewrote. With PostgreSQL this is one transaction: on any failure nothing is
+   changed.
+3. Remove `RESOLVER_SECRET_ENCRYPTION_KEY_PREVIOUS` and restart.
+
+Restart replicas together in step 1: a replica still on the old key alone
+cannot read a secret another replica has already written under the new one, and
+its webhook deliveries for that secret fail until it restarts (they are retried).
+
+Upgrading from a version that wrote `enc:v1:` values: those are still read, and
+new values are written as `enc:v2:`. Upgrade every replica together (an older
+replica cannot read `enc:v2:`), then run `npm run secrets:rotate` once, with no
+previous key, to rewrite the old values. The same command encrypts secrets that
+were stored as plaintext before a key was configured.
 
 Compose defaults to live Fiber RPC mode. `fiber-rpc-host-relay` reaches the host's
 loopback FNN at `127.0.0.1:8227` and writes through a private shared Unix socket;
@@ -98,9 +169,13 @@ docker compose up -d --build
 A payer node is not part of the merchant deployment. Configure a separate payer
 RPC only for controlled topology and end-to-end tests.
 
-`GET /health` checks PostgreSQL, Redis, and the configured invoice source. In
-live mode it returns `503` when FNN cannot be reached; `GET /diagnostics` includes
-the detailed peer and channel report.
+`GET /health` checks PostgreSQL, Redis, and the configured invoice source, and
+returns `503` when one of them is down (in live mode, when FNN cannot be
+reached). Anonymous callers get `ok`, `service` and `invoice_mode` only; with
+the API key the response also names the failing dependency and the node. One
+probe answers health checks for five seconds, so they cannot be used to load
+the node. `GET /diagnostics` (API key required) has the detailed peer and
+channel report.
 
 Scale API or worker processes independently:
 
@@ -238,6 +313,97 @@ With Docker, point `FIBER_RPC_URL` at the host or service address reachable from
 
 The current deployment boundary is one resolver instance to one merchant node. For multi-tenant hosting, store encrypted node profiles server-side, bind each offer to an authenticated tenant, and resolve the node profile from that ownership record. Do not accept RPC URLs or credentials in public offer and invoice requests.
 
+## Response Headers
+
+The resolver sets these on every response itself, so they do not depend on the
+proxy in front of it:
+
+| Header | Value | Why |
+| --- | --- | --- |
+| `X-Content-Type-Options` | `nosniff` | A response is never treated as a type it did not declare |
+| `Referrer-Policy` | `no-referrer` | Resolution and receipt URLs are readable by whoever holds them, so they must not reach other sites |
+| `X-Frame-Options` | `DENY` | The operator console cannot be framed by another site |
+| `Content-Security-Policy` | `default-src 'none'; frame-ancestors 'none'` on API responses; pages allow only their own scripts, styles and images | Nothing inline and nothing from another origin runs |
+| `Strict-Transport-Security` | `max-age=31536000`, when the public URL is `https` | Browsers keep using HTTPS |
+
+The pages contain no inline script or style, and a test keeps it that way. To
+report a vulnerability, see [SECURITY.md](../SECURITY.md).
+
+## Fiber RPC Access
+
+The resolver calls five methods on the merchant node: `node_info`,
+`new_invoice`, `get_invoice`, `list_peers` and `list_channels`. It never needs
+to send a payment or manage a channel, so it should not hold credentials that
+can.
+
+Fiber checks RPC calls against a [Biscuit](https://www.biscuitsec.org/) token
+when the node is started with `rpc.biscuit_public_key`; the token names what
+its holder may do. Give the resolver a token with exactly this:
+
+```datalog
+read("node");
+read("invoices");
+write("invoices");
+read("peers");
+read("channels");
+```
+
+1. Create a key pair with `biscuit keypair` (see Fiber's
+   `docs/biscuit-auth.md`). Keep the private key off the resolver host.
+2. Put the public key in the node's `config.yml` and restart the node:
+
+   ```yaml
+   rpc:
+     biscuit_public_key: "ed25519/<public key>"
+   ```
+
+3. Sign the token: `biscuit generate --private-key <private key> resolver.bc`,
+   where `resolver.bc` holds the five lines above.
+4. Set `FIBER_RPC_TOKEN=<token>` for the resolver and the worker.
+
+Checked against Fiber `v0.10.1`: with this token the resolver creates and
+tracks invoices and reports diagnostics, while `send_payment`, `get_payment`,
+`open_channel`, `shutdown_channel`, `connect_peer` and `graph_nodes` are refused
+with JSON-RPC error `-32999 Unauthorized`. `write("invoices")` also covers
+`cancel_invoice` and `settle_invoice`; Fiber has no narrower permission.
+
+If the node refuses the token, invoice requests fail with
+`502 FIBER_RPC_UNAUTHORIZED` (not retryable) and `GET /diagnostics` shows the
+node as unreachable with cause `-32999`.
+
+`FIBER_RPC_USERNAME` and `FIBER_RPC_PASSWORD` send HTTP Basic credentials
+instead, for a node behind a proxy that checks them. A Fiber node itself does
+not understand them, and they cannot limit which methods are called. When a
+token is set it is the one sent.
+
+A payer node used for the optional topology checks takes its own token in
+`PAYER_FIBER_RPC_TOKEN`. That one needs `write("payments")` for route dry-runs,
+which is one more reason not to configure a payer node on a merchant's resolver.
+
+## Webhook Targets
+
+A webhook URL makes the resolver send requests from inside your network, so
+with `RESOLVER_ALLOW_PRIVATE_WEBHOOKS=false` (the default in production) a
+delivery can reach only a public address:
+
+- When a webhook is registered, a URL that names a private target is refused
+  with `400 INVALID_WEBHOOK_URL`: a loopback, private, link-local, carrier-NAT
+  or unspecified address in any spelling (`0x7f.1`, `[::ffff:127.0.0.1]`), a
+  single-label name such as `redis`, or `localhost`, `.local`, `.internal`.
+- At every delivery the host name is resolved and each address it returns is
+  checked again. If any of them is not public the delivery fails with
+  `WEBHOOK_TARGET_PRIVATE`, and the connection can only be opened to an address
+  that passed, so a name cannot resolve one way for the check and another way
+  for the request.
+- A redirect is never followed. It is recorded as a failed delivery
+  (`WEBHOOK_REDIRECT_REFUSED`); register the final URL instead.
+- Only the status code of the answer is recorded. The response body is not
+  read, stored or returned. Migration `005` clears bodies stored by earlier
+  versions.
+
+Set `RESOLVER_ALLOW_PRIVATE_WEBHOOKS=true` only for local development, where
+the receiver is on the same machine.
+
 ## Background Workers
 
 Background workers are enabled in the standard live runtime. They poll Fiber invoice status and retry webhook deliveries without manual API calls:
@@ -272,10 +438,15 @@ on horizontally scaled API replicas; use `npm run worker` instead.
 For a public demo:
 
 - deploy behind HTTPS;
+- set `RESOLVER_DEMO_MODE=true` (see [Demo mode](#demo-mode)), and
+  `RESOLVER_PUBLIC_OPERATOR_ACCESS=true` only if every visitor should get the
+  operator workspace;
+- use a testnet node with no funds you care about: demo mode lets visitors
+  create offers and read the node's diagnostics;
 - set `RESOLVER_API_KEY`;
 - enter that key only in the dashboard unlock dialog or a trusted CLI/backend;
 - set `RESOLVER_SECRET_ENCRYPTION_KEY` so webhook secrets are encrypted with AES-256-GCM on disk;
-- keep `RESOLVER_ALLOW_PRIVATE_WEBHOOKS=false` to reject loopback, link-local, and private-network webhook targets;
+- keep `RESOLVER_ALLOW_PRIVATE_WEBHOOKS=false` so webhooks can reach public addresses only (see [Webhook Targets](#webhook-targets));
 - keep the Fiber RPC endpoint private and continuously monitored;
 - treat an unreachable Fiber node as an operational failure rather than silently switching to mock invoices;
 - use managed PostgreSQL and Redis or back up both Docker volumes;
