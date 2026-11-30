@@ -32,9 +32,34 @@ Public read endpoints such as payment links, QR codes, readiness checks, receipt
 
 ## Docker
 
+For a local stack, with the example secrets:
+
 ```bash
-docker compose up --build
+NODE_ENV=development docker compose up --build
 ```
+
+For production, supply real secrets (`fiber-offers init` writes them to `.env`)
+and add the production overrides:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.production.yml up -d --build
+```
+
+### Production startup checks
+
+With `NODE_ENV=production` the resolver and the queue worker refuse to start,
+and say why, unless all of these hold:
+
+| Setting | Requirement |
+| --- | --- |
+| `RESOLVER_API_KEY` | Set, at least 24 characters, not an example value. Without it every operator endpoint is open. |
+| `RESOLVER_SECRET_ENCRYPTION_KEY` | Set, at least 32 characters, not an example value. Without it webhook secrets are stored in plaintext. |
+| `RESOLVER_PUBLIC_URL` | Set, and `https` unless it is a localhost address. |
+| `DATABASE_URL` | Set, without an example password. To run a single process on the JSON file store instead, set `RESOLVER_ALLOW_JSON_STORE=true`. |
+
+`docker-compose.production.yml` also makes Compose itself stop when one of the
+secrets is missing. The base file keeps example values so a local stack starts
+with no setup; they are refused in production.
 
 Open:
 
@@ -44,9 +69,7 @@ http://localhost:8787
 
 The Compose stack runs two resolver API replicas behind Nginx, one PostgreSQL
 instance, one Redis instance, a one-shot migration service, and a BullMQ worker.
-PostgreSQL and Redis data use separate named volumes. The defaults are for local
-development; set real passwords, API keys, and encryption keys before exposing
-the stack.
+PostgreSQL and Redis data use separate named volumes.
 
 `RESOLVER_SECRET_ENCRYPTION_KEY` must be identical on every API and worker
 replica and remain stable across restarts. Rotate it with an explicit data
@@ -88,6 +111,32 @@ docker compose up --build --scale fiber-offers=4 --scale worker=2
 All API replicas are stateless. PostgreSQL owns offer, address, resolution,
 idempotency, recurrence-cycle, webhook, and outbox state. Redis owns distributed
 rate-limit counters and BullMQ scheduling state.
+
+## Public URL and reverse proxies
+
+Set `RESOLVER_PUBLIC_URL` to the address others reach the resolver at. Every link
+it returns (payment links, Fiber Addresses, QR payloads, webhook payloads) uses
+that value, and no request header can change it. Without it, links follow the
+`Host` header of each request, which is only suitable for local development.
+
+Rate limits are per client address. Behind reverse proxies the resolver reads
+that address from `X-Forwarded-For`, counting `RESOLVER_TRUSTED_PROXY_HOPS`
+entries from the right, because each proxy appends the address it received the
+request from and anything further left is whatever the client chose to send:
+
+| Deployment | `RESOLVER_TRUSTED_PROXY_HOPS` |
+| --- | --- |
+| Clients connect straight to the resolver | `0` (default; the header is ignored) |
+| The bundled Compose gateway only | `1` (Compose default) |
+| Host Nginx in front of the Compose gateway | `2` (set by `docker-compose.production.yml`) |
+
+A value that is too high lets a client choose its own address and evade the
+limits; a value that is too low limits your proxy instead of your clients.
+
+Operator login, offer revocation and QR rendering are rate limited along with
+readiness checks and invoice creation. If the limiter's Redis is unreachable,
+requests are served unlimited and the failure is logged; set
+`RESOLVER_RATE_LIMIT_FAIL_OPEN=false` to answer `503` instead.
 
 ## PostgreSQL
 
