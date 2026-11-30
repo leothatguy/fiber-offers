@@ -39,7 +39,7 @@ import {
             <table>
               <thead><tr><th>Client</th><th>Use it for</th></tr></thead>
               <tbody>
-                <tr><td><code>FiberOffersClient</code></td><td>Resolver offers, readiness, invoices, addresses, resolutions, webhooks, receipts, and reconciliation.</td></tr>
+                <tr><td><code>FiberOffersClient</code></td><td>Resolver offers, readiness, invoices, addresses, resolutions, webhooks, receipts, and reconciliation. For operators, also the offer switch and resolver keys.</td></tr>
                 <tr><td><code>FiberPaymentClient</code></td><td>Payer-side Fiber <code>send_payment</code>, dry-runs, and payment status calls.</td></tr>
                 <tr><td><code>FiberPaymentFlowClient</code></td><td>The composed wallet path from readiness to invoice to route confidence to explicitly opted-in payment.</td></tr>
                 <tr><td><code>FiberTopologyClient</code></td><td>Merchant and payer node pair inspection plus direct-channel diagnostics.</td></tr>
@@ -89,7 +89,7 @@ const resolver = new FiberOffersClient({
 const registered = await resolver.registerOffer(created.offer, {
   username: "coffee"
 });</code></pre>
-            <p>Keep <code>created.offer_private_key_pem</code> under merchant control. The resolver verifies that the signed <code>node_id</code> matches its configured Fiber node before registration and invoice minting.</p>
+            <p>Keep <code>created.offer_private_key_pem</code> under merchant control. The resolver verifies that the signed <code>node_id</code> matches its configured Fiber node before registration and invoice minting. <code>apiKey</code> takes <code>RESOLVER_API_KEY</code> or a named key; a shop's backend needs only the manage scope.</p>
           </section>
 
           <section id="wallet-sdk">
@@ -140,7 +140,31 @@ const updated = await resolver.syncResolutions(offerId, {
 });
 
 const csv = await resolver.getReconciliationCsv(offerId);</code></pre>
-            <p>These operations use the resolver's protected write endpoints when an API key is configured. Treat them as merchant or operator tasks, not wallet-facing payment actions.</p>
+            <p>These calls need a resolver key when the resolver has one configured: reads need the read scope, and changes need manage. Treat them as merchant or operator tasks, not wallet-facing payment actions.</p>
+          </section>
+
+          <section id="keys-sdk">
+            <h2>Offer switch and resolver keys</h2>
+            <pre><code>// Manage scope: switch an offer off, and back on.
+await resolver.disableOffer(offerId, { reason: "Sold out" });
+await resolver.enableOffer(offerId);
+
+// Admin scope: named keys and browser sessions.
+const { key, token } = await resolver.createApiKey({
+  name: "shop backend",
+  scope: "manage"
+});
+storeSecret(token); // Returned only now.
+
+const { keys } = await resolver.listApiKeys();
+await resolver.revokeApiKey(oldKey.id);
+const { ended } = await resolver.endOperatorSessions();
+
+// No scope needed: who the configured key is to the resolver.
+const session = await resolver.getOperatorSession();
+// { authenticated, scope, key: { id, name } }</code></pre>
+            <p><code>disableOffer</code> needs no signature from the offer's key, so it also stops an offer whose key is lost, and <code>enableOffer</code> undoes it. <code>revokeOffer</code> is signed by the offer's key and is permanent. Offers and offer list items carry <code>operator_disabled</code>, with who switched the offer off and why, when the client has a key. In <code>getRecurrenceStatus</code>, <code>revoked</code> is true only for a signed revocation, and <code>disabled</code> is true while the offer cannot be paid for either reason.</p>
+            <p><code>createApiKey</code> takes <code>name</code>, <code>scope</code> (<code>"read"</code>, <code>"manage"</code> or <code>"admin"</code>) and an optional <code>expires_at</code>. The resolver keeps only a hash of the token. A revoked key stops working on every replica, along with the sessions opened with it. The types are <code>OperatorScope</code>, <code>OperatorApiKey</code>, <code>CreateApiKeyInput</code>, <code>CreatedApiKey</code>, <code>OperatorSessionStatus</code>, and <code>OperatorDisabledRecord</code>.</p>
           </section>
 
           <section id="topology-sdk">
@@ -165,7 +189,7 @@ const route = await payer.checkPaymentRoute(invoice.invoice, {
           <div class="docs-pagination"><a href="/docs/fiber"><span>Previous</span><strong>Fiber integration</strong></a><a href="/docs/production"><span>Next</span><strong>Production and security</strong></a></div>
         </article>
       </main>
-      <aside class="docs-toc"><p class="toc-label">On this page</p><nav aria-label="SDK sections"><a href="#install">Packages</a><a href="#recurrence-sdk">Recurrence</a><a href="#merchant-sdk">Merchant registration</a><a href="#wallet-sdk">Wallet calls</a><a href="#operator-sdk">Operator helpers</a><a href="#topology-sdk">Topology helpers</a></nav></aside>
+      <aside class="docs-toc"><p class="toc-label">On this page</p><nav aria-label="SDK sections"><a href="#install">Packages</a><a href="#recurrence-sdk">Recurrence</a><a href="#merchant-sdk">Merchant registration</a><a href="#wallet-sdk">Wallet calls</a><a href="#operator-sdk">Operator helpers</a><a href="#keys-sdk">Switch and keys</a><a href="#topology-sdk">Topology helpers</a></nav></aside>
     </div>
   </body>
 </html>

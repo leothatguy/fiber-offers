@@ -13,10 +13,12 @@ Operational features of the reference resolver that a wallet does not depend on 
 | Role | What it holds | What it does |
 | --- | --- | --- |
 | **Merchant** | A Fiber node, and an Ed25519 *offer key* | Creates and signs offers; revokes them |
-| **Resolver** | Access to the merchant node's invoice RPC | Serves offers over HTTPS and asks the node for an invoice per payment. One resolver serves one merchant node |
+| **Resolver** | Access to the merchant node's invoice RPC | Serves offers over HTTPS and asks the node for an invoice per payment |
 | **Payer** | A wallet with its own Fiber node | Verifies the offer, requests an invoice, verifies the invoice, pays |
 
 The payer trusts neither the resolver nor the network between them. Everything a payer relies on is either signed by the offer key or signed by the merchant's Fiber node (section 9).
+
+**One resolver, one merchant node.** A resolver is part of the merchant's own node stack. It serves the offers of one merchant node, holds RPC access to that node alone, and everyone who administers it acts for that merchant. Hosting several merchants on one resolver is a non-goal of this design: it would put RPC access to many merchants' nodes in the hands of one operator. Section 7.2 makes a resolver check, before each invoice, that its node is the one the offer names.
 
 ## 2. The offer
 
@@ -251,7 +253,7 @@ The wallet MUST verify the offer and MUST check that its `offer_id` is the one r
 | `idempotency_key` | no | See below. May instead be sent as the `Idempotency-Key` header |
 | subscription members | on a recurring offer | Section 11 |
 
-A resolver MUST refuse a request the offer does not allow: an asset it does not list (`UNSUPPORTED_ASSET`), an amount outside its bounds (`AMOUNT_TOO_LOW`, `AMOUNT_TOO_HIGH`, `AMOUNT_MUST_MATCH_FIXED_AMOUNT`), an expired offer (`OFFER_EXPIRED`), a revoked offer (`410 OFFER_REVOKED`), an offer that fails verification (`409 OFFER_INVALID`), or a use the offer's history rules out (sections 10 and 11).
+A resolver MUST refuse a request the offer does not allow: an asset it does not list (`UNSUPPORTED_ASSET`), an amount outside its bounds (`AMOUNT_TOO_LOW`, `AMOUNT_TOO_HIGH`, `AMOUNT_MUST_MATCH_FIXED_AMOUNT`), an expired offer (`OFFER_EXPIRED`), a revoked offer (`410 OFFER_REVOKED`), an offer its merchant has switched off (`410 OFFER_DISABLED`, 12.1), an offer that fails verification (`409 OFFER_INVALID`), or a use the offer's history rules out (sections 10 and 11).
 
 On success the resolver answers `201` with at least:
 
@@ -407,7 +409,7 @@ Within one subscription:
 - One cycle can be outstanding at a time (`409 RECURRENCE_CYCLE_OUTSTANDING`).
 - Once `cap_cycles` cycles are paid, or the next cycle would take the total past `spending_cap_total`, further requests are `409 RECURRENCE_CYCLE_CAP_REACHED` or `409 RECURRENCE_SPENDING_CAP_REACHED`.
 
-`GET /offers/{offer_id}/recurrence-status?approval_id=…` returns where a subscription stands: `enabled` (true), `approval_id`, `cycles_paid`, `paid_total`, `next_cycle` (absent once a cap is reached), `cap_reached`, `outstanding` (the open cycle, if any), `cycle_cap_remaining` and `spending_cap_remaining`. On an offer that is not recurring the answer is `enabled: false` and nothing more is promised. Before answering, the resolver brings that subscription's open invoice up to date with the node. The ID is derived from a key only the payer holds, so the route needs no credential.
+`GET /offers/{offer_id}/recurrence-status?approval_id=…` returns where a subscription stands: `enabled` (true), `approval_id`, `cycles_paid`, `paid_total`, `next_cycle` (absent once a cap is reached), `cap_reached`, `outstanding` (the open cycle, if any), `cycle_cap_remaining`, `spending_cap_remaining`, `revoked` and `disabled`. `revoked` is true only once the offer key has revoked the offer (section 12), which is permanent. `disabled` is true while the offer is revoked or switched off by its merchant (12.1); a switched-off offer has `disabled` true and `revoked` false, and may be switched on again. On an offer that is not recurring the answer is `enabled: false` and nothing more is promised. Before answering, the resolver brings that subscription's open invoice up to date with the node. The ID is derived from a key only the payer holds, so the route needs no credential.
 
 A wallet can check, from the signed offer alone and before contacting anyone, that a cycle has the right amount and that its number fits the caps. How many cycles a subscription has paid is the resolver's to track.
 
@@ -418,7 +420,7 @@ The interval tells the payer's wallet when to pay. Payment is always initiated b
 - A wallet computes due times from a fixed starting moment (the moment the payer approved the subscription), not from the previous payment, so a schedule does not drift. A `monthly` cycle falls on the same day of each month, or on the last day of a shorter month.
 - A resolver does not enforce the interval. A payer who pays cycles early or late is not refused. What a paid cycle entitles the payer to is the merchant's business logic; the merchant learns of each paid cycle, with its number and `approval_id`, from its resolver.
 - A cycle that fails to pay is retried by the wallet; the schedule of later cycles does not move.
-- A payer cancels by not requesting further cycles. A merchant cancels every subscription by revoking the offer. v1 has no way for a merchant to end one subscription.
+- A payer cancels by not requesting further cycles. A merchant cancels every subscription by revoking the offer, or pauses every subscription by switching the offer off (12.1) until it switches it on again. v1 has no way for a merchant to end one subscription.
 
 ## 12. Revocation
 
@@ -440,6 +442,20 @@ A revocation is a statement by the offer key that an offer should no longer be p
 A resolver accepts a revocation when `offer_id` and `node_id` are the offer's, the signature verifies, and `revoked_at` is within 300 seconds of the resolver's clock. From then on it MUST refuse invoice requests for the offer with `410 OFFER_REVOKED`. A second revocation of the same offer changes nothing and is answered `409 OFFER_REVOKED`.
 
 Revocation reaches payers through the resolver. An offer that has already been copied cannot be recalled; what revocation stops is the issuing of invoices for it.
+
+### 12.1 Switching an offer off
+
+A resolver MAY let its merchant switch an offer off without the offer key, and switch it on again. It is how a merchant pauses an offer, or stops one whose offer key is lost. How the merchant does it is not part of this protocol; the reference resolver's routes are in [Resolver API](resolver-api.md).
+
+While an offer is switched off, a resolver MUST refuse invoice requests for it with `410 OFFER_DISABLED`, and its readiness check (section 8) reports the same code. Invoices issued before stay payable until they expire. The offer key can still revoke a switched-off offer, and the revocation then takes precedence.
+
+| | Revocation | Switch-off |
+| --- | --- | --- |
+| Made by | The offer key, signed | The merchant, at its resolver. Not signed |
+| Lasts | For good | Until the merchant switches the offer on again |
+| Invoice requests are refused with | `410 OFFER_REVOKED` | `410 OFFER_DISABLED` |
+
+Unlike `OFFER_REVOKED`, `OFFER_DISABLED` is not final: the merchant can lift it. A wallet SHOULD NOT retry a request refused with it on its own. It SHOULD tell the payer that the merchant has switched the offer off, and request again only when the payer asks.
 
 ## 13. Error codes
 
@@ -477,7 +493,8 @@ A resolver reports the first matching failure. Statuses are those of the referen
 | `409` | `INVALID_RECURRENCE_CYCLE`, `RECURRENCE_CYCLE_OUTSTANDING`, `RECURRENCE_CYCLE_CAP_REACHED`, `RECURRENCE_SPENDING_CAP_REACHED` | Section 11 |
 | `409` | `IDEMPOTENCY_KEY_REUSED`, `INVOICE_REQUEST_IN_PROGRESS` | The key was used for other terms, or its first request is still running |
 | `409` | `OFFER_INVALID` | The stored offer does not pass verification. `details.cause_code` |
-| `410` | `OFFER_REVOKED` | Section 12 |
+| `410` | `OFFER_REVOKED` | Section 12. Permanent |
+| `410` | `OFFER_DISABLED` | The merchant switched the offer off (12.1). It can be lifted; a wallet does not retry on its own |
 | `413` | `BODY_TOO_LARGE` | |
 | `422` | `UNSUPPORTED_ASSET`, `AMOUNT_TOO_LOW`, `AMOUNT_TOO_HIGH`, `AMOUNT_MUST_MATCH_FIXED_AMOUNT`, `OFFER_EXPIRED` | The offer does not allow this request |
 | `422` | `ASSET_SCRIPT_NOT_CONFIGURED` | The resolver has no type script for this token |
@@ -485,7 +502,7 @@ A resolver reports the first matching failure. Statuses are those of the referen
 | `502` | `FIBER_INVOICE_REJECTED`, `FIBER_RPC_UNAUTHORIZED`, `FIBER_RPC_REJECTED`, `FIBER_RPC_INVALID_RESPONSE` | The merchant node refused. Not retryable |
 | `503` | `RECIPIENT_UNAVAILABLE`, `RATE_LIMITER_UNAVAILABLE` | Try again |
 
-**Registering an offer with a resolver:** `403 OFFER_NODE_MISMATCH` (the offer names another node), `422 OFFER_NETWORK_MISMATCH`, `422 ASSET_SCRIPT_NOT_CONFIGURED`, `401 UNAUTHORIZED`.
+**Registering an offer with a resolver:** `403 OFFER_NODE_MISMATCH` (the offer names another node), `422 OFFER_NETWORK_MISMATCH`, `422 ASSET_SCRIPT_NOT_CONFIGURED`, `401 UNAUTHORIZED`, and `403 INSUFFICIENT_SCOPE` for a key that may only read.
 
 **A revocation:** `400 INVALID_REVOCATION`, `400 REVOCATION_EXPIRED`, `400 INVALID_REVOCATION_SIGNATURE`, and `409 OFFER_REVOKED` when the offer is already revoked.
 
@@ -501,7 +518,7 @@ A resolver reports the first matching failure. Statuses are those of the referen
 | A request's asset and amount fit the offer; the offer has not expired | The offer and a clock | Wallet offline, and resolver |
 | A cycle's amount and number fit the signed caps | The offer | Wallet offline, and resolver |
 | The subscription proof | The request | Resolver |
-| The offer is not revoked, a single-use offer is unused, a cycle is the next one | History | Resolver only |
+| The offer is not revoked or switched off, a single-use offer is unused, a cycle is the next one | History | Resolver only |
 | The node is the offer's node, on the offer's network | The node | Resolver |
 | The invoice pays the right node, amount, asset and order | The payer's node | Payer only |
 
@@ -526,7 +543,7 @@ A resolver reports the first matching failure. Statuses are those of the referen
 
 - Anyone can request invoices. Unpaid requests hold a single-use offer or a cycle only until the invoice lapses (section 10), and resolvers limit request rates.
 - Only the holder of a subscription key can spend that subscription's caps (section 11).
-- Only the holder of the offer key can revoke through the protocol. A resolver operator can always stop serving an offer.
+- Only the holder of the offer key can revoke through the protocol. A resolver operator can always stop serving an offer, and can switch one off (12.1); neither needs the offer key, and neither is signed.
 - A revocation is accepted only within 300 seconds of its timestamp, and applying it again changes nothing.
 
 **Out of scope.** The security of the merchant's node and its RPC, of the offer key's storage, and of the payer's node. A resolver that holds an RPC credential able to send payments is a risk to the merchant; see the deployment guide for a credential that cannot.

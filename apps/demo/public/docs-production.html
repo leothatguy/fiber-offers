@@ -28,11 +28,27 @@ npm run dev</code></pre>
             <ul>
               <li>Terminate TLS at a trusted reverse proxy and expose the resolver only through HTTPS.</li>
               <li>Set <code>RESOLVER_PUBLIC_URL</code> to the externally reachable origin so links and webhooks use the correct address.</li>
-              <li>Protect operator inventory, webhook configuration and history, and merchant write endpoints with <code>RESOLVER_API_KEY</code>. The browser exchanges it for a signed <code>HttpOnly</code> session cookie.</li>
+              <li>Set <code>RESOLVER_API_KEY</code>; a production resolver refuses to start without it. It is the root key. Give each person or system a named key with only the scope it needs, as described below.</li>
               <li>Store API keys and Fiber RPC credentials in a secret manager, not source files or browser code.</li>
               <li>Run the PostgreSQL migration service before accepting live payments and use Redis/BullMQ for distributed maintenance work.</li>
             </ul>
-            <p>Each resolver deployment currently maps to one merchant node configured through <code>FIBER_RPC_URL</code>. The endpoint may use a custom port or hosted private URL. Do not configure customer payer nodes in the resolver and do not accept RPC URLs from public requests.</p>
+            <p>Each resolver deployment serves one merchant node, configured through <code>FIBER_RPC_URL</code>. The endpoint may use a custom port or hosted private URL. Do not configure customer payer nodes in the resolver and do not accept RPC URLs from public requests. One resolver per merchant is deliberate: hosting several merchants on one resolver would put RPC access to all their nodes in one operator's hands. Named keys are for the people and systems of that one merchant, not for tenants.</p>
+          </section>
+
+          <section id="operator-access">
+            <h2>Operator keys and sessions</h2>
+            <p><code>RESOLVER_API_KEY</code> has the admin scope and is never stored. Use it to make a named key for each person or system, with the lowest scope that does the job: <code>manage</code> for the shop's backend, <code>read</code> for accounting or monitoring, and <code>admin</code> only for the people who manage keys. A key can carry an expiry. The resolver stores only a hash of each named key. A revoked or expired key stops working on every replica at its next request, and so do the sessions opened with it. See <a href="/docs/api#keys">Keys and scopes</a> for the routes.</p>
+            <h3>Rotate a key</h3>
+            <ol>
+              <li>Create a new key with the same name and scope.</li>
+              <li>Deploy it where the old one was used.</li>
+              <li>Watch the old key's <code>last_used_at</code> in <code>GET /operator/keys</code>. It is updated at most once a minute.</li>
+              <li>Revoke the old key once its <code>last_used_at</code> stops moving.</li>
+            </ol>
+            <p>There is no single rotate call, because it would cut the old key off before the new one is deployed. <code>RESOLVER_API_KEY</code> is rotated by changing it on every replica. The sessions opened with the old value end with it.</p>
+            <h3>Browser sessions</h3>
+            <p>Signing in to the dashboard opens a session that the resolver stores. The browser holds an <code>HttpOnly</code>, <code>SameSite=Strict</code> cookie with the session ID and a secret; the resolver keeps only a hash of the secret. On HTTPS the cookie is <code>Secure</code> and carries the <code>__Host-</code> prefix. A session has its key's scope and lasts <code>RESOLVER_ADMIN_SESSION_TTL_SECONDS</code>, 8 hours by default. It ends sooner when the operator signs out, when its key is revoked or expires, or when an admin ends every session with <code>DELETE /operator/sessions</code>. A change sent with the cookie is accepted only from the resolver's own pages.</p>
+            <div class="callout callout-note"><strong>Upgrading</strong><span>Keys, sessions, and the offer switch need the latest database migration. The Compose <code>migrate</code> service applies it; a single process on PostgreSQL runs <code>npm run db:migrate</code>. The JSON file store needs nothing. Sessions opened before the upgrade no longer verify, so operators sign in once more.</span></div>
           </section>
 
           <section id="workers">
@@ -55,8 +71,9 @@ RESOLVER_WEBHOOK_TIMEOUT_MS=10000</code></pre>
             <table>
               <thead><tr><th>Boundary</th><th>Required control</th><th>Reason</th></tr></thead>
               <tbody>
-                <tr><td>Offer lifecycle key</td><td>Merchant-owned encrypted key storage and rotation plan.</td><td>The signature protects offer content and revocation; the resolver separately verifies the Fiber node identity.</td></tr>
-                <tr><td>Resolver API key</td><td>Scoped per merchant or service, rotated, and never exposed to wallets.</td><td>Protects registration, status updates, syncs, and webhook operations.</td></tr>
+                <tr><td>Offer lifecycle key</td><td>Merchant-owned encrypted key storage and rotation plan.</td><td>The signature protects offer content and revocation; the resolver separately verifies the Fiber node identity. If the key is lost, an operator can still switch the offer off.</td></tr>
+                <tr><td>Resolver keys</td><td>A named key per person or system with the lowest scope that works, rotated, and never exposed to wallets.</td><td>Reading the merchant's records needs <code>read</code>; registration, the offer switch, status updates, syncs, and webhooks need <code>manage</code>; keys and sessions need <code>admin</code>.</td></tr>
+                <tr><td>Operator session</td><td>Stored on the resolver, <code>HttpOnly</code> and <code>SameSite=Strict</code> cookie, changes accepted only from the resolver's own pages.</td><td>A session can be ended on the resolver, and a form on another site cannot act with the cookie.</td></tr>
                 <tr><td>Webhook secret</td><td>Encrypted storage, HMAC verification, event ID deduplication, timestamp tolerance.</td><td>Protects fulfillment from forged or replayed delivery requests.</td></tr>
                 <tr><td>Fiber RPC</td><td>Private network access or authenticated RPC access.</td><td>Prevents an untrusted party from controlling invoice or node diagnostics calls.</td></tr>
                 <tr><td>Offer and request data</td><td>Rate limits, request-size limits, structured validation, and observability.</td><td>Protects the public resolver surface from abuse and makes failures diagnosable.</td></tr>
@@ -73,6 +90,7 @@ RESOLVER_WEBHOOK_TIMEOUT_MS=10000</code></pre>
               <li>Alert on resolver reachability, worker failures, high webhook failure rates, and failed invoice syncs.</li>
               <li>Back up durable resolution and webhook event data. Reconciliation records are business records, not transient UI state.</li>
               <li>Log offer ID, resolution ID, webhook event ID, and delivery ID together so an operator can trace a payment attempt end to end.</li>
+              <li>Keep the resolver's log. Every change an operator makes is one <code>operator_action</code> JSON line naming the key that made it; these lines are the audit trail.</li>
             </ol>
             <div class="callout callout-info"><strong>Independent merchant deployment</strong><span>Run <code>npm run cli -- init</code> before the first Docker startup, then use <code>npm run cli -- doctor</code> to prove that the resolver and merchant CLI are connected to the same FNN. PostgreSQL is authoritative in Docker; the JSON adapter remains a local single-process fallback.</span></div>
           </section>
@@ -87,6 +105,10 @@ RESOLVER_WEBHOOK_TIMEOUT_MS=10000</code></pre>
             <p>Retry the invoice request with the original idempotency key and identical amount and asset. A changed request with the same key is rejected with <code>IDEMPOTENCY_KEY_REUSED</code> by design.</p>
             <h3>A webhook is pending or failed</h3>
             <p>Inspect the event outbox and delivery response. Verify the receiver returns a 2xx status quickly, validates the HMAC against the raw body, and deduplicates event IDs. Retry explicitly or enable the worker after the receiver is healthy.</p>
+            <h3>An offer must stop taking payments</h3>
+            <p>Switch it off with <code>POST /offers/:offer_id/disable</code> or <code>npm run cli -- disable OFFER_ID --reason TEXT</code>. This needs a key with the manage scope, not the offer's lifecycle key, so it also works when that key is lost. Payers get <code>410 OFFER_DISABLED</code> until the offer is switched on again with <code>enable</code>. Invoices issued before the switch stay payable until they expire, after <code>FIBER_INVOICE_TTL_SECONDS</code> (900 seconds by default). To stop an offer for good, revoke it with its lifecycle key.</p>
+            <h3>An operator gets INSUFFICIENT_SCOPE</h3>
+            <p>The key works but its scope is too low. The error's <code>details</code> name the scope the route needs and the scope the key has. Make a key with the right scope rather than handing out an admin key.</p>
             <h3>A live payment does not route</h3>
             <p>Run a dry-run from the payer's own node. Use the optional pair topology report only in a controlled environment where the operator owns both endpoints. Keep the raw Fiber error for debugging, but communicate the normalized failure summary and next action to the user.</p>
           </section>
@@ -100,7 +122,7 @@ RESOLVER_WEBHOOK_TIMEOUT_MS=10000</code></pre>
           <div class="docs-pagination"><a href="/docs/sdk"><span>Previous</span><strong>SDK</strong></a><a href="/docs"><span>Back to start</span><strong>Documentation overview</strong></a></div>
         </article>
       </main>
-      <aside class="docs-toc"><p class="toc-label">On this page</p><nav aria-label="Production sections"><a href="#deployment">Deployment baseline</a><a href="#workers">Workers</a><a href="#auth-boundaries">Security boundaries</a><a href="#operations">Checklist</a><a href="#troubleshooting">Troubleshooting</a><a href="#release">Release readiness</a></nav></aside>
+      <aside class="docs-toc"><p class="toc-label">On this page</p><nav aria-label="Production sections"><a href="#deployment">Deployment baseline</a><a href="#operator-access">Keys and sessions</a><a href="#workers">Workers</a><a href="#auth-boundaries">Security boundaries</a><a href="#operations">Checklist</a><a href="#troubleshooting">Troubleshooting</a><a href="#release">Release readiness</a></nav></aside>
     </div>
   </body>
 </html>

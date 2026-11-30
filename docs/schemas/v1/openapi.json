@@ -88,7 +88,7 @@
         "operationId": "requestInvoice",
         "tags": ["payment"],
         "summary": "Request an invoice",
-        "description": "Specification 7.2. Each success creates a resolution. A wallet should send an idempotency key and reuse it when retrying after a lost response. The statuses and codes are those of specification section 13.",
+        "description": "Specification 7.2. Each success creates a resolution. A wallet should send an idempotency key and reuse it when retrying after a lost response. The statuses and codes are those of specification section 13. A 410 is OFFER_REVOKED, which is permanent, or OFFER_DISABLED, which the merchant can lift (specification 12.1); a wallet should not retry either on its own.",
         "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
         "requestBody": {
           "required": true,

@@ -128,12 +128,15 @@ if (result.status === "payment_sent") {
               <thead><tr><th>Situation</th><th>Wallet behavior</th></tr></thead>
               <tbody>
                 <tr><td>Offer signature invalid</td><td>Stop. Do not request an invoice and show that the payment intent could not be verified.</td></tr>
+                <tr><td>Offer revoked (<code>OFFER_REVOKED</code>)</td><td>Stop. The merchant revoked the offer with its own key, and that is permanent.</td></tr>
+                <tr><td>Offer switched off (<code>OFFER_DISABLED</code>)</td><td>Show that the merchant has switched the offer off. Do not retry automatically. The merchant can switch it back on, so let the user try again later.</td></tr>
                 <tr><td>Amount or asset rejected</td><td>Return to amount or asset selection. The offer remains usable if the new request is valid.</td></tr>
                 <tr><td>Route or liquidity blocker</td><td>Show the normalized summary and next actions. Do not imply a payment will succeed.</td></tr>
                 <tr><td>Invoice request timeout</td><td>Retry with the same idempotency key and payment request.</td></tr>
                 <tr><td>Fiber send failure</td><td>Keep the raw node error for diagnostics, but present the normalized failure and suggest the next action.</td></tr>
               </tbody>
             </table>
+            <p>An offer that cannot be paid answers an invoice request with <code>410</code> and one of two codes. <code>OFFER_REVOKED</code> means a signed revocation. <code>OFFER_DISABLED</code> means the merchant switched the offer off on its resolver, which can be undone. Readiness reports the same code on its failing <code>offer_state</code> check, and <code>GET /offers/:offer_id</code> shows <code>disabled: true</code>, with <code>revoked_at</code> only for a revocation. An invoice issued before the switch stays payable until it expires.</p>
             <p>A single-use offer is also safe under concurrent use. While another payer's invoice is unpaid, the resolver answers <code>OFFER_INVOICE_OUTSTANDING</code> with the time it lapses, and the offer becomes available again if it is not paid. Once the offer has been paid it answers <code>OFFER_ALREADY_USED</code>.</p>
           </section>
 

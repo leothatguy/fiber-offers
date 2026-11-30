@@ -28,7 +28,7 @@
                 <tr><td>Resolver and dashboard</td><td>Docker, exposed through HTTPS for public use</td><td>Publishes offers, requests invoices from the merchant node, and exposes payment state.</td></tr>
                 <tr><td>PostgreSQL</td><td>Private Docker network or managed database</td><td>Stores offers, resolutions, webhooks, and reconciliation records.</td></tr>
                 <tr><td>Redis and worker</td><td>Private Docker network</td><td>Coordinates rate limits, settlement polling, and webhook delivery across replicas.</td></tr>
-                <tr><td>CLI</td><td>Merchant computer or server</td><td>Generates lifecycle keys locally and manages offers.</td></tr>
+                <tr><td>CLI</td><td>Merchant computer or server</td><td>Generates lifecycle keys locally, manages offers, and manages resolver keys.</td></tr>
                 <tr><td>Payer wallet or SDK</td><td>Payer device</td><td>Requests an invoice and pays it through the payer's own Fiber node.</td></tr>
               </tbody>
             </table>
@@ -59,7 +59,7 @@ npm run cli -- init \
             <table>
               <thead><tr><th>Setting</th><th>Purpose</th><th>Where it belongs</th></tr></thead>
               <tbody>
-                <tr><td><code>RESOLVER_API_KEY</code></td><td>Authorizes merchant registration and operator actions.</td><td>Server, trusted CLI, or merchant backend only.</td></tr>
+                <tr><td><code>RESOLVER_API_KEY</code></td><td>The root key, with the admin scope. Authorizes every operator action and makes named keys.</td><td>Server environment and the people who manage keys. Give other systems named keys.</td></tr>
                 <tr><td><code>RESOLVER_SECRET_ENCRYPTION_KEY</code></td><td>Encrypts persisted webhook secrets.</td><td>All API and worker replicas; never a browser bundle.</td></tr>
                 <tr><td><code>POSTGRES_PASSWORD</code></td><td>Protects the merchant database.</td><td>Database and resolver deployment only.</td></tr>
                 <tr><td><code>FIBER_RPC_HOST</code> / <code>FIBER_RPC_PORT</code></td><td>Selects the private merchant node endpoint used by the Docker relay.</td><td>Server environment only.</td></tr>
@@ -73,7 +73,7 @@ npm run cli -- init \
             <h2>Start and prove the connection</h2>
             <pre><code>docker compose up -d --build
 npm run cli -- doctor</code></pre>
-            <p><code>doctor</code> verifies resolver health, calls the host-reachable Fiber node, and confirms that the CLI and resolver report the same node public key. Open the resolver URL and unlock the dashboard with <code>RESOLVER_API_KEY</code>; the browser exchanges it for a signed <code>HttpOnly</code> session cookie.</p>
+            <p><code>doctor</code> verifies resolver health, calls the host-reachable Fiber node, and confirms that the CLI and resolver report the same node public key. Open the resolver URL and sign in to the dashboard with <code>RESOLVER_API_KEY</code> or a named key. The resolver stores the session, with that key's scope, and the browser keeps an <code>HttpOnly</code> cookie for it.</p>
             <pre><code>npm run cli -- create \
   --description "Merchant checkout" \
   --amount 100000000 \
@@ -81,6 +81,21 @@ npm run cli -- doctor</code></pre>
 
 npm run cli -- list</code></pre>
             <p>The CLI signs the offer locally, stores its lifecycle private key, registers the public offer with the resolver, and prints the offer ID and payment URL.</p>
+          </section>
+
+          <section id="operator-keys">
+            <h2>Keys for people and systems</h2>
+            <p>Keep <code>RESOLVER_API_KEY</code> for the people who manage keys, and give everything else a named key with one scope. <code>read</code> covers the merchant's records, <code>manage</code> also changes them, and <code>admin</code> also manages keys and sessions. These commands need an admin key, such as <code>RESOLVER_API_KEY</code>.</p>
+            <pre><code>npm run cli -- keys create --name "shop backend" --scope manage
+npm run cli -- keys create --name accounting --scope read \
+  --expires-at 2027-06-01T00:00:00Z
+npm run cli -- keys list
+npm run cli -- keys revoke KEY_ID</code></pre>
+            <p><code>keys create</code> prints the key once; the resolver keeps only its hash. To rotate a key, create a new one with the same name and scope, deploy it, and revoke the old one once its <code>last_used_at</code> in <code>keys list</code> stops moving. A revoked key stops working at its next request, along with the sessions opened with it.</p>
+            <p>To stop an offer from taking payments without its lifecycle key, switch it off. Payers get <code>OFFER_DISABLED</code> until it is switched on again. Revocation, signed with the lifecycle key, is permanent.</p>
+            <pre><code>npm run cli -- disable OFFER_ID --reason "Sold out"
+npm run cli -- enable OFFER_ID</code></pre>
+            <p>Named keys are for the people and systems of this one merchant. A resolver serves one merchant node; hosting several merchants on one resolver would put RPC access to all their nodes in one operator's hands.</p>
           </section>
 
           <section id="payment-flow">
@@ -97,7 +112,7 @@ npm run cli -- list</code></pre>
 
           <section id="scale">
             <h2>Horizontal Docker deployment</h2>
-            <p>The supplied Compose stack runs two resolver replicas behind Nginx. Both replicas use the same PostgreSQL database, Redis namespace, API key, encryption key, public URL, and merchant Fiber RPC endpoint. A separate worker owns settlement polling and webhook retries so API replicas do not duplicate background work.</p>
+            <p>The supplied Compose stack runs two resolver replicas behind Nginx. Both replicas use the same PostgreSQL database, Redis namespace, API key, encryption key, public URL, and merchant Fiber RPC endpoint. A separate worker owns settlement polling and webhook retries so API replicas do not duplicate background work. Named keys and sign-in sessions live in PostgreSQL, so a key revoked through one replica stops working on both.</p>
             <pre><code>resolver-1 --\
               +-> PostgreSQL
 resolver-2 --/ +-> Redis -> worker
@@ -113,6 +128,7 @@ resolver-2 --/ +-> Redis -> worker
               <li>Expose only the HTTPS resolver gateway; keep Fiber RPC, PostgreSQL, and Redis private.</li>
               <li>Set the final <code>RESOLVER_PUBLIC_URL</code> before publishing offers.</li>
               <li>Use generated production secrets and keep the same encryption key on every API and worker replica.</li>
+              <li>Give the shop's backend a <code>manage</code> key and monitoring or accounting a <code>read</code> key, instead of <code>RESOLVER_API_KEY</code>.</li>
               <li>Run <code>doctor</code>, <code>npm run smoke</code>, and the live Fiber E2E check before accepting payments.</li>
               <li>Monitor <code>GET /health</code> and <code>GET /diagnostics</code>, worker failures, and webhook delivery failures.</li>
             </ul>
@@ -122,7 +138,7 @@ resolver-2 --/ +-> Redis -> worker
           <div class="docs-pagination"><a href="/docs/quickstart"><span>Previous</span><strong>Quickstart</strong></a><a href="/docs/concepts"><span>Next</span><strong>Concepts and offers</strong></a></div>
         </article>
       </main>
-      <aside class="docs-toc"><p class="toc-label">On this page</p><nav aria-label="Self-hosting sections"><a class="is-active" href="#ownership">Ownership</a><a href="#bridge">Node bridge</a><a href="#initialize">Initialize</a><a href="#start">Start and verify</a><a href="#payment-flow">Payment flow</a><a href="#scale">Horizontal deployment</a><a href="#public-checklist">Public checklist</a></nav></aside>
+      <aside class="docs-toc"><p class="toc-label">On this page</p><nav aria-label="Self-hosting sections"><a class="is-active" href="#ownership">Ownership</a><a href="#bridge">Node bridge</a><a href="#initialize">Initialize</a><a href="#start">Start and verify</a><a href="#operator-keys">Operator keys</a><a href="#payment-flow">Payment flow</a><a href="#scale">Horizontal deployment</a><a href="#public-checklist">Public checklist</a></nav></aside>
     </div>
   </body>
 </html>

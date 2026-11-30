@@ -59,7 +59,7 @@ const resolver = new FiberOffersClient({
 });
 ```
 
-Merchant administration adds the server-side API key:
+Merchant administration adds a resolver key:
 
 ```js
 const merchant = new FiberOffersClient({
@@ -68,7 +68,14 @@ const merchant = new FiberOffersClient({
 });
 ```
 
-Never embed `RESOLVER_API_KEY` in a browser or mobile application. Payment-page,
+`apiKey` is either `RESOLVER_API_KEY`, the resolver's root key, or a named key
+made with [`createApiKey`](#named-resolver-keys). Every key has a scope: `read`
+for the merchant's records, `manage` to change them as well, and `admin` to
+manage keys and sessions too. `RESOLVER_API_KEY` has the `admin` scope. Give a
+shop backend a `manage` key and accounting a `read` key, and keep
+`RESOLVER_API_KEY` for the people who manage keys.
+
+Never embed a resolver key in a browser or mobile application. Payment-page,
 offer lookup, Fiber Address discovery, readiness, and invoice-resolution paths
 are public by design; inventory mutation and operator paths are protected.
 
@@ -293,8 +300,8 @@ const csv = await merchant.getReconciliationCsv(offerId);
 ```
 
 `getResolution` and `getReceipt` are addressed by a resolution ID and need no
-credentials. The rest list or change the merchant's payments and need the API
-key.
+credentials. The rest list or change the merchant's payments and need a key:
+`read` to list them, `manage` to change them.
 
 Lists come a page at a time, 100 items unless you ask otherwise:
 
@@ -318,7 +325,10 @@ Useful methods include:
 
 - `getResolutions` and `getResolution`;
 - `syncResolution` and `syncResolutions`;
-- `updateResolutionStatus` for trusted external settlement sources;
+- `updateResolutionStatus` for trusted external settlement sources. Saying an
+  invoice was received or paid needs the `admin` scope unless the invoice is a
+  mock, so a `manage` key cannot set off a signed `invoice.paid` webhook for
+  money never received;
 - `getReceipt`;
 - `getReconciliation` and `getReconciliationCsv`.
 
@@ -341,6 +351,84 @@ The client also supports listing, updating, deleting, testing, rotating secrets,
 viewing delivery events, and triggering delivery. Keep returned webhook secrets
 in server-side secret storage. See [Resolver API](resolver-api.md#webhooks) for
 the delivery format and how to verify its signature.
+
+## Switch an offer off
+
+```js
+const off = await merchant.disableOffer(offerId, { reason: "lifecycle key lost" });
+console.log(off.disabled, off.operator_disabled);
+// true { disabled_at, key_id, key_name, reason }
+
+await merchant.enableOffer(offerId);
+```
+
+`disableOffer` stops new invoice requests for the offer until `enableOffer`.
+Payers get `410 OFFER_DISABLED`. It needs a key with the `manage` scope and no
+signature from the offer's key, so it also stops an offer whose lifecycle key
+is lost. `reason` is optional, up to 200 characters.
+
+`revokeOffer` is different: it is signed with the offer's own key and is
+permanent. A revoked offer cannot be switched off or on (`409 OFFER_REVOKED`),
+while an offer that is switched off can still be revoked.
+
+The resolver records who switched the offer off as `operator_disabled` and
+shows that record only to callers with a key. Switching off an offer that is
+already off keeps the first record. Invoices issued before the switch stay
+payable until they expire.
+
+On an offer, `disabled` is true while it cannot be paid, for either reason;
+`revoked_at` is set only by a signed revocation. `getRecurrenceStatus` makes
+the same split: `revoked` for a signed revocation only, `disabled` for either.
+A wallet should not retry on `OFFER_DISABLED` by itself. Unlike a revocation,
+the merchant can lift it.
+
+## Named resolver keys
+
+These calls need a key with the `admin` scope, such as `RESOLVER_API_KEY`:
+
+```js
+const admin = new FiberOffersClient({
+  resolverUrl: process.env.RESOLVER_PUBLIC_URL,
+  apiKey: process.env.RESOLVER_API_KEY
+});
+
+const { key, token } = await admin.createApiKey({
+  name: "shop backend",
+  scope: "manage",
+  // Optional.
+  expires_at: "2027-06-30T00:00:00Z"
+});
+// Put `token` in the shop backend's secrets now: it is not shown again.
+
+const { keys } = await admin.listApiKeys();
+await admin.revokeApiKey(key.id);
+```
+
+- `createApiKey` returns the key's record and its `token`. The token is in
+  this answer only: the resolver keeps a hash of it. `name` is 1-64 letters,
+  numbers, spaces, dots, underscores or dashes, starting with a letter or
+  number. A resolver without `RESOLVER_API_KEY` makes no keys
+  (`409 AUTH_NOT_CONFIGURED`).
+- `listApiKeys` returns `RESOLVER_API_KEY` first (`id: "key_env"`,
+  `from_environment: true`), then every named key, revoked ones too. `usable` is
+  false once a key is revoked or expired. No list shows a token.
+- `revokeApiKey` stops the key and the sessions opened with it, on every replica
+  at the next request. `RESOLVER_API_KEY` cannot be revoked
+  (`409 ENV_KEY_NOT_REVOCABLE`): change it on every replica instead.
+- `endOperatorSessions` ends every browser session still open and returns
+  `{ ended }`.
+- `getOperatorSession` needs no scope. It says who the configured key is to the
+  resolver: `authenticated`, `scope`, and `key` as `{ id, name }`, or `null`
+  without a valid key.
+
+To rotate a key, create a new one with the same name and scope, deploy it where
+the old one was used, and revoke the old one once its `last_used_at` stops
+moving. It is updated at most once a minute. There is no single rotate call,
+because it would cut the old key off before the new one is in place.
+
+The declarations name these shapes `OperatorScope`, `OperatorApiKey`,
+`CreateApiKeyInput`, `CreatedApiKey`, `OperatorSessionStatus` and
+`OperatorDisabledRecord`.
 
 ## Topology and route diagnostics
 
@@ -472,31 +560,39 @@ succeed:
 ## Resolver-client method groups
 
 The payment path needs no credentials. Everything that reads or changes the
-merchant's side needs the resolver's API key (`apiKey` in the client options);
-without it the resolver answers `401 UNAUTHORIZED`.
+merchant's side needs a resolver key (`apiKey` in the client options) whose
+scope covers the call. Without a valid key the resolver answers
+`401 UNAUTHORIZED`. With too low a scope it answers `403 INSUFFICIENT_SCOPE`,
+with `details: { required_scope, scope }`. Each scope covers the one before it:
+`admin` covers `manage`, which covers `read`.
 
-| Group | Methods | API key |
+| Group | Methods | Key scope |
 | --- | --- | --- |
-| Offers | `getOffer`, `resolveOffer`, `offerQrUrl` | No |
-| Offers | `revokeOffer` | No: the revocation is signed with the offer's own key |
-| Offers | `registerOffer`, `listOffers`, `listAllOffers` | Yes |
-| Creation | `createOffer` (signs locally, calls no resolver) | No |
-| Creation | `createAndRegisterOffer`, `createAndRegisterOfferFromNode` | Yes |
-| Payment | `checkPayment`, `requestInvoice`, `resolveAndRequestInvoice` | No |
-| Fiber Address | `resolveFiberAddress` | No |
-| Fiber Address | `bindFiberAddress` | Yes |
-| One payment | `getResolution`, `getReceipt` (addressed by the resolution ID) | No |
-| Payment history | `getResolutions`, `getAllResolutions`, `getReconciliation`, `getReconciliationCsv` | Yes |
-| Settlement | `syncResolution`, `syncResolutions`, `updateResolutionStatus` | Yes |
-| Recurrence | `getRecurrenceStatus(offer, subscriptionId)` | No: the subscription ID is known only to its payer |
-| Recurrence | `getRecurrenceStatus(offer)` (summary across subscribers) | Yes |
-| Webhooks | `createWebhook`, `getWebhooks`, `updateWebhook`, `deleteWebhook`, `rotateWebhookSecret`, `testWebhook`, delivery methods | Yes |
-| Operations | `diagnostics` | Yes |
-| Demo | `demoCreateOffer` | Yes, and only on a resolver running with `RESOLVER_DEMO_MODE=true` |
+| Offers | `getOffer`, `resolveOffer`, `offerQrUrl` | None |
+| Offers | `revokeOffer` | None: the revocation is signed with the offer's own key |
+| Offers | `listOffers`, `listAllOffers` | `read` |
+| Offers | `registerOffer`, `disableOffer`, `enableOffer` | `manage` |
+| Creation | `createOffer` (signs locally, calls no resolver) | None |
+| Creation | `createAndRegisterOffer`, `createAndRegisterOfferFromNode` | `manage` |
+| Payment | `checkPayment`, `requestInvoice`, `resolveAndRequestInvoice` | None |
+| Fiber Address | `resolveFiberAddress` | None |
+| Fiber Address | `bindFiberAddress` | `manage` |
+| One payment | `getResolution`, `getReceipt` (addressed by the resolution ID) | None |
+| Payment history | `getResolutions`, `getAllResolutions`, `getReconciliation`, `getReconciliationCsv` | `read` |
+| Settlement | `syncResolution`, `syncResolutions`, `updateResolutionStatus` | `manage`; `admin` to say a real invoice was received or paid |
+| Recurrence | `getRecurrenceStatus(offer, subscriptionId)` | None: the subscription ID is known only to its payer |
+| Recurrence | `getRecurrenceStatus(offer)` (summary across subscribers) | `read` |
+| Webhooks | `getWebhooks`, `getWebhookEvents`, `getAllWebhookEvents` | `read` |
+| Webhooks | `createWebhook`, `updateWebhook`, `deleteWebhook`, `rotateWebhookSecret`, `testWebhook`, `deliverWebhookEvents`, `deliverWebhookEvent` | `manage` |
+| Operations | `diagnostics` | `read` |
+| Operator | `getOperatorSession` | None: it reports on the configured key |
+| Operator | `listApiKeys`, `createApiKey`, `revokeApiKey`, `endOperatorSessions` | `admin` |
+| Demo | `demoCreateOffer` | `manage`, and only on a resolver running with `RESOLVER_DEMO_MODE=true` |
 
 ## Security checklist
 
-- Keep resolver API keys in merchant backends and operator tools only.
+- Keep resolver keys in merchant backends and operator tools only, and give
+  each one the lowest scope that does its job.
 - Keep Fiber RPC endpoints private or authenticated; never expose an unrestricted
   node RPC directly to the internet.
 - Keep offer lifecycle private keys in protected merchant storage.
