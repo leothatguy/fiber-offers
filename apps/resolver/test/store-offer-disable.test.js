@@ -68,6 +68,20 @@ each("registering a switched-off offer again keeps it off, with its record", asy
   await assert.rejects(() => store.reserveInvoiceAttempt(offer.offer_id, request), { code: "OFFER_DISABLED" });
 });
 
+each("an offer flagged unpayable before the switch existed stays revoked", async ({ store, pool }) => {
+  const offer = await registerOffer(store);
+  // As an operator could only do it before: set the flag by hand.
+  if (pool) await pool.query("UPDATE fiber_offers SET disabled = true WHERE offer_id = $1", [offer.offer_id]);
+  else store.state.offers[offer.offer_id].disabled = true;
+
+  await assert.rejects(() => store.disableOffer(offer.offer_id, who), { code: "OFFER_REVOKED", status: 409 });
+  await assert.rejects(() => store.enableOffer(offer.offer_id), { code: "OFFER_REVOKED", status: 409 });
+  const after = await store.getOffer(offer.offer_id);
+  assert.equal(after.disabled, true);
+  assert.equal(after.operator_disabled, undefined);
+  await assert.rejects(() => store.reserveInvoiceAttempt(offer.offer_id, request), { code: "OFFER_REVOKED", status: 410 });
+});
+
 each("an unknown offer cannot be switched either way", async ({ store }) => {
   const missing = `0x${"9".repeat(64)}`;
   await assert.rejects(() => store.disableOffer(missing, who), { code: "OFFER_NOT_FOUND", status: 404 });

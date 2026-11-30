@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { assertInvoiceCapacity } from "./resolution-rules.js";
 import { SecretCipher } from "./secret-cipher.js";
-import { assertOfferPayable, decodeCursor, encodeCursor, normalizeUsername } from "./store.js";
+import { assertOfferPayable, decodeCursor, encodeCursor, normalizeUsername, offerUnavailable } from "./store.js";
 
 export class PostgresOfferStore {
   constructor(options = {}) {
@@ -199,15 +199,17 @@ export class PostgresOfferStore {
            'disabled_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
            'key_id', $2::text, 'key_name', $3::text, 'reason', $4::text)),
          updated_at = now()
-       WHERE offer_id = $1 AND revoked_at IS NULL AND operator_disabled IS NULL
+       WHERE offer_id = $1 AND disabled = false
        RETURNING *`,
       [offerId, record.key_id ?? null, record.key_name ?? null, record.reason ?? null]
     );
     if (result.rows[0]) return offerRow(result.rows[0]);
     const existing = await this.getOffer(offerId);
     if (!existing) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
-    if (existing.revoked_at) throw storeError("offer is revoked and cannot be paid already", "OFFER_REVOKED", 409);
-    return existing;
+    // Already switched off: the first record stands. Otherwise it is revoked,
+    // by its key or by a flag set before the switch existed.
+    if (offerUnavailable(existing)?.code === "OFFER_DISABLED") return existing;
+    throw storeError("offer is revoked and cannot be paid already", "OFFER_REVOKED", 409);
   }
 
   // Lifts the operator's switch. A signed revocation cannot be lifted.
@@ -221,7 +223,9 @@ export class PostgresOfferStore {
     if (result.rows[0]) return offerRow(result.rows[0]);
     const existing = await this.getOffer(offerId);
     if (!existing) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
-    if (existing.revoked_at) throw storeError("offer is revoked; a signed revocation cannot be undone", "OFFER_REVOKED", 409);
+    if (offerUnavailable(existing)?.code === "OFFER_REVOKED") {
+      throw storeError("offer is revoked; a revocation cannot be undone", "OFFER_REVOKED", 409);
+    }
     return existing;
   }
 

@@ -147,7 +147,9 @@ export class InMemoryOfferStore {
     await this.load();
     const entry = this.state.offers[offerId];
     if (!entry) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
-    if (entry.revoked_at) throw storeError("offer is revoked and cannot be paid already", "OFFER_REVOKED", 409);
+    if (offerUnavailable(entry)?.code === "OFFER_REVOKED") {
+      throw storeError("offer is revoked and cannot be paid already", "OFFER_REVOKED", 409);
+    }
     if (entry.operator_disabled) return clone(entry);
     const now = new Date().toISOString();
     entry.disabled = true;
@@ -167,7 +169,9 @@ export class InMemoryOfferStore {
     await this.load();
     const entry = this.state.offers[offerId];
     if (!entry) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
-    if (entry.revoked_at) throw storeError("offer is revoked; a signed revocation cannot be undone", "OFFER_REVOKED", 409);
+    if (offerUnavailable(entry)?.code === "OFFER_REVOKED") {
+      throw storeError("offer is revoked; a revocation cannot be undone", "OFFER_REVOKED", 409);
+    }
     if (!entry.operator_disabled) return clone(entry);
     delete entry.operator_disabled;
     entry.disabled = false;
@@ -1026,7 +1030,9 @@ function pageOf(items, keyOf, options = {}) {
 }
 
 // Why an offer takes no invoice requests, or undefined when it does. A signed
-// revocation is permanent; an operator's switch-off can be lifted.
+// revocation is permanent; an operator's switch-off can be lifted. An offer
+// flagged unpayable with neither record (by hand, before the switch existed)
+// counts as revoked, so the switch cannot be used to make it payable again.
 export function offerUnavailable(entry) {
   if (!entry?.disabled) return undefined;
   if (entry.revoked_at || !entry.operator_disabled) {
