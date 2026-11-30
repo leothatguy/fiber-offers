@@ -15,9 +15,13 @@ export class InMemoryOfferStore {
         usernames: {},
         resolutions: {},
         webhooks: {},
-        webhook_events: {}
+        webhook_events: {},
+        api_keys: {},
+        operator_sessions: {}
       }
     );
+    this.state.api_keys ??= {};
+    this.state.operator_sessions ??= {};
   }
 
   async load() {}
@@ -648,6 +652,118 @@ export class InMemoryOfferStore {
     return clone(delivery);
   }
 
+  // ---- Operator keys and sessions ----------------------------------------
+  //
+  // A key record holds a hash of the key, never the key. `listApiKeys` and the
+  // records returned by the writes leave the hash out.
+
+  async createApiKey(input) {
+    await this.load();
+    if (this.state.api_keys[input.id]) throw storeError("key_id already exists", "KEY_ID_TAKEN", 409);
+    const key = withoutUndefined({
+      id: input.id,
+      name: input.name,
+      scope: input.scope,
+      secret_hash: input.secret_hash,
+      created_by: input.created_by,
+      created_at: new Date().toISOString(),
+      expires_at: input.expires_at
+    });
+    this.state.api_keys[input.id] = key;
+    await this.save();
+    return apiKeyRecord(key);
+  }
+
+  // The full record, hash included, for checking a key.
+  async getApiKey(keyId) {
+    await this.load();
+    const key = this.state.api_keys[keyId];
+    return key ? clone(key) : undefined;
+  }
+
+  async listApiKeys() {
+    await this.load();
+    return Object.values(this.state.api_keys)
+      .sort((left, right) => left.created_at.localeCompare(right.created_at) || left.id.localeCompare(right.id))
+      .map(apiKeyRecord);
+  }
+
+  // Revoking a revoked key changes nothing and is not an error.
+  async revokeApiKey(keyId, options = {}) {
+    await this.load();
+    const key = this.state.api_keys[keyId];
+    if (!key) throw storeError("key_id was not found", "KEY_NOT_FOUND", 404);
+    if (!key.revoked_at) {
+      key.revoked_at = new Date().toISOString();
+      if (options.revokedBy !== undefined) key.revoked_by = options.revokedBy;
+      await this.save();
+    }
+    return apiKeyRecord(key);
+  }
+
+  // Notes that a key was used, at most once a minute. Not saved on its own:
+  // the file store writes it with the next change.
+  async touchApiKey(keyId) {
+    const key = this.state.api_keys[keyId];
+    if (!key) return;
+    const now = Date.now();
+    if (key.last_used_at && now - Date.parse(key.last_used_at) < 60_000) return;
+    key.last_used_at = new Date(now).toISOString();
+  }
+
+  async createOperatorSession(input) {
+    await this.load();
+    const now = Date.now();
+    for (const [id, session] of Object.entries(this.state.operator_sessions)) {
+      if (Date.parse(session.expires_at) <= now) delete this.state.operator_sessions[id];
+    }
+    const session = withoutUndefined({
+      id: input.id,
+      key_id: input.key_id,
+      key_fingerprint: input.key_fingerprint,
+      secret_hash: input.secret_hash,
+      created_at: new Date(now).toISOString(),
+      expires_at: input.expires_at
+    });
+    this.state.operator_sessions[input.id] = session;
+    await this.save();
+    return clone(session);
+  }
+
+  // The session with the key it was opened with (`key`), as one read.
+  // `key` is absent for a session opened with RESOLVER_API_KEY.
+  async getOperatorSession(sessionId) {
+    await this.load();
+    const session = this.state.operator_sessions[sessionId];
+    if (!session) return undefined;
+    const key = this.state.api_keys[session.key_id];
+    return { ...clone(session), ...(key ? { key: apiKeyRecord(key) } : {}) };
+  }
+
+  async revokeOperatorSession(sessionId) {
+    await this.load();
+    const session = this.state.operator_sessions[sessionId];
+    if (!session || session.revoked_at) return false;
+    session.revoked_at = new Date().toISOString();
+    await this.save();
+    return true;
+  }
+
+  // Ends every session still open. Returns how many.
+  async revokeOperatorSessions() {
+    await this.load();
+    const now = Date.now();
+    const at = new Date(now).toISOString();
+    let count = 0;
+    for (const session of Object.values(this.state.operator_sessions)) {
+      if (session.revoked_at || Date.parse(session.expires_at) <= now) continue;
+      session.revoked_at = at;
+      count += 1;
+    }
+    if (count > 0) await this.save();
+    return count;
+  }
+
   async summary() {
     await this.load();
     const resolutionCounts = Object.values(this.state.resolutions).map((records) => records.length);
@@ -704,6 +820,8 @@ export class JsonOfferStore extends InMemoryOfferStore {
       this.state.resolutions ??= {};
       this.state.webhooks ??= {};
       this.state.webhook_events ??= {};
+      this.state.api_keys ??= {};
+      this.state.operator_sessions ??= {};
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
     }
@@ -889,6 +1007,16 @@ function storeError(message, code, status) {
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
+}
+
+function withoutUndefined(value) {
+  return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined));
+}
+
+// A key as it may be shown: everything but the hash.
+function apiKeyRecord(key) {
+  const { secret_hash: _hash, ...record } = key;
+  return clone(record);
 }
 
 function webhookSecretHint(secret) {
