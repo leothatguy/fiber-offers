@@ -13,7 +13,8 @@ import {
   offerToPaymentLink,
   validateResolutionRequest,
   verifyOffer,
-  verifyOfferRevocation
+  verifyOfferRevocation,
+  verifyRecurrenceRequest
 } from "../../../packages/protocol/src/index.js";
 import { createInvoiceAdapter } from "./invoice-adapter.js";
 import { classifyInvoiceFailure } from "./invoice-errors.js";
@@ -21,7 +22,17 @@ import { PostgresOfferStore } from "./postgres-store.js";
 import { assertProductionConfiguration } from "./production-guard.js";
 import { renderOfferQrSvg } from "./qr.js";
 import { RedisRateLimiter } from "./redis-rate-limiter.js";
-import { consumingResolutions, resolutionUnderCheck } from "./resolution-rules.js";
+import {
+  assertSingleUseCapacity,
+  canTransition,
+  countedResolutions,
+  isConsumed,
+  PUBLIC_RESOLUTION_STATUSES,
+  recurrenceReservation,
+  resolutionUnderCheck,
+  subscriptionStatus,
+  TERMINAL_RESOLUTION_STATUSES
+} from "./resolution-rules.js";
 import { InMemoryOfferStore, JsonOfferStore, normalizeUsername } from "./store.js";
 import { deliverWebhookEvent } from "./webhook-delivery.js";
 
@@ -29,20 +40,8 @@ const currentDir = dirname(fileURLToPath(import.meta.url));
 const defaultStaticRoot = resolve(currentDir, "../../demo/public");
 const defaultDataPath = resolve(currentDir, "../data/offers.json");
 const maxJsonBytes = 1024 * 1024;
-const resolutionStatuses = new Set([
-  "invoice_created",
-  "invoice_received",
-  "invoice_paid",
-  "invoice_expired",
-  "invoice_failed",
-  "invoice_cancelled"
-]);
-const terminalResolutionStatuses = new Set([
-  "invoice_paid",
-  "invoice_expired",
-  "invoice_failed",
-  "invoice_cancelled"
-]);
+const resolutionStatuses = new Set(PUBLIC_RESOLUTION_STATUSES);
+const terminalResolutionStatuses = new Set(TERMINAL_RESOLUTION_STATUSES);
 const webhookSubscriptionEventTypes = new Set([
   "invoice.created",
   "invoice.received",
@@ -523,11 +522,7 @@ async function handleRequest(request, response, context) {
     if (request.method === "POST" && isStatusRoute) {
       requireApiKey(request, context);
       const body = await readJsonBody(request);
-      const resolution = await updateResolutionStatus(context.store, offerId, resolutionId, body);
-      await appendWebhookEvent(context.store, offerId, webhookEventTypeForStatus(resolution.status), {
-        offer_id: offerId,
-        resolution: publicResolution(resolution, requestOrigin(request), offerId)
-      });
+      const resolution = await updateResolutionStatus(context, offerId, resolutionId, body, requestOrigin(request));
       sendJson(response, 200, publicResolution(resolution, requestOrigin(request), offerId));
       return;
     }
@@ -566,7 +561,15 @@ async function handleRequest(request, response, context) {
     }
 
     if (request.method === "GET" && action === "recurrence-status") {
-      sendJson(response, 200, await recurrenceStatus(entry, context.store));
+      const approvalId = url.searchParams.get("approval_id");
+      if (approvalId) {
+        // A payer asks which cycle to request next. Bring that subscription's
+        // open invoice up to date first, so a payment the node has already
+        // seen is counted. If the node cannot be asked, answer from what is stored.
+        await enforceRateLimit(request, context, "recurrence-status");
+        await settleOpenResolutions(context, entry, requestOrigin(request), approvalId).catch(() => {});
+      }
+      sendJson(response, 200, await recurrenceStatus(entry, context.store, approvalId));
       return;
     }
 
@@ -681,7 +684,11 @@ async function resolveInvoice(entry, body, context, origin, options = {}) {
       scheduled_for: body?.scheduled_for,
       approval_id: body?.approval_id
     };
+    assertSubscriptionProof(entry.offer, body);
     const idempotencyFingerprint = options.idempotencyKey ? invoiceRequestFingerprint(request) : undefined;
+    // Whether this offer can issue another invoice depends on what became of
+    // the earlier ones, so their outcomes are brought up to date first.
+    await settleOpenResolutions(context, entry, origin, request.approval_id);
     const reservation = await context.store.reserveInvoiceAttempt(entry.offer.offer_id, {
       request,
       idempotencyKey: options.idempotencyKey,
@@ -828,20 +835,62 @@ async function withOfferInvoiceLock(context, offerId, operation) {
   }
 }
 
-async function updateResolutionStatus(store, offerId, resolutionId, body) {
-  const current = await store.getResolution(offerId, resolutionId);
+// An operator (or an external settlement source) sets a resolution's status.
+async function updateResolutionStatus(context, offerId, resolutionId, body, origin) {
+  const current = await context.store.getResolution(offerId, resolutionId);
   if (!current) throw httpError(404, "RESOLUTION_NOT_FOUND", "resolution_id was not found");
 
   const nextStatus = normalizeResolutionStatus(body.status);
-  assertStatusTransition(current.status, nextStatus);
+  const from = current.status ?? "invoice_created";
+  // Repeating the current status changes nothing and announces nothing.
+  if (from === nextStatus) return current;
+  if (!canTransition(from, nextStatus)) {
+    throw httpError(
+      409,
+      "INVALID_STATUS_TRANSITION",
+      terminalResolutionStatuses.has(from)
+        ? "terminal resolution status cannot be changed"
+        : "resolution status can only move forward",
+      { current_status: from, next_status: nextStatus }
+    );
+  }
 
-  return store.updateResolutionStatus(offerId, resolutionId, {
-    status: nextStatus,
+  const result = await applyResolutionTransition(context, offerId, current, nextStatus, origin, {
     source: body.source ?? "manual",
     note: body.note,
     settlement: normalizeSettlement(body),
     details: body.details
   });
+  if (!result.applied) {
+    throw httpError(409, "RESOLUTION_STATUS_CHANGED", "resolution status changed while this update was being applied", {
+      current_status: result.record.status
+    });
+  }
+  return result.record;
+}
+
+// The one place a resolution changes status. The transition must be allowed by
+// the state machine and is applied only if the resolution is still in the
+// status the caller saw, so when a manual update, a node sync and a background
+// pass race, exactly one of them wins and exactly one webhook event is emitted.
+async function applyResolutionTransition(context, offerId, current, nextStatus, origin, update = {}, eventPayload = {}) {
+  const from = current.status ?? "invoice_created";
+  if (from === nextStatus) return { applied: false, reason: "unchanged", record: current };
+  if (!canTransition(from, nextStatus)) return { applied: false, reason: "not_allowed", record: current };
+
+  const { applied, record } = await context.store.transitionResolution(offerId, current.id, {
+    ...update,
+    from,
+    status: nextStatus
+  });
+  if (!applied) return { applied: false, reason: "lost_race", record };
+
+  const webhookEvent = await appendWebhookEvent(context.store, offerId, webhookEventTypeForStatus(nextStatus), {
+    offer_id: offerId,
+    resolution: publicResolution(record, origin, offerId),
+    ...eventPayload
+  });
+  return { applied: true, record, webhookEvent, previous_status: from };
 }
 
 async function syncResolutionFromInvoiceSource(context, offerId, resolutionId, origin) {
@@ -859,50 +908,127 @@ async function syncResolutionFromInvoiceSource(context, offerId, resolutionId, o
 
   const invoiceSource = await context.invoiceAdapter.syncInvoice(paymentHash);
   const nextStatus = normalizeResolutionStatus(invoiceSource.status);
-  const currentStatus = current.status ?? "invoice_created";
+  const result = await applyResolutionTransition(
+    context,
+    offerId,
+    current,
+    nextStatus,
+    origin,
+    {
+      source: "fiber-rpc",
+      note: `Fiber invoice status: ${invoiceSource.fiber_status}`,
+      settlement: settlementFromInvoiceSync(invoiceSource, nextStatus),
+      details: {
+        fiber_status: invoiceSource.fiber_status,
+        get_invoice_method: invoiceSource.get_invoice_method,
+        amount: invoiceSource.amount,
+        currency: invoiceSource.currency
+      }
+    },
+    { invoice_source: publicInvoiceSyncSource(invoiceSource) }
+  );
 
-  if (currentStatus === nextStatus) {
+  // Nothing to record: the node agrees with the resolver, someone else already
+  // recorded the change, or the node reports a status the resolution has
+  // already moved past (it never goes backwards).
+  if (!result.applied) {
     return {
       offer_id: offerId,
       resolution_id: resolutionId,
       changed: false,
+      ...(result.reason === "not_allowed" ? { ignored_status: nextStatus } : {}),
       invoice_source: publicInvoiceSyncSource(invoiceSource),
-      resolution: publicResolution(current, origin, offerId)
+      resolution: publicResolution(result.record, origin, offerId)
     };
   }
-
-  assertStatusTransition(currentStatus, nextStatus);
-
-  const resolution = await context.store.updateResolutionStatus(offerId, resolutionId, {
-    status: nextStatus,
-    source: "fiber-rpc",
-    note: `Fiber invoice status: ${invoiceSource.fiber_status}`,
-    settlement: settlementFromInvoiceSync(invoiceSource, nextStatus),
-    details: {
-      fiber_status: invoiceSource.fiber_status,
-      get_invoice_method: invoiceSource.get_invoice_method,
-      amount: invoiceSource.amount,
-      currency: invoiceSource.currency
-    }
-  });
-  const publicSyncedResolution = publicResolution(resolution, origin, offerId);
-  const webhookEvent = await appendWebhookEvent(context.store, offerId, webhookEventTypeForStatus(resolution.status), {
-    offer_id: offerId,
-    resolution: publicSyncedResolution,
-    invoice_source: publicInvoiceSyncSource(invoiceSource)
-  });
 
   return {
     offer_id: offerId,
     resolution_id: resolutionId,
     changed: true,
-    previous_status: currentStatus,
+    previous_status: result.previous_status,
     next_status: nextStatus,
     invoice_source: publicInvoiceSyncSource(invoiceSource),
-    webhook_event_id: webhookEvent.id,
-    webhook_delivery_count: webhookEvent.deliveries.length,
-    resolution: publicSyncedResolution
+    webhook_event_id: result.webhookEvent.id,
+    webhook_delivery_count: result.webhookEvent.deliveries.length,
+    resolution: publicResolution(result.record, origin, offerId)
   };
+}
+
+// Records the outcome of invoices whose lifetime has run out, so the stored
+// status, cap accounting and webhooks all agree with what a reader is shown.
+// A live invoice is settled by asking the node, which is the authority on
+// whether it expired or was paid at the last moment. A mock invoice has no
+// node, so the clock decides.
+async function settleOverdueResolutions(context, offerId, origin, resolutions = undefined) {
+  const records = resolutions ?? (await context.store.getResolutions(offerId));
+  const now = Date.now();
+  let expired = 0;
+  for (const record of records) {
+    if (!["invoice_created", "invoice_received"].includes(record.status)) continue;
+    const expiresAt = Date.parse(record.invoice?.expires_at ?? "");
+    if (!Number.isFinite(expiresAt) || expiresAt > now) continue;
+
+    if (canSyncFromInvoiceSource(context, record)) {
+      const synced = await syncResolutionFromInvoiceSource(context, offerId, record.id, origin);
+      if (synced.changed && synced.next_status === "invoice_expired") expired += 1;
+      continue;
+    }
+    const result = await applyResolutionTransition(context, offerId, record, "invoice_expired", origin, {
+      source: "resolver",
+      note: "invoice lifetime elapsed",
+      expired_at: record.invoice.expires_at
+    });
+    if (result.applied) expired += 1;
+  }
+  return expired;
+}
+
+// Before deciding whether a limited offer (single-use or recurring) can issue
+// another invoice, find out what became of the invoices still open on it: paid
+// uses the offer up, expired or cancelled gives the capacity back. A live
+// invoice is settled by asking the node; a mock one by the clock. A plain
+// reusable offer is not limited by its history, so nothing is asked.
+async function settleOpenResolutions(context, entry, origin, approvalId = undefined) {
+  if (!entry.offer.single_use && !entry.offer.recurrence) return;
+  const offerId = entry.offer.offer_id;
+  // A recurring offer is limited per subscription, so only the requesting
+  // subscription's invoices matter, however many subscribers the offer has.
+  const onlySubscription = entry.offer.recurrence && !entry.offer.single_use;
+  const open = (await context.store.getResolutions(offerId)).filter(
+    (record) =>
+      ["invoice_created", "invoice_received"].includes(record.status) &&
+      (!onlySubscription || record.recurrence?.approval_id === approvalId)
+  );
+  if (open.length === 0) return;
+
+  const overdue = [];
+  for (const record of open) {
+    if (!canSyncFromInvoiceSource(context, record)) {
+      overdue.push(record);
+      continue;
+    }
+    try {
+      await syncResolutionFromInvoiceSource(context, offerId, record.id, origin);
+    } catch (error) {
+      const failure = classifyInvoiceFailure(error);
+      throw httpError(failure.status, failure.code, failure.message, {
+        retryable: failure.retryable,
+        ...(failure.cause_code !== undefined ? { cause_code: failure.cause_code } : {})
+      });
+    }
+  }
+  if (overdue.length > 0) await settleOverdueResolutions(context, offerId, origin, overdue);
+}
+
+function canSyncFromInvoiceSource(context, record) {
+  return (
+    typeof context.invoiceAdapter.syncInvoice === "function" &&
+    context.invoiceAdapter.mode !== "mock" &&
+    record.invoice?.mocked !== true &&
+    Boolean(record.invoice?.payment_hash) &&
+    (!record.invoice?.mode || record.invoice.mode === context.invoiceAdapter.mode)
+  );
 }
 
 async function syncOfferResolutions(context, offerId, origin, options = {}) {
@@ -1000,6 +1126,16 @@ async function checkOfferReadiness(entry, body, context, origin, options = {}) {
     checks.push(failCheck("request", "Request cannot be checked until the offer signature is valid", "SIGNATURE_REQUIRED"));
   }
 
+  // Bring earlier invoices up to date first, as the invoice endpoint does, so
+  // the two never disagree. If the node cannot be asked, the check carries on
+  // with what is stored and says so.
+  try {
+    await settleOpenResolutions(context, entry, origin, body?.approval_id);
+  } catch (error) {
+    checks.push(
+      warnCheck("settlement", "Earlier invoices could not be brought up to date with the Fiber node", error.code)
+    );
+  }
   const priorResolutions = await context.store.getResolutions(entry.offer.offer_id);
   const suppliedInvoice = invoiceFromReadinessBody(body);
   // The check may be about an invoice this offer already issued (the post-invoice
@@ -1045,21 +1181,35 @@ async function checkOfferReadiness(entry, body, context, origin, options = {}) {
     }
   }
 
-  const otherUses = consumingResolutions(priorResolutions, { excludeId: replayAllowed ? current.id : undefined });
-  if (entry.offer.single_use && otherUses.length > 0) {
-    checks.push(failCheck("single_use", "Single-use offer has already produced an invoice", "OFFER_ALREADY_USED"));
-  } else if (entry.offer.single_use && replayAllowed) {
-    checks.push(passCheck("single_use", "This is the invoice issued for this single-use offer"));
-  } else {
-    checks.push(passCheck("single_use", "Offer can produce another invoice"));
+  // The same rules the stores apply when reserving an invoice, minus the
+  // resolution this check is about.
+  const excluding = { excludeId: replayAllowed ? current.id : undefined };
+  try {
+    assertSingleUseCapacity(entry.offer, priorResolutions, excluding);
+    checks.push(
+      passCheck(
+        "single_use",
+        entry.offer.single_use && replayAllowed
+          ? "This is the invoice issued for this single-use offer"
+          : "Offer can produce another invoice"
+      )
+    );
+  } catch (error) {
+    checks.push(failCheck("single_use", error.message, error.code));
   }
 
   if (entry.offer.recurrence) {
     try {
+      assertSubscriptionProof(entry.offer, body);
+      checks.push(passCheck("subscription", "Request is signed by the subscription's key"));
+    } catch (error) {
+      checks.push(failCheck("subscription", error.message, error.code));
+    }
+    try {
       if (replayAllowed && current.recurrence) {
         assertReplayedRecurrenceCycle(current, body);
       } else if (!suppliedInvoice) {
-        validateRecurrenceCycle(entry.offer, body, priorResolutions);
+        recurrenceReservation(entry.offer, { ...body, amount: request?.amount ?? body?.amount }, priorResolutions, excluding);
       }
       checks.push(passCheck("recurrence", "Recurring cycle is within the approved caps"));
     } catch (error) {
@@ -1514,18 +1664,6 @@ function normalizeResolutionStatus(status) {
   return status;
 }
 
-function assertStatusTransition(currentStatus, nextStatus) {
-  const current = currentStatus ?? "invoice_created";
-  if (current === nextStatus) return;
-
-  if (terminalResolutionStatuses.has(current)) {
-    throw httpError(409, "INVALID_STATUS_TRANSITION", "terminal resolution status cannot be changed", {
-      current_status: current,
-      next_status: nextStatus
-    });
-  }
-}
-
 function normalizeSettlement(body) {
   const settlement = {};
 
@@ -1696,10 +1834,17 @@ function createBackgroundWorkers(context, options = {}) {
 
 async function syncOpenResolutionsForAllOffers(context) {
   if (context.invoiceAdapter.mode === "mock" || typeof context.invoiceAdapter.syncInvoice !== "function") {
+    // There is no node to ask, but invoices still run out: record that.
+    let expired = 0;
+    for (const entry of await context.store.listOffers()) {
+      const origin = context.publicOrigin ?? entry.offer.resolver_url;
+      expired += await settleOverdueResolutions(context, entry.offer.offer_id, origin);
+    }
     return {
       skipped: true,
       reason: "invoice_sync_unsupported",
-      invoice_mode: context.invoiceAdapter.mode
+      invoice_mode: context.invoiceAdapter.mode,
+      expired
     };
   }
 
@@ -2143,47 +2288,27 @@ function assertOfferActive(entry) {
   if (entry.disabled) throw httpError(410, "OFFER_REVOKED", "offer has been revoked");
 }
 
-function validateRecurrenceCycle(offer, body, priorResolutions) {
-  if (!offer.recurrence) {
-    if (body?.recurrence_cycle !== undefined) {
-      throw httpError(400, "RECURRENCE_NOT_CONFIGURED", "offer does not define recurring payment terms");
-    }
-    return undefined;
-  }
-
-  const recurrence = offer.recurrence;
-  const amount = String(body?.amount ?? "");
-  if (!/^[1-9][0-9]*$/.test(amount)) {
-    throw httpError(400, "INVALID_AMOUNT", "recurring cycle amount must be a positive integer string");
-  }
-  if (BigInt(amount) !== BigInt(recurrence.amount)) {
-    throw httpError(400, "RECURRENCE_AMOUNT_MISMATCH", `recurring cycle amount must equal ${recurrence.amount}`);
-  }
-
-  const cycles = priorResolutions.filter((resolution) => resolution.recurrence);
-  const expectedCycle = cycles.length + 1;
-  const requestedCycle = body?.recurrence_cycle === undefined ? expectedCycle : Number(body.recurrence_cycle);
-  if (!Number.isSafeInteger(requestedCycle) || requestedCycle <= 0 || requestedCycle !== expectedCycle) {
-    throw httpError(409, "INVALID_RECURRENCE_CYCLE", `next recurrence cycle must be ${expectedCycle}`);
-  }
-  if (recurrence.cap_cycles !== undefined && expectedCycle > recurrence.cap_cycles) {
-    throw httpError(409, "RECURRENCE_CYCLE_CAP_REACHED", "recurring payment cycle cap has been reached");
-  }
-
-  const reservedTotal = cycles.reduce((total, resolution) => total + BigInt(resolution.amount), 0n);
-  if (
-    recurrence.spending_cap_total !== undefined &&
-    reservedTotal + BigInt(recurrence.amount) > BigInt(recurrence.spending_cap_total)
-  ) {
-    throw httpError(409, "RECURRENCE_SPENDING_CAP_REACHED", "recurring payment spending cap has been reached");
-  }
-
-  return {
-    cycle: expectedCycle,
-    interval: recurrence.interval,
-    scheduled_for: body?.scheduled_for,
-    approval_id: body?.approval_id
-  };
+// Every invoice request on a recurring offer is a cycle of one subscription and
+// must be signed by that subscription's key. Without this, anyone could
+// request cycles in a payer's name.
+function assertSubscriptionProof(offer, body) {
+  if (!offer.recurrence) return;
+  const proof = verifyRecurrenceRequest(offer, body);
+  if (proof.ok) return;
+  const status =
+    {
+      SUBSCRIPTION_KEY_MISMATCH: 403,
+      INVALID_SUBSCRIPTION_SIGNATURE: 403,
+      RECURRENCE_CYCLE_CAP_REACHED: 409,
+      RECURRENCE_SPENDING_CAP_REACHED: 409,
+      INVALID_RECURRENCE_CYCLE: 409,
+      AMOUNT_TOO_LOW: 422,
+      AMOUNT_TOO_HIGH: 422,
+      AMOUNT_MUST_MATCH_FIXED_AMOUNT: 422,
+      UNSUPPORTED_ASSET: 422,
+      OFFER_EXPIRED: 422
+    }[proof.code] ?? 400;
+  throw httpError(status, proof.code, proof.message);
 }
 
 // A replayed recurring request must name the cycle its resolution was issued for.
@@ -2198,33 +2323,35 @@ function assertReplayedRecurrenceCycle(resolution, body) {
   }
 }
 
-async function recurrenceStatus(entry, store) {
+// With `approval_id`: where that one subscription stands, for its payer.
+// Without: a summary of the offer across all its subscriptions.
+async function recurrenceStatus(entry, store, approvalId = undefined) {
   const recurrence = entry.offer.recurrence;
   if (!recurrence) {
     return { offer_id: entry.offer.offer_id, enabled: false, revoked: Boolean(entry.disabled) };
   }
   const resolutions = await store.getResolutions(entry.offer.offer_id);
-  const cycles = resolutions.filter((resolution) => resolution.recurrence);
-  const paid = cycles.filter((resolution) => effectiveResolutionStatus(resolution) === "invoice_paid");
-  const reservedTotal = cycles.reduce((total, resolution) => total + BigInt(resolution.amount), 0n);
-  const paidTotal = paid.reduce((total, resolution) => total + BigInt(resolution.amount), 0n);
-  const capRemaining = recurrence.spending_cap_total === undefined
-    ? undefined
-    : (BigInt(recurrence.spending_cap_total) - reservedTotal < 0n
-        ? 0n
-        : BigInt(recurrence.spending_cap_total) - reservedTotal).toString();
-  return {
+  const base = {
     offer_id: entry.offer.offer_id,
     enabled: true,
     revoked: Boolean(entry.disabled),
-    terms: recurrence,
+    terms: recurrence
+  };
+  if (approvalId) {
+    return { ...base, ...subscriptionStatus(entry.offer, resolutions, approvalId) };
+  }
+
+  // Cycles that ended unpaid were released and are not counted.
+  const cycles = countedResolutions(resolutions).filter((resolution) => resolution.recurrence);
+  const paid = cycles.filter(isConsumed);
+  const subscriptions = new Set(cycles.map((resolution) => resolution.recurrence.approval_id));
+  return {
+    ...base,
+    subscriptions: subscriptions.size,
     cycles_created: cycles.length,
     cycles_paid: paid.length,
-    next_cycle: cycles.length + 1,
-    reserved_total: reservedTotal.toString(),
-    paid_total: paidTotal.toString(),
-    spending_cap_remaining: capRemaining,
-    cycle_cap_remaining: recurrence.cap_cycles === undefined ? undefined : Math.max(0, recurrence.cap_cycles - cycles.length)
+    reserved_total: cycles.reduce((total, resolution) => total + BigInt(resolution.amount), 0n).toString(),
+    paid_total: paid.reduce((total, resolution) => total + BigInt(resolution.amount), 0n).toString()
   };
 }
 
@@ -2307,6 +2434,8 @@ async function serveStatic(pathname, response, staticRoot) {
     filePath = join(staticRoot, "../../../docs/system-design.png");
   } else if (pathname === "/app.js") {
     filePath = join(staticRoot, "app.js");
+  } else if (pathname === "/subscription.js") {
+    filePath = join(staticRoot, "subscription.js");
   } else if (pathname === "/styles.css") {
     filePath = join(staticRoot, "styles.css");
   } else if (pathname === "/docs.css") {
@@ -2383,6 +2512,10 @@ function statusForError(error) {
   if (error instanceof FiberOfferError) {
     if (["AMOUNT_TOO_LOW", "AMOUNT_TOO_HIGH", "AMOUNT_MUST_MATCH_FIXED_AMOUNT", "UNSUPPORTED_ASSET", "OFFER_EXPIRED"].includes(error.code)) {
       return 422;
+    }
+    // The request conflicts with the offer's recurrence terms as they stand.
+    if (["RECURRENCE_CYCLE_CAP_REACHED", "RECURRENCE_SPENDING_CAP_REACHED", "INVALID_RECURRENCE_CYCLE"].includes(error.code)) {
+      return 409;
     }
     return 400;
   }

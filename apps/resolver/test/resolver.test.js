@@ -12,7 +12,9 @@ import {
   createOfferRevocation,
   createSignedOffer,
   encodeOffer,
-  generateOfferKeyPair
+  generateOfferKeyPair,
+  signRecurrenceRequest,
+  subscriptionId
 } from "../../../packages/protocol/src/index.js";
 
 test("creates a demo offer and resolves fresh invoices from it", async () => {
@@ -344,7 +346,9 @@ test("serializes concurrent single-use invoice requests", async () => {
 
     assert.equal(successes.length, 1);
     assert.equal(rejections.length, 1);
-    assert.equal(rejections[0].body.error.code, "OFFER_ALREADY_USED");
+    // The loser is told an unpaid invoice is outstanding, and until when.
+    assert.equal(rejections[0].body.error.code, "OFFER_INVOICE_OUTSTANDING");
+    assert.equal(rejections[0].body.error.details.outstanding_until, successes[0].body.expires_at);
     assert.equal(resolutions.body.resolutions.length, 1);
   });
 });
@@ -374,9 +378,9 @@ test("post-invoice readiness check does not count the checked invoice against a 
     assert.equal(checkOf(sameInvoice, "single_use").status, "pass");
     assert.equal(checkOf(sameInvoice, "invoice_match").status, "pass");
     assert.equal(newRequest.body.ready, false);
-    assert.equal(checkOf(newRequest, "single_use").code, "OFFER_ALREADY_USED");
+    assert.equal(checkOf(newRequest, "single_use").code, "OFFER_INVOICE_OUTSTANDING");
     assert.equal(foreignInvoice.body.ready, false);
-    assert.equal(checkOf(foreignInvoice, "single_use").code, "OFFER_ALREADY_USED");
+    assert.equal(checkOf(foreignInvoice, "single_use").code, "OFFER_INVOICE_OUTSTANDING");
     assert.equal(checkOf(foreignInvoice, "invoice_match").code, "INVOICE_NOT_ISSUED_FOR_OFFER");
   });
 });
@@ -401,29 +405,190 @@ test("readiness treats an idempotent retry as a replay instead of a new use", as
     assert.equal(singleRetry.body.ready, true);
     assert.equal(checkOf(singleRetry, "idempotency").status, "pass");
     assert.equal(singleNoKey.body.ready, false);
-    assert.equal(checkOf(singleNoKey, "single_use").code, "OFFER_ALREADY_USED");
+    assert.equal(checkOf(singleNoKey, "single_use").code, "OFFER_INVOICE_OUTSTANDING");
     assert.equal(singleOtherRequest.body.ready, false);
     assert.equal(checkOf(singleOtherRequest, "idempotency").code, "IDEMPOTENCY_KEY_REUSED");
-    assert.equal(checkOf(singleOtherRequest, "single_use").code, "OFFER_ALREADY_USED");
+    assert.equal(checkOf(singleOtherRequest, "single_use").code, "OFFER_INVOICE_OUTSTANDING");
 
     const recurring = await postJson(`${baseUrl}/demo/offers`, {
       amount: "1000",
       recurrence: { interval: "daily", amount: "1000", cap_cycles: 3 }
     });
     const recurringUrl = `${baseUrl}/offers/${recurring.body.offer_id}`;
-    const cycleKey = { "idempotency-key": "approval-1:1" };
-    const cycleOne = { amount: "1000", asset, recurrence_cycle: 1, approval_id: "approval-1" };
+    const subscriber = generateOfferKeyPair();
+    const cycleKey = { "idempotency-key": "subscription-1:1" };
+    const cycleOne = signRecurrenceRequest(recurring.body.offer, { amount: "1000", asset, recurrence_cycle: 1 }, subscriber.privateKeyPem);
     await postJson(`${recurringUrl}/invoice`, cycleOne, cycleKey);
     const cycleRetry = await postJson(`${recurringUrl}/check`, cycleOne, cycleKey);
     const cycleNoKey = await postJson(`${recurringUrl}/check`, cycleOne);
-    const nextCycle = await postJson(`${recurringUrl}/check`, { ...cycleOne, recurrence_cycle: 2 });
 
     assert.equal(cycleRetry.body.ready, true);
     assert.equal(checkOf(cycleRetry, "recurrence").status, "pass");
+    assert.equal(checkOf(cycleRetry, "subscription").status, "pass");
+    // Without the key it is a second request for a cycle that is still unpaid.
     assert.equal(cycleNoKey.body.ready, false);
-    assert.equal(checkOf(cycleNoKey, "recurrence").code, "INVALID_RECURRENCE_CYCLE");
-    assert.equal(nextCycle.body.ready, true);
+    assert.equal(checkOf(cycleNoKey, "recurrence").code, "RECURRENCE_CYCLE_OUTSTANDING");
   });
+});
+
+test("a single-use offer is used up by payment and comes back when an invoice lapses unpaid", async () => {
+  let clock = () => Date.now();
+  const invoiceAdapter = new MockInvoiceAdapter({ invoiceTtlSeconds: 60, now: () => clock() });
+  await withServer(async (baseUrl) => {
+    const created = await postJson(`${baseUrl}/demo/offers`, { single_use: true, amount: "1000" });
+    const offerUrl = `${baseUrl}/offers/${created.body.offer_id}`;
+    const request = { amount: "1000", asset: { asset_type: "ckb", symbol: "CKB" } };
+    const invoice = () => postJson(`${offerUrl}/invoice`, request);
+    const check = async () => (await postJson(`${offerUrl}/check`, request)).body;
+    const eventTypes = async () => (await getJson(`${offerUrl}/webhook-events`)).body.events.map((event) => event.type);
+
+    // Someone requests an invoice and never pays. Issue it as if an hour ago.
+    clock = () => Date.now() - 3600_000;
+    const abandoned = await invoice();
+    clock = () => Date.now();
+
+    // Its minute has passed, so the offer is available again.
+    assert.equal((await check()).ready, true);
+    const second = await invoice();
+    assert.deepEqual([abandoned.status, second.status], [201, 201]);
+    assert.notEqual(second.body.invoice, abandoned.body.invoice);
+    assert.deepEqual(await eventTypes(), ["invoice.created", "invoice.expired", "invoice.created"]);
+
+    // While that one is unpaid, nobody else gets an invoice.
+    const blocked = await invoice();
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.body.error.code, "OFFER_INVOICE_OUTSTANDING");
+    assert.equal(blocked.body.error.details.outstanding_until, second.body.expires_at);
+
+    // Payment is what uses the offer up, for good.
+    await postJson(`${offerUrl}/resolutions/${second.body.resolution_id}/status`, { status: "invoice_paid" });
+    const used = await invoice();
+    const usedCheck = await check();
+    assert.equal(used.status, 409);
+    assert.equal(used.body.error.code, "OFFER_ALREADY_USED");
+    assert.equal(usedCheck.ready, false);
+    assert.equal(usedCheck.checks.find((item) => item.id === "single_use").code, "OFFER_ALREADY_USED");
+  }, { invoiceAdapter });
+});
+
+test("the readiness check and the invoice endpoint agree after every outcome", async () => {
+  const outcomes = [
+    { status: "invoice_failed", available: true },
+    { status: "invoice_expired", available: true },
+    { status: "invoice_cancelled", available: true },
+    { status: "invoice_paid", available: false, code: "OFFER_ALREADY_USED" },
+    { status: undefined, available: false, code: "OFFER_INVOICE_OUTSTANDING" }
+  ];
+  for (const outcome of outcomes) {
+    await withServer(async (baseUrl) => {
+      const created = await postJson(`${baseUrl}/demo/offers`, { single_use: true, amount: "1000" });
+      const offerUrl = `${baseUrl}/offers/${created.body.offer_id}`;
+      const request = { amount: "1000", asset: { asset_type: "ckb", symbol: "CKB" } };
+      const first = await postJson(`${offerUrl}/invoice`, request);
+      if (outcome.status) {
+        await postJson(`${offerUrl}/resolutions/${first.body.resolution_id}/status`, { status: outcome.status });
+      }
+
+      const readiness = await postJson(`${offerUrl}/check`, request);
+      const next = await postJson(`${offerUrl}/invoice`, request);
+      const label = outcome.status ?? "still unpaid";
+
+      assert.equal(readiness.body.ready, outcome.available, label);
+      assert.equal(next.status, outcome.available ? 201 : 409, label);
+      if (!outcome.available) {
+        assert.equal(next.body.error.code, outcome.code, label);
+        assert.equal(readiness.body.checks.find((item) => item.id === "single_use").code, outcome.code, label);
+      }
+    });
+  }
+});
+
+test("for a live invoice the node decides whether a single-use offer is free again", async () => {
+  const nodeId = "02" + "6".repeat(64);
+  let nodeStatus = "Open";
+  let minted = 0;
+  const invoiceAdapter = new FiberRpcInvoiceAdapter({
+    invoiceTtlSeconds: 60,
+    // The resolver's clock is an hour ahead: by its reckoning every invoice has lapsed.
+    now: () => Date.now() - 3600_000,
+    client: {
+      async call(method) {
+        if (method === "node_info") return { pubkey: nodeId };
+        if (method === "new_invoice") {
+          minted += 1;
+          return { invoice_address: `fibt1live${minted}`, invoice: { data: { payment_hash: "0x" + String(minted).padStart(64, "0") } } };
+        }
+        return { invoice_address: "fibt1live", invoice: { amount: "0x3e8", currency: "Fibt" }, status: nodeStatus };
+      }
+    }
+  });
+
+  await withServer(async (baseUrl) => {
+    const created = await postJson(`${baseUrl}/demo/offers`, { single_use: true, amount: "1000" });
+    const invoiceUrl = `${baseUrl}/offers/${created.body.offer_id}/invoice`;
+    const request = { amount: "1000", asset: { asset_type: "ckb", symbol: "CKB" } };
+    const first = await postJson(invoiceUrl, request);
+
+    // The node still has it open, so it could yet be paid: no second invoice.
+    const whileOpen = await postJson(invoiceUrl, request);
+    // The node says it expired: released.
+    nodeStatus = "Expired";
+    const afterExpiry = await postJson(invoiceUrl, request);
+    // The node says the replacement was paid, before any sync ran: used up.
+    nodeStatus = "Paid";
+    const afterPayment = await postJson(invoiceUrl, request);
+
+    assert.equal(first.status, 201);
+    assert.equal(whileOpen.body.error.code, "OFFER_INVOICE_OUTSTANDING");
+    assert.equal(afterExpiry.status, 201);
+    assert.equal(afterPayment.body.error.code, "OFFER_ALREADY_USED");
+    assert.equal(minted, 2);
+  }, { invoiceAdapter });
+});
+
+test("subscription status counts a payment the node has seen before any sync ran", async () => {
+  const nodeId = "02" + "4".repeat(64);
+  let nodeStatus = "Open";
+  let nodeReachable = true;
+  const invoiceAdapter = new FiberRpcInvoiceAdapter({
+    client: {
+      async call(method) {
+        if (method === "node_info") return { pubkey: nodeId };
+        if (method === "new_invoice") {
+          return { invoice_address: "fibt1cycle", invoice: { data: { payment_hash: "0x" + "8".repeat(64) } } };
+        }
+        if (!nodeReachable) throw Object.assign(new Error("fetch failed"), { kind: "transport", retryable: true });
+        return { invoice_address: "fibt1cycle", invoice: { amount: "0x3e8", currency: "Fibt" }, status: nodeStatus };
+      }
+    }
+  });
+
+  await withServer(async (baseUrl) => {
+    const created = await postJson(`${baseUrl}/demo/offers`, {
+      amount: "1000",
+      recurrence: { interval: "daily", amount: "1000", cap_cycles: 3 }
+    });
+    const offer = created.body.offer;
+    const subscriber = generateOfferKeyPair();
+    const statusUrl = `${baseUrl}/offers/${offer.offer_id}/recurrence-status?approval_id=${subscriptionId(subscriber.publicKeyPem)}`;
+    await postJson(
+      `${baseUrl}/offers/${offer.offer_id}/invoice`,
+      signRecurrenceRequest(offer, { amount: "1000", asset: offer.assets[0], recurrence_cycle: 1 }, subscriber.privateKeyPem)
+    );
+
+    const unpaid = (await getJson(statusUrl)).body;
+    // The payer pays; the node knows, the resolver has not synced.
+    nodeStatus = "Paid";
+    nodeReachable = false;
+    const nodeDown = (await getJson(statusUrl)).body;
+    nodeReachable = true;
+    const paid = (await getJson(statusUrl)).body;
+
+    assert.deepEqual([unpaid.cycles_paid, unpaid.next_cycle, unpaid.outstanding.cycle], [0, 1, 1]);
+    // With the node unreachable it still answers, from what is stored.
+    assert.deepEqual([nodeDown.cycles_paid, nodeDown.next_cycle], [0, 1]);
+    assert.deepEqual([paid.cycles_paid, paid.next_cycle, paid.outstanding], [1, 2, undefined]);
+  }, { invoiceAdapter });
 });
 
 test("resolves a Fiber Address to its encoded offer", async () => {
@@ -1309,6 +1474,102 @@ test("rejects invalid terminal status transitions", async () => {
   });
 });
 
+test("a resolution's status only moves forward, and repeating it announces nothing", async () => {
+  await withServer(async (baseUrl) => {
+    const created = await postJson(`${baseUrl}/demo/offers`);
+    const invoice = await postJson(`${baseUrl}/offers/${created.body.offer_id}/invoice`, {
+      amount: "1000",
+      asset: { asset_type: "ckb", symbol: "CKB" }
+    });
+    const statusUrl = `${baseUrl}/offers/${created.body.offer_id}/resolutions/${invoice.body.resolution_id}/status`;
+    const set = (status) => postJson(statusUrl, { status });
+    const eventTypes = async () =>
+      (await getJson(`${baseUrl}/offers/${created.body.offer_id}/webhook-events`)).body.events.map((event) => event.type);
+
+    const received = await set("invoice_received");
+    const backwards = await set("invoice_created");
+    const repeated = await set("invoice_received");
+    const paid = await set("invoice_paid");
+    const afterPaid = await set("invoice_expired");
+
+    assert.equal(received.status, 200);
+    assert.equal(backwards.status, 409);
+    assert.equal(backwards.body.error.code, "INVALID_STATUS_TRANSITION");
+    assert.deepEqual(backwards.body.error.details, { current_status: "invoice_received", next_status: "invoice_created" });
+    assert.equal(repeated.status, 200);
+    assert.equal(paid.body.status, "invoice_paid");
+    assert.equal(afterPaid.status, 409);
+    // One event per real change: created, received, paid.
+    assert.deepEqual(await eventTypes(), ["invoice.created", "invoice.received", "invoice.paid"]);
+    assert.deepEqual(
+      paid.body.status_history.map((entry) => entry.status),
+      ["invoice_pending", "invoice_created", "invoice_received", "invoice_paid"]
+    );
+  });
+});
+
+test("racing status syncs record one transition and emit one event", async () => {
+  const nodeId = "02" + "7".repeat(64);
+  const invoiceAdapter = new FiberRpcInvoiceAdapter({
+    client: {
+      async call(method) {
+        if (method === "node_info") return { pubkey: nodeId };
+        if (method === "new_invoice") {
+          return { invoice_address: "fibt1race", invoice: { data: { payment_hash: "0x" + "5".repeat(64) } } };
+        }
+        // Let both syncs read the same starting status before either writes.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return { invoice_address: "fibt1race", invoice: { amount: "0x3e8", currency: "Fibt" }, status: "Paid" };
+      }
+    }
+  });
+
+  await withServer(async (baseUrl) => {
+    const created = await postJson(`${baseUrl}/demo/offers`, { amount: "1000" });
+    const invoice = await postJson(`${baseUrl}/offers/${created.body.offer_id}/invoice`, {
+      amount: "1000",
+      asset: { asset_type: "ckb", symbol: "CKB" }
+    });
+    const syncUrl = `${baseUrl}/offers/${created.body.offer_id}/resolutions/${invoice.body.resolution_id}/sync`;
+
+    const results = await Promise.all([postJson(syncUrl, {}), postJson(syncUrl, {}), postJson(syncUrl, {})]);
+    const events = await getJson(`${baseUrl}/offers/${created.body.offer_id}/webhook-events`);
+
+    assert.deepEqual(results.map((result) => result.status), [200, 200, 200]);
+    assert.equal(results.filter((result) => result.body.changed).length, 1);
+    assert.equal(results.every((result) => result.body.resolution.status === "invoice_paid"), true);
+    assert.equal(events.body.events.filter((event) => event.type === "invoice.paid").length, 1);
+  }, { invoiceAdapter });
+});
+
+test("a lapsed invoice is recorded as expired once and announced once", async () => {
+  // Issue the invoice as if an hour ago, so its lifetime has already run out.
+  const invoiceAdapter = new MockInvoiceAdapter({ invoiceTtlSeconds: 60, now: () => Date.now() - 3600_000 });
+  await withServer(async (baseUrl, server) => {
+    const created = await postJson(`${baseUrl}/demo/offers`, { amount: "1000" });
+    const invoice = await postJson(`${baseUrl}/offers/${created.body.offer_id}/invoice`, {
+      amount: "1000",
+      asset: { asset_type: "ckb", symbol: "CKB" }
+    });
+    const stored = async () => (await server.store.getResolution(created.body.offer_id, invoice.body.resolution_id)).status;
+    const expiredEvents = async () =>
+      (await getJson(`${baseUrl}/offers/${created.body.offer_id}/webhook-events`)).body.events.filter(
+        (event) => event.type === "invoice.expired"
+      );
+
+    assert.equal(await stored(), "invoice_created");
+    const firstPass = await server.backgroundWorkers.runSettlementSyncPass();
+    const secondPass = await server.backgroundWorkers.runSettlementSyncPass();
+
+    assert.equal(firstPass.expired, 1);
+    assert.equal(secondPass.expired, 0);
+    assert.equal(await stored(), "invoice_expired");
+    const events = await expiredEvents();
+    assert.equal(events.length, 1);
+    assert.equal(events[0].payload.resolution.expired_at, invoice.body.expires_at);
+  }, { invoiceAdapter });
+});
+
 test("rejects invoice requests outside offer bounds", async () => {
   await withServer(async (baseUrl) => {
     const created = await postJson(`${baseUrl}/demo/offers`, {
@@ -1364,24 +1625,127 @@ test("revokes an offer with its signed lifecycle key", async () => {
   });
 });
 
-test("enforces recurring cycle and spending caps", async () => {
+test("each subscriber to a recurring offer has their own cycles and caps", async () => {
   await withServer(async (baseUrl) => {
     const created = await postJson(`${baseUrl}/demo/offers`, {
       amount: "1000",
       recurrence: { interval: "custom_seconds", custom_seconds: 1, amount: "1000", cap_cycles: 2 }
     });
-    const request = { amount: "1000", asset: { asset_type: "ckb", symbol: "CKB" } };
-    const first = await postJson(`${baseUrl}/offers/${created.body.offer_id}/invoice`, { ...request, recurrence_cycle: 1 });
-    const second = await postJson(`${baseUrl}/offers/${created.body.offer_id}/invoice`, { ...request, recurrence_cycle: 2 });
-    const blocked = await postJson(`${baseUrl}/offers/${created.body.offer_id}/invoice`, { ...request, recurrence_cycle: 3 });
-    const status = await getJson(`${baseUrl}/offers/${created.body.offer_id}/recurrence-status`);
-    assert.equal(first.status, 201);
-    assert.equal(second.status, 201);
-    assert.equal(blocked.status, 409);
-    assert.equal(blocked.body.error.code, "RECURRENCE_CYCLE_CAP_REACHED");
-    assert.equal(status.body.cycles_created, 2);
-    assert.equal(status.body.cycle_cap_remaining, 0);
+    const offer = created.body.offer;
+    const offerUrl = `${baseUrl}/offers/${offer.offer_id}`;
+    const asset = { asset_type: "ckb", symbol: "CKB" };
+    const alice = generateOfferKeyPair();
+    const bob = generateOfferKeyPair();
+    const cycle = (subscriber, number) =>
+      postJson(`${offerUrl}/invoice`, signRecurrenceRequest(offer, { amount: "1000", asset, recurrence_cycle: number }, subscriber.privateKeyPem));
+    const pay = (invoice) => postJson(`${offerUrl}/resolutions/${invoice.body.resolution_id}/status`, { status: "invoice_paid" });
+    const statusOf = async (subscriber) =>
+      (await getJson(`${offerUrl}/recurrence-status?approval_id=${subscriptionId(subscriber.publicKeyPem)}`)).body;
+
+    // Both start at cycle 1. One payer's cycle does not move the other's.
+    const aliceOne = await cycle(alice, 1);
+    const bobOne = await cycle(bob, 1);
+    assert.deepEqual([aliceOne.status, bobOne.status], [201, 201]);
+    assert.equal(aliceOne.body.recurrence.approval_id, subscriptionId(alice.publicKeyPem));
+
+    // Alice cannot skip ahead, or request cycle 1 twice, while it is unpaid.
+    const skipped = await cycle(alice, 2);
+    const repeated = await cycle(alice, 1);
+    assert.deepEqual([skipped.status, skipped.body.error.code], [409, "INVALID_RECURRENCE_CYCLE"]);
+    assert.equal(skipped.body.error.details.next_cycle, 1);
+    assert.deepEqual([repeated.status, repeated.body.error.code], [409, "RECURRENCE_CYCLE_OUTSTANDING"]);
+
+    // Payment is what advances a subscription.
+    await pay(aliceOne);
+    const aliceTwo = await cycle(alice, 2);
+    await pay(aliceTwo);
+    // Both cycles are paid. A wallet cannot even sign a third: the signed terms
+    // rule it out before anything is sent. And the resolver refuses another
+    // request for a cycle within the cap, because the subscription is spent.
+    assert.throws(() => cycle(alice, 3), (error) => error.code === "RECURRENCE_CYCLE_CAP_REACHED");
+    const capped = await cycle(alice, 2);
+    assert.equal(aliceTwo.status, 201);
+    assert.deepEqual([capped.status, capped.body.error.code], [409, "RECURRENCE_CYCLE_CAP_REACHED"]);
+
+    // Bob is untouched by Alice reaching her cap.
+    const aliceStatus = await statusOf(alice);
+    const bobStatus = await statusOf(bob);
+    assert.deepEqual(
+      [aliceStatus.cycles_paid, aliceStatus.cap_reached, aliceStatus.cycle_cap_remaining, aliceStatus.next_cycle],
+      [2, true, 0, undefined]
+    );
+    assert.deepEqual([bobStatus.cycles_paid, bobStatus.next_cycle, bobStatus.outstanding.cycle], [0, 1, 1]);
+    const summary = (await getJson(`${offerUrl}/recurrence-status`)).body;
+    assert.deepEqual([summary.subscriptions, summary.cycles_created, summary.cycles_paid], [2, 3, 2]);
   });
+});
+
+test("a recurring cycle request must be signed by its subscription's key", async () => {
+  await withServer(async (baseUrl) => {
+    const created = await postJson(`${baseUrl}/demo/offers`, {
+      amount: "1000",
+      recurrence: { interval: "daily", amount: "1000", cap_cycles: 5 }
+    });
+    const offer = created.body.offer;
+    const invoiceUrl = `${baseUrl}/offers/${offer.offer_id}/invoice`;
+    const asset = { asset_type: "ckb", symbol: "CKB" };
+    const alice = generateOfferKeyPair();
+    const mallory = generateOfferKeyPair();
+    const aliceRequest = signRecurrenceRequest(offer, { amount: "1000", asset, recurrence_cycle: 1 }, alice.privateKeyPem);
+    const malloryRequest = signRecurrenceRequest(offer, { amount: "1000", asset, recurrence_cycle: 1 }, mallory.privateKeyPem);
+    const codeOf = async (body) => {
+      const result = await postJson(invoiceUrl, body);
+      return [result.status, result.body.error?.code];
+    };
+
+    // No proof at all, as a pre-subscription client would send.
+    assert.deepEqual(await codeOf({ amount: "1000", asset, recurrence_cycle: 1 }), [400, "SUBSCRIPTION_PROOF_REQUIRED"]);
+    // Mallory names Alice's subscription with her own key and signature.
+    assert.deepEqual(
+      await codeOf({ ...malloryRequest, approval_id: aliceRequest.approval_id }),
+      [403, "SUBSCRIPTION_KEY_MISMATCH"]
+    );
+    // Mallory replays Alice's signature on a different cycle.
+    assert.deepEqual(await codeOf({ ...aliceRequest, recurrence_cycle: 2 }), [403, "INVALID_SUBSCRIPTION_SIGNATURE"]);
+    // None of that created an invoice, so none of it used anything of Alice's.
+    const resolutions = await getJson(`${baseUrl}/offers/${offer.offer_id}/resolutions`);
+    assert.equal(resolutions.body.resolutions.length, 0);
+    assert.deepEqual(await codeOf(aliceRequest), [201, undefined]);
+
+    const readiness = await postJson(`${baseUrl}/offers/${offer.offer_id}/check`, { amount: "1000", asset, recurrence_cycle: 1 });
+    assert.equal(readiness.body.ready, false);
+    assert.equal(readiness.body.checks.find((item) => item.id === "subscription").code, "SUBSCRIPTION_PROOF_REQUIRED");
+  });
+});
+
+test("an unpaid recurring cycle is released when its invoice lapses", async () => {
+  let clock = () => Date.now();
+  const invoiceAdapter = new MockInvoiceAdapter({ invoiceTtlSeconds: 60, now: () => clock() });
+  await withServer(async (baseUrl) => {
+    const created = await postJson(`${baseUrl}/demo/offers`, {
+      amount: "1000",
+      recurrence: { interval: "daily", amount: "1000", cap_cycles: 1 }
+    });
+    const offer = created.body.offer;
+    const subscriber = generateOfferKeyPair();
+    const request = signRecurrenceRequest(
+      offer,
+      { amount: "1000", asset: { asset_type: "ckb", symbol: "CKB" }, recurrence_cycle: 1 },
+      subscriber.privateKeyPem
+    );
+    const invoiceUrl = `${baseUrl}/offers/${offer.offer_id}/invoice`;
+
+    // The first invoice for cycle 1 is never paid and runs out.
+    clock = () => Date.now() - 3600_000;
+    const lapsed = await postJson(invoiceUrl, request, { "idempotency-key": "sub:1" });
+    clock = () => Date.now();
+    // Cycle 1 again under a new key: the cap of one cycle was not spent.
+    const fresh = await postJson(invoiceUrl, request, { "idempotency-key": "sub:1:1" });
+
+    assert.deepEqual([lapsed.status, fresh.status], [201, 201]);
+    assert.equal(fresh.body.recurrence.cycle, 1);
+    assert.notEqual(fresh.body.invoice, lapsed.body.invoice);
+  }, { invoiceAdapter });
 });
 
 test("rejects Fiber Address username collisions", async () => {

@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import pg from "pg";
+import { assertInvoiceCapacity } from "./resolution-rules.js";
 import { normalizeUsername } from "./store.js";
 
 export class PostgresOfferStore {
@@ -149,15 +150,27 @@ export class PostgresOfferStore {
         }
       }
 
-      const priorResult = await client.query(
-        "SELECT * FROM fiber_resolutions WHERE offer_id = $1 AND status <> 'invoice_failed' ORDER BY created_at",
-        [offerId]
-      );
-      const prior = priorResult.rows.map(resolutionRow);
-      if (entry.offer.single_use && prior.length > 0) {
-        throw storeError("single-use offer already produced an invoice", "OFFER_ALREADY_USED", 409);
-      }
-      const recurrence = recurrenceReservation(entry.offer, input.request, prior);
+      // Only single-use and recurring offers are limited by what was issued
+      // before; a plain reusable offer needs no history at all. Resolutions
+      // that ended unpaid never count, so they are not even read.
+      // A recurring offer that is not single-use is limited per subscription,
+      // so only that subscription's rows matter, however many payers it has.
+      const limited = entry.offer.single_use || entry.offer.recurrence;
+      const onlySubscription =
+        entry.offer.recurrence && !entry.offer.single_use ? input.request.approval_id ?? "" : null;
+      const prior = limited
+        ? (
+            await client.query(
+              `SELECT * FROM fiber_resolutions
+               WHERE offer_id = $1
+                 AND status NOT IN ('invoice_expired', 'invoice_failed', 'invoice_cancelled')
+                 AND ($2::text IS NULL OR recurrence ->> 'approval_id' = $2)
+               ORDER BY created_at`,
+              [offerId, onlySubscription]
+            )
+          ).rows.map(resolutionRow)
+        : [];
+      const recurrence = assertInvoiceCapacity(entry.offer, input.request, prior);
       const now = new Date().toISOString();
       const id = `res_${randomUUID()}`;
       const history = [{ status: "invoice_pending", at: now, source: "resolver" }];
@@ -252,6 +265,17 @@ export class PostgresOfferStore {
   }
 
   async updateResolutionStatus(offerId, resolutionId, update) {
+    return (await this.#writeStatus(offerId, resolutionId, update, undefined)).record;
+  }
+
+  // Moves a resolution to `update.status` only if it is still in `update.from`.
+  // The row is locked for the check and the write, so of two replicas or
+  // workers racing on one resolution exactly one gets applied: true.
+  async transitionResolution(offerId, resolutionId, update) {
+    return this.#writeStatus(offerId, resolutionId, update, update.from);
+  }
+
+  async #writeStatus(offerId, resolutionId, update, expectedStatus) {
     return this.#transaction(async (client) => {
       const currentResult = await client.query(
         "SELECT * FROM fiber_resolutions WHERE offer_id = $1 AND resolution_id = $2 FOR UPDATE",
@@ -259,6 +283,9 @@ export class PostgresOfferStore {
       );
       if (!currentResult.rows[0]) throw storeError("resolution_id does not exist", "RESOLUTION_NOT_FOUND", 404);
       const current = resolutionRow(currentResult.rows[0]);
+      if (expectedStatus !== undefined && current.status !== expectedStatus) {
+        return { applied: false, record: current };
+      }
       const now = new Date().toISOString();
       const history = [
         ...(current.status_history ?? []),
@@ -284,7 +311,7 @@ export class PostgresOfferStore {
           timestamps.failed_at, timestamps.cancelled_at
         ]
       );
-      return resolutionRow(result.rows[0]);
+      return { applied: true, record: resolutionRow(result.rows[0]) };
     });
   }
 
@@ -427,38 +454,6 @@ export class PostgresOfferStore {
       client.release();
     }
   }
-}
-
-function recurrenceReservation(offer, request, prior) {
-  if (!offer.recurrence) {
-    if (request.recurrence_cycle !== undefined) {
-      throw storeError("offer does not define recurring payment terms", "RECURRENCE_NOT_CONFIGURED", 400);
-    }
-    return undefined;
-  }
-  const terms = offer.recurrence;
-  if (BigInt(request.amount) !== BigInt(terms.amount)) {
-    throw storeError(`recurring cycle amount must equal ${terms.amount}`, "RECURRENCE_AMOUNT_MISMATCH", 400);
-  }
-  const cycles = prior.filter((resolution) => resolution.recurrence);
-  const expected = cycles.length + 1;
-  const requested = request.recurrence_cycle === undefined ? expected : Number(request.recurrence_cycle);
-  if (!Number.isSafeInteger(requested) || requested !== expected) {
-    throw storeError(`next recurrence cycle must be ${expected}`, "INVALID_RECURRENCE_CYCLE", 409);
-  }
-  if (terms.cap_cycles !== undefined && expected > terms.cap_cycles) {
-    throw storeError("recurring payment cycle cap has been reached", "RECURRENCE_CYCLE_CAP_REACHED", 409);
-  }
-  const reserved = cycles.reduce((total, resolution) => total + BigInt(resolution.amount), 0n);
-  if (terms.spending_cap_total !== undefined && reserved + BigInt(terms.amount) > BigInt(terms.spending_cap_total)) {
-    throw storeError("recurring payment spending cap has been reached", "RECURRENCE_SPENDING_CAP_REACHED", 409);
-  }
-  return clean({
-    cycle: expected,
-    interval: terms.interval,
-    scheduled_for: request.scheduled_for,
-    approval_id: request.approval_id
-  });
 }
 
 function offerRow(row) {
