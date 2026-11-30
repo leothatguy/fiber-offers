@@ -259,8 +259,14 @@ A value that is too high lets a client choose its own address and evade the
 limits; a value that is too low limits your proxy instead of your clients.
 
 Operator login, offer revocation and QR rendering are rate limited along with
-readiness checks and invoice creation. If the limiter's Redis is unreachable,
-requests are served unlimited and the failure is logged; set
+readiness checks and invoice creation: `RESOLVER_RATE_LIMIT_MAX` requests
+(default 120) per client and kind of request in each
+`RESOLVER_RATE_LIMIT_WINDOW_MS` (default one minute). Public reads (an offer,
+a resolution, a receipt, a Fiber Address lookup) get a looser limit of their
+own, `RESOLVER_READ_RATE_LIMIT_MAX`, five times the other by default. A caller
+holding the API key is not held to the read limit, so a merchant's backend can
+read resolutions as fast as webhooks announce them. If the limiter's Redis is
+unreachable, requests are served unlimited and the failure is logged; set
 `RESOLVER_RATE_LIMIT_FAIL_OPEN=false` to answer `503` instead.
 
 ## PostgreSQL
@@ -337,7 +343,7 @@ FIBER_RPC_PASSWORD=secret \
 npm run dev
 ```
 
-The resolver reads the node's network from `node_info` on mainnet and testnet and refuses offers signed for a different one. On a private chain, set `FIBER_NETWORK=dev` so the same check applies. `FIBER_RPC_TIMEOUT_MS` (default `15000`) bounds every call to the node. `FIBER_INVOICE_TTL_SECONDS` (default `900`) is how long each issued invoice stays payable.
+The resolver reads the node's network from `node_info` on mainnet and testnet and refuses offers signed for a different one. On a private chain, set `FIBER_NETWORK=dev` so the same check applies. `FIBER_RPC_TIMEOUT_MS` (default `15000`) bounds every call to the node. The node's identity, chain and token list are read from `node_info` and reused for `FIBER_NODE_INFO_TTL_MS` (default `30000`; `0` asks every time), so an invoice request costs the node one call, not two; registering an offer always asks the node afresh. `FIBER_INVOICE_TTL_SECONDS` (default `900`) is how long each issued invoice stays payable.
 
 ### Token (UDT and RGB++) offers
 
@@ -494,14 +500,20 @@ FIBER_RPC_URL=http://127.0.0.1:8227 \
 npm run dev
 ```
 
-Useful controls:
+Useful controls, with their defaults:
 
 ```text
 RESOLVER_WORKERS_RUN_ON_START=true
 RESOLVER_SETTLEMENT_SYNC_INTERVAL_MS=3000
+RESOLVER_SETTLEMENT_SYNC_BATCH_SIZE=200
+RESOLVER_SETTLEMENT_SYNC_CONCURRENCY=8
 RESOLVER_WEBHOOK_RETRY_INTERVAL_MS=30000
+RESOLVER_WEBHOOK_BATCH_SIZE=50
+RESOLVER_WEBHOOK_CONCURRENCY=5
 RESOLVER_WEBHOOK_MAX_ATTEMPTS=8
 RESOLVER_WEBHOOK_RETRY_MIN_AGE_MS=30000
+RESOLVER_WEBHOOK_RETRY_MAX_DELAY_MS=3600000
+RESOLVER_WEBHOOK_EVENT_RETENTION_DAYS=30
 RESOLVER_WEBHOOK_TIMEOUT_MS=10000
 RESOLVER_RATE_LIMIT_WINDOW_MS=60000
 RESOLVER_RATE_LIMIT_MAX=120
@@ -509,8 +521,45 @@ RESOLVER_RATE_LIMIT_MAX=120
 
 Worker status is exposed in `GET /diagnostics`.
 
-The interval-based workers are the local, no-Redis fallback. Do not enable them
-on horizontally scaled API replicas; use `npm run worker` instead.
+### What a pass does
+
+Neither pass reads every offer. Each asks the store for what is due, a bounded
+batch at a time, and goes on to the next batch while batches come back full and
+it has time left, which is 80% of its interval. A pass that runs out of time
+reports `has_more: true` and the next one carries on.
+
+- **The settlement pass** (every `RESOLVER_SETTLEMENT_SYNC_INTERVAL_MS`) takes
+  the invoices that still await an outcome, the ones it asked about longest ago
+  first, `RESOLVER_SETTLEMENT_SYNC_BATCH_SIZE` at a time, and asks the node
+  about `RESOLVER_SETTLEMENT_SYNC_CONCURRENCY` of them at once. An invoice with
+  an outcome is never read again. With more invoices open than the node can
+  answer for within one interval, each is simply asked about less often.
+- **The delivery pass** (every `RESOLVER_WEBHOOK_RETRY_INTERVAL_MS`) takes the
+  webhook deliveries that are due, `RESOLVER_WEBHOOK_BATCH_SIZE` at a time, and
+  makes `RESOLVER_WEBHOOK_CONCURRENCY` at once. A failed delivery waits
+  `RESOLVER_WEBHOOK_RETRY_MIN_AGE_MS`, then twice as long after each further
+  failure, up to `RESOLVER_WEBHOOK_RETRY_MAX_DELAY_MS`. After
+  `RESOLVER_WEBHOOK_MAX_ATTEMPTS` attempts it is marked `dead` and left for an
+  operator ([Retries](resolver-api.md#retries)). The pass also removes events
+  older than `RESOLVER_WEBHOOK_EVENT_RETENTION_DAYS` that have nothing left to
+  deliver; `0` keeps them for ever.
+
+With PostgreSQL, work is claimed: a worker takes rows with
+`FOR UPDATE SKIP LOCKED`, an invoice it has asked about is not due again for
+most of an interval, and a delivery is held under a lease until its answer is
+recorded. Two workers, or the passes of two replicas, therefore never ask about
+the same invoice twice in an interval or send the same delivery at once. If a
+worker dies, its deliveries become due again when the lease runs out.
+
+The interval-based workers inside the resolver are the no-Redis arrangement.
+With several API replicas, prefer `npm run worker`: one place to look for the
+passes' logs and status. Running the in-process workers on each replica is safe
+with PostgreSQL, for the reason above, but each replica then spends connections
+and time on passes.
+
+A new event waits for the next delivery pass, so a webhook can arrive up to
+`RESOLVER_WEBHOOK_RETRY_INTERVAL_MS` after the payment it reports. Lower the
+interval if that matters.
 
 ## Hosted Demo Notes
 

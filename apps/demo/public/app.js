@@ -840,15 +840,14 @@ async function refreshOperatorData() {
   }
 
   const [resolutions, events, webhooks] = await Promise.all([
-    api(`/offers/${state.offerResponse.offer_id}/resolutions`),
-    api(`/offers/${state.offerResponse.offer_id}/webhook-events`),
+    // The most recent page of each. The lists are paged, newest first here.
+    api(`/offers/${state.offerResponse.offer_id}/resolutions?order=desc&limit=100`),
+    api(`/offers/${state.offerResponse.offer_id}/webhook-events?order=desc&limit=100`),
     api(`/offers/${state.offerResponse.offer_id}/webhooks`)
   ]);
-  state.resolutions = resolutions.resolutions
-    .slice()
-    .reverse()
-    .map((record) => resolutionFromRecord(record));
-  state.webhookEvents = events.events ?? [];
+  state.resolutions = resolutions.resolutions.map((record) => resolutionFromRecord(record));
+  // The rest of this page reads events oldest first.
+  state.webhookEvents = (events.events ?? []).slice().reverse();
   state.webhooks = webhooks.webhooks ?? [];
   renderLog();
   renderWebhookSubscriptions();
@@ -1608,7 +1607,7 @@ function webhookDeliverySummary(webhookId) {
     .filter((delivery) => delivery.webhook_id === webhookId);
   if (deliveries.length === 0) return "No deliveries";
   const delivered = deliveries.filter((delivery) => delivery.status === "delivered").length;
-  const failed = deliveries.filter((delivery) => delivery.status === "failed").length;
+  const failed = deliveries.filter((delivery) => delivery.status === "failed" || delivery.status === "dead").length;
   const pending = deliveries.filter((delivery) => delivery.status === "pending").length;
   return `${delivered} delivered · ${pending} pending · ${failed} failed`;
 }
@@ -1661,7 +1660,7 @@ function renderWebhookOutbox(events) {
   for (const event of events.slice().reverse().slice(0, 6)) {
     const deliveries = event.deliveries ?? [];
     const delivered = deliveries.filter((delivery) => delivery.status === "delivered").length;
-    const failed = deliveries.filter((delivery) => delivery.status === "failed").length;
+    const failed = deliveries.filter((delivery) => delivery.status === "failed" || delivery.status === "dead").length;
     const pending = deliveries.filter((delivery) => delivery.status === "pending").length;
     const detail =
       deliveries.length === 0

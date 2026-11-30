@@ -150,6 +150,12 @@ export function createServer(options = {}) {
       windowMs: positiveInteger(options.rateLimitWindowMs ?? process.env.RESOLVER_RATE_LIMIT_WINDOW_MS, 60000),
       max: positiveInteger(options.rateLimitMax ?? process.env.RESOLVER_RATE_LIMIT_MAX, 120)
         })),
+    // Public reads (an offer, a resolution, a receipt, a Fiber Address) get a
+    // looser limit than requests that do work: five times as many by default.
+    readRateLimitMax: positiveInteger(
+      options.readRateLimitMax ?? process.env.RESOLVER_READ_RATE_LIMIT_MAX,
+      positiveInteger(options.rateLimitMax ?? process.env.RESOLVER_RATE_LIMIT_MAX, 120) * 5
+    ),
     enforceNodeOwnership: options.enforceNodeOwnership ?? invoiceAdapter.mode === "fiber-rpc",
     invoiceLocks: new Map()
   };
@@ -221,7 +227,8 @@ export function createServer(options = {}) {
 //   demo: true         the route exists only when RESOLVER_DEMO_MODE=true
 //   query              the route applies only when this query parameter is given
 //   offer: true        `:offerId` must name a stored offer (404 otherwise)
-//   rateLimit          per-client limit, applied before anything is looked up
+//   rateLimit          per-client limit, applied before anything is looked up;
+//                      with `reads`, the looser limit for reads
 
 const PATH_PARAMETERS = {
   offerId: "0x[0-9a-f]{64}",
@@ -263,9 +270,14 @@ const ROUTES = [
   route("GET", "/offers", { access: "operator" }, listOffers),
   route("POST", "/offers", { access: "operator" }, registerOffer),
   route("POST", "/fiber-addresses", { access: "operator" }, bindFiberAddress),
-  route("GET", "/.well-known/fiberoffer/:username", { access: "public" }, lookupFiberAddress),
+  route(
+    "GET",
+    "/.well-known/fiberoffer/:username",
+    { access: "public", rateLimit: { scope: "address-read", reads: true } },
+    lookupFiberAddress
+  ),
 
-  route("GET", "/offers/:offerId", { access: "public", offer: true }, async ({ response, context, entry, origin }) => {
+  route("GET", "/offers/:offerId", { access: "public", offer: true, rateLimit: { scope: "offer-read", reads: true } }, async ({ response, context, entry, origin }) => {
     const username = await context.store.getUsernameForOffer(entry.offer.offer_id);
     sendJson(response, 200, offerResponse(entry, origin, username));
   }),
@@ -332,7 +344,7 @@ const ROUTES = [
   route(
     "GET",
     "/offers/:offerId/resolutions/:resolutionId",
-    { access: "public", offer: true },
+    { access: "public", offer: true, rateLimit: { scope: "resolution-read", reads: true } },
     async ({ response, context, params, origin }) => {
       const resolution = await storedResolution(context, params);
       sendJson(response, 200, publicResolution(resolution, origin, params.offerId));
@@ -341,7 +353,7 @@ const ROUTES = [
   route(
     "GET",
     "/offers/:offerId/resolutions/:resolutionId/receipt.json",
-    { access: "public", offer: true },
+    { access: "public", offer: true, rateLimit: { scope: "receipt-read", reads: true } },
     async ({ response, context, params, entry, origin }) => {
       const resolution = await storedResolution(context, params);
       sendJson(response, 200, receiptResponse(entry, resolution, origin));
@@ -354,11 +366,12 @@ const ROUTES = [
     "GET",
     "/offers/:offerId/resolutions",
     { access: "operator", offer: true },
-    async ({ response, context, params, origin }) => {
-      const resolutions = await context.store.getResolutions(params.offerId);
+    async ({ response, context, params, origin, url }) => {
+      const page = await context.store.listResolutionsPage(params.offerId, pageOptions(url, "asc"));
       sendJson(response, 200, {
         offer_id: params.offerId,
-        resolutions: resolutions.map((resolution) => publicResolution(resolution, origin, params.offerId))
+        resolutions: page.items.map((resolution) => publicResolution(resolution, origin, params.offerId)),
+        ...nextCursor(page)
       });
     }
   ),
@@ -366,13 +379,13 @@ const ROUTES = [
     "GET",
     "/offers/:offerId/reconciliation.:format",
     { access: "operator", offer: true },
-    async ({ response, context, params, origin }) => {
-      const report = await createReconciliationReport(context.store, params.offerId, origin);
+    async ({ response, context, params, origin, url }) => {
       if (params.format === "csv") {
-        sendCsv(response, 200, reconciliationCsv(report), `fiber-offers-${params.offerId.slice(2, 10)}.csv`);
+        // The export is the whole history, read and sent a page at a time.
+        await sendReconciliationCsv(response, context.store, params.offerId, origin);
         return;
       }
-      sendJson(response, 200, report);
+      sendJson(response, 200, await createReconciliationReport(context.store, params.offerId, origin, pageOptions(url, "asc")));
     }
   ),
   route(
@@ -473,10 +486,12 @@ const ROUTES = [
     "GET",
     "/offers/:offerId/webhook-events",
     { access: "operator", offer: true },
-    async ({ response, context, params }) => {
+    async ({ response, context, params, url }) => {
+      const page = await context.store.listWebhookEventsPage(params.offerId, pageOptions(url, "asc"));
       sendJson(response, 200, {
         offer_id: params.offerId,
-        events: (await context.store.listWebhookEvents(params.offerId)).map(publicWebhookEvent)
+        events: page.items.map(publicWebhookEvent),
+        ...nextCursor(page)
       });
     }
   ),
@@ -568,7 +583,13 @@ async function handleRequest(request, response, context) {
 
   const { route: selected, params } = matched;
   if (selected.access === "operator") requireApiKey(request, context);
-  if (selected.rateLimit) {
+  if (selected.rateLimit?.reads) {
+    // A read is limited loosely, and not at all for the operator, whose
+    // backend reads resolutions as fast as webhooks announce them.
+    if (!isOperator(request, context)) {
+      await enforceRateLimit(request, context, selected.rateLimit.scope, { max: context.readRateLimitMax });
+    }
+  } else if (selected.rateLimit) {
     await enforceRateLimit(request, context, selected.rateLimit.scope, { max: selected.rateLimit.max });
   }
 
@@ -656,17 +677,40 @@ async function receiveDemoWebhook({ request, response, context }) {
   response.end();
 }
 
-async function listOffers({ response, context, origin }) {
-  const entries = await context.store.listOffers();
-  const offers = await Promise.all(
-    entries
-      .sort((left, right) => String(right.updated_at).localeCompare(String(left.updated_at)))
-      .map(async (entry) => {
-        const username = await context.store.getUsernameForOffer(entry.offer.offer_id);
-        return offerListItem(entry, origin, username);
-      })
-  );
-  sendJson(response, 200, { offers });
+async function listOffers({ response, context, origin, url }) {
+  const page = await context.store.listOffersPage(pageOptions(url, "desc"));
+  const names = await context.store.getUsernamesForOffers(page.items.map((entry) => entry.offer.offer_id));
+  sendJson(response, 200, {
+    offers: page.items.map((entry) => offerListItem(entry, origin, names.get(entry.offer.offer_id))),
+    ...nextCursor(page)
+  });
+}
+
+// What a list route reads from its query: `limit` (1 to 500, 100 when absent),
+// `cursor` (the next_cursor of the page before) and `order` ("asc" or "desc",
+// by time of creation).
+const PAGE_LIMIT_DEFAULT = 100;
+const PAGE_LIMIT_MAX = 500;
+
+function pageOptions(url, defaultOrder) {
+  const limitText = url.searchParams.get("limit");
+  let limit = PAGE_LIMIT_DEFAULT;
+  if (limitText !== null) {
+    if (!/^[1-9][0-9]{0,2}$/.test(limitText) || Number(limitText) > PAGE_LIMIT_MAX) {
+      throw httpError(400, "INVALID_LIMIT", `limit must be an integer from 1 to ${PAGE_LIMIT_MAX}`);
+    }
+    limit = Number(limitText);
+  }
+  const order = url.searchParams.get("order") ?? defaultOrder;
+  if (order !== "asc" && order !== "desc") {
+    throw httpError(400, "INVALID_ORDER", 'order must be "asc" or "desc"');
+  }
+  return { limit, order, cursor: url.searchParams.get("cursor") ?? undefined };
+}
+
+// next_cursor is present only when another page follows.
+function nextCursor(page) {
+  return page.next_cursor ? { next_cursor: page.next_cursor } : {};
 }
 
 async function registerOffer({ request, response, context, origin }) {
@@ -677,7 +721,8 @@ async function registerOffer({ request, response, context, origin }) {
     throw httpError(400, verification.code, verification.message);
   }
 
-  const ownership = await verifyOfferNodeOwnership(offer, context);
+  // Registering is rare and its answer is stored, so the node is asked now.
+  const ownership = await verifyOfferNodeOwnership(offer, context, { fresh: true });
   await assertOfferAssetsSupported(offer, context);
 
   const entry = await context.store.upsertOffer(offer, encodedOffer, {
@@ -783,7 +828,7 @@ async function createDemoOffer(body, origin, context) {
   const username = optionalUsername(body.username);
   const assets = body.assets ?? [{ asset_type: body.asset_type ?? "ckb", symbol: body.symbol ?? "CKB" }];
   const pricing = demoOfferPricing(body);
-  const nodeIdentity = await configuredNodeIdentity(context);
+  const nodeIdentity = await configuredNodeIdentity(context, { fresh: true });
   const offer = createSignedOffer(
     {
       node_id: nodeIdentity?.node_id ?? body.node_id ?? demoNodeId(),
@@ -1082,8 +1127,9 @@ async function applyResolutionTransition(context, offerId, current, nextStatus, 
   return { applied: true, record, webhookEvent, previous_status: from };
 }
 
-async function syncResolutionFromInvoiceSource(context, offerId, resolutionId, origin) {
-  const current = await context.store.getResolution(offerId, resolutionId);
+// `known` is the resolution when the caller has just read it.
+async function syncResolutionFromInvoiceSource(context, offerId, resolutionId, origin, known = undefined) {
+  const current = known ?? (await context.store.getResolution(offerId, resolutionId));
   if (!current) throw httpError(404, "RESOLUTION_NOT_FOUND", "resolution_id was not found");
 
   const paymentHash = current.invoice?.payment_hash ?? current.payment_hash;
@@ -1149,8 +1195,7 @@ async function syncResolutionFromInvoiceSource(context, offerId, resolutionId, o
 // A live invoice is settled by asking the node, which is the authority on
 // whether it expired or was paid at the last moment. A mock invoice has no
 // node, so the clock decides.
-async function settleOverdueResolutions(context, offerId, origin, resolutions = undefined) {
-  const records = resolutions ?? (await context.store.getResolutions(offerId));
+async function settleOverdueResolutions(context, offerId, origin, records) {
   const now = Date.now();
   let expired = 0;
   for (const record of records) {
@@ -1184,11 +1229,11 @@ async function settleOpenResolutions(context, entry, origin, approvalId = undefi
   // A recurring offer is limited per subscription, so only the requesting
   // subscription's invoices matter, however many subscribers the offer has.
   const onlySubscription = entry.offer.recurrence && !entry.offer.single_use;
-  const open = (await context.store.getResolutions(offerId)).filter(
-    (record) =>
-      ["invoice_created", "invoice_received"].includes(record.status) &&
-      (!onlySubscription || record.recurrence?.approval_id === approvalId)
-  );
+  // Only the open ones are read, and of a subscription only its own, so the
+  // cost does not grow with the offer's history or its number of subscribers.
+  const open = (
+    await context.store.getOpenResolutions(offerId, onlySubscription && approvalId !== undefined ? { approvalId } : {})
+  ).filter((record) => !onlySubscription || record.recurrence?.approval_id === approvalId);
   if (open.length === 0) return;
 
   const overdue = [];
@@ -1325,15 +1370,27 @@ async function checkOfferReadiness(entry, body, context, origin, options = {}) {
       warnCheck("settlement", "Earlier invoices could not be brought up to date with the Fiber node", error.code)
     );
   }
-  const priorResolutions = await context.store.getResolutions(entry.offer.offer_id);
+  // Only what the rules need is read, never the offer's whole history: a plain
+  // reusable offer is not limited by earlier invoices at all, a single-use
+  // offer by those that did not end unpaid, a recurring one by those of the
+  // requesting subscription.
+  const offerId = entry.offer.offer_id;
+  const onlySubscription = entry.offer.recurrence && !entry.offer.single_use && body?.approval_id !== undefined;
+  const priorResolutions =
+    entry.offer.single_use || entry.offer.recurrence
+      ? await context.store.getCountedResolutions(offerId, onlySubscription ? { approvalId: body.approval_id } : {})
+      : [];
   const suppliedInvoice = invoiceFromReadinessBody(body);
   // The check may be about an invoice this offer already issued (the post-invoice
   // check) or an idempotent retry of an earlier request. Neither is a new use of
   // the offer, so that resolution must not be counted against itself.
-  const underCheck = resolutionUnderCheck(priorResolutions, {
-    invoice: suppliedInvoice,
-    idempotencyKey: options.idempotencyKey
-  });
+  const underCheck = resolutionUnderCheck(
+    [
+      typeof suppliedInvoice === "string" ? await context.store.findResolutionByInvoice(offerId, suppliedInvoice) : undefined,
+      options.idempotencyKey ? await context.store.findResolutionByIdempotencyKey(offerId, options.idempotencyKey) : undefined
+    ].filter(Boolean),
+    { invoice: suppliedInvoice, idempotencyKey: options.idempotencyKey }
+  );
   const current = underCheck?.resolution;
 
   if (suppliedInvoice) {
@@ -1589,72 +1646,113 @@ function publicWebhook(webhook, options = {}) {
 }
 
 // Delivery history as recorded. Response bodies were stored by earlier
-// versions; they are not returned.
+// versions; they are not returned. Nor is the worker's hold on a delivery.
 function publicWebhookEvent(event) {
   return {
     ...event,
-    deliveries: (event.deliveries ?? []).map(({ response_body: _body, ...delivery }) => delivery)
+    deliveries: (event.deliveries ?? []).map(({ response_body: _body, locked_until: _lease, ...delivery }) => delivery)
   };
 }
 
+// An operator's request to deliver one offer's events now, whatever their
+// schedule: those never attempted and, with `retryFailed`, those that failed
+// or were given up on. Deliveries a worker is making at this moment are left
+// to it.
 async function drainWebhookEvents(context, offerId, options = {}) {
-  const events = await context.store.listWebhookEvents(offerId);
-  const webhooks = await context.store.listWebhooks(offerId);
-  const webhookById = new Map(webhooks.map((webhook) => [webhook.id, webhook]));
-  const selectedEvents = options.eventId ? events.filter((event) => event.id === options.eventId) : events;
-
-  if (options.eventId && selectedEvents.length === 0) {
+  if (options.eventId && !(await context.store.getWebhookEvent(offerId, options.eventId))) {
     throw httpError(404, "WEBHOOK_EVENT_NOT_FOUND", "webhook event was not found");
   }
 
-  const deliveries = [];
-  for (const event of selectedEvents) {
-    for (const delivery of event.deliveries) {
-      if (!shouldAttemptWebhookDelivery(delivery, options)) continue;
-
-      const webhook = webhookById.get(delivery.webhook_id);
-      if (!webhook || webhook.disabled) {
-        const updated = await context.store.updateWebhookDelivery(offerId, event.id, delivery.webhook_id, {
-          status: "failed",
-          error: { message: "webhook subscription is missing or disabled" }
-        });
-        deliveries.push(publicDeliveryResult(event.id, updated));
-        continue;
-      }
-
-      const result = await deliverWebhookEvent(event, webhook, delivery, {
-        timeoutMs: context.webhookDeliveryTimeoutMs,
-        allowPrivateTargets: context.allowPrivateWebhookTargets,
-        lookup: context.webhookLookup
-      });
-      const updated = await context.store.updateWebhookDelivery(offerId, event.id, delivery.webhook_id, result);
-      deliveries.push(publicDeliveryResult(event.id, updated));
-    }
-  }
+  const policy = context.backgroundWorkers.config;
+  const limit = policy.webhookBatchSize;
+  const claims = await context.store.claimPendingDeliveries(limit, {
+    offerId,
+    eventId: options.eventId,
+    statuses: options.retryFailed ? ["pending", "failed", "dead"] : ["pending"],
+    ignoreSchedule: true,
+    leaseMs: webhookLeaseMs(context, policy)
+  });
+  const deliveries = await mapWithConcurrency(claims, policy.webhookConcurrency, (claim) =>
+    attemptWebhookDelivery(context, claim, policy)
+  );
 
   return {
     offer_id: offerId,
-    attempted: deliveries.length,
-    delivered: deliveries.filter((delivery) => delivery.status === "delivered").length,
-    failed: deliveries.filter((delivery) => delivery.status === "failed").length,
+    ...webhookDeliveryCounts(deliveries),
+    // More were due than one call takes; call again for the rest.
+    has_more: claims.length === limit,
     deliveries
   };
 }
 
-function shouldAttemptWebhookDelivery(delivery, options = {}) {
-  if (delivery.status === "delivered") return false;
-  if (delivery.status === "failed" && !options.retryFailed) return false;
-
-  if (delivery.status === "failed" && options.maxAttempts !== undefined && (delivery.attempts ?? 0) >= options.maxAttempts) {
-    return false;
+// Makes one attempt at one claimed delivery and records the outcome, which
+// also releases the claim. A failure is retried later, each wait twice the
+// last; after `webhookMaxAttempts` attempts the delivery is marked dead and
+// left for an operator.
+async function attemptWebhookDelivery(context, claim, policy) {
+  const { offer_id: offerId, event, delivery, webhook } = claim;
+  let outcome;
+  if (!webhook || webhook.disabled) {
+    // There is nobody to deliver to, and retrying will not change that.
+    outcome = { status: "dead", error: { message: "webhook subscription is missing or disabled" } };
+  } else {
+    outcome = await deliverWebhookEvent(event, webhook, delivery, {
+      timeoutMs: context.webhookDeliveryTimeoutMs,
+      allowPrivateTargets: context.allowPrivateWebhookTargets,
+      lookup: context.webhookLookup
+    });
+    if (outcome.status === "failed") {
+      const attempts = (delivery.attempts ?? 0) + 1;
+      if (attempts >= policy.webhookMaxAttempts) outcome = { ...outcome, status: "dead" };
+      else outcome = { ...outcome, next_attempt_at: new Date(Date.now() + webhookRetryDelayMs(attempts, policy)).toISOString() };
+    }
   }
+  const updated = await context.store.updateWebhookDelivery(offerId, event.id, delivery.webhook_id, outcome);
+  return publicDeliveryResult(event.id, updated);
+}
 
-  if (delivery.status === "failed" && options.minRetryAgeMs !== undefined && delivery.last_attempt_at) {
-    const lastAttemptAt = Date.parse(delivery.last_attempt_at);
-    if (Number.isFinite(lastAttemptAt) && Date.now() - lastAttemptAt < options.minRetryAgeMs) return false;
-  }
+// How long to wait after the given number of failed attempts: the base delay,
+// doubled for each attempt after the first, up to a ceiling. Up to a quarter is
+// added at random so that deliveries which failed together do not all come
+// back at the same instant.
+export function webhookRetryDelayMs(attempts, policy, random = Math.random) {
+  const doubled = policy.webhookRetryMinAgeMs * 2 ** Math.min(attempts - 1, 30);
+  const delay = Math.min(doubled, policy.webhookRetryMaxDelayMs);
+  return Math.round(delay * (1 + random() * 0.25));
+}
 
-  return true;
+// A claim must outlast the slowest way through a batch: every delivery ahead
+// of it in its lane timing out.
+function webhookLeaseMs(context, policy) {
+  const lanes = Math.max(1, policy.webhookConcurrency);
+  return context.webhookDeliveryTimeoutMs * Math.ceil(policy.webhookBatchSize / lanes) + 30000;
+}
+
+function webhookDeliveryCounts(deliveries) {
+  const count = (status) => deliveries.filter((delivery) => delivery.status === status).length;
+  return {
+    attempted: deliveries.length,
+    delivered: count("delivered"),
+    // Not delivered by this attempt: to be retried, or given up on.
+    failed: count("failed") + count("dead"),
+    dead: count("dead")
+  };
+}
+
+// Runs `task` over `items`, at most `concurrency` at a time, and returns the
+// results in the order of the items.
+async function mapWithConcurrency(items, concurrency, task) {
+  const results = new Array(items.length);
+  let next = 0;
+  const lanes = Array.from({ length: Math.min(Math.max(1, concurrency), items.length) }, async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await task(items[index]);
+    }
+  });
+  await Promise.all(lanes);
+  return results;
 }
 
 function publicDeliveryResult(eventId, delivery) {
@@ -1666,6 +1764,7 @@ function publicDeliveryResult(eventId, delivery) {
     attempts: delivery.attempts,
     response_status: delivery.response_status,
     error: delivery.error,
+    next_attempt_at: delivery.next_attempt_at,
     updated_at: delivery.updated_at
   };
 }
@@ -1706,15 +1805,15 @@ function normalizeWebhookEvents(events) {
   return normalized;
 }
 
-async function createReconciliationReport(store, offerId, origin) {
-  const resolutions = await store.getResolutions(offerId);
-  const rows = resolutions.map((resolution) => reconciliationRow(publicResolution(resolution, origin, offerId)));
-
+// One page of an offer's payment history, with totals over all of it.
+async function createReconciliationReport(store, offerId, origin, options) {
+  const [groups, page] = await Promise.all([store.resolutionTotals(offerId), store.listResolutionsPage(offerId, options)]);
   return {
     offer_id: offerId,
     generated_at: new Date().toISOString(),
-    totals: reconciliationTotals(rows),
-    rows
+    totals: reconciliationTotals(groups),
+    rows: page.items.map((resolution) => reconciliationRow(publicResolution(resolution, origin, offerId))),
+    ...nextCursor(page)
   };
 }
 
@@ -1741,58 +1840,78 @@ function reconciliationRow(resolution) {
   };
 }
 
-function reconciliationTotals(rows) {
+// Totals from the store's counts per status and asset.
+function reconciliationTotals(groups) {
   const by_status = {};
   const by_asset = {};
+  let resolution_count = 0;
 
-  for (const row of rows) {
-    by_status[row.status] = (by_status[row.status] ?? 0) + 1;
+  for (const group of groups) {
+    resolution_count += group.count;
+    by_status[group.status] = (by_status[group.status] ?? 0) + group.count;
 
-    const assetKey = `${row.asset_type}:${row.asset_symbol}`;
-    const previous = by_asset[assetKey] ?? {
-      asset_type: row.asset_type,
-      asset_symbol: row.asset_symbol,
+    const assetKey = `${group.asset_type}:${group.asset_symbol}`;
+    const asset = by_asset[assetKey] ?? {
+      asset_type: group.asset_type,
+      asset_symbol: group.asset_symbol,
       resolution_count: 0,
       amount_total: "0",
       statuses: {}
     };
-
-    previous.resolution_count += 1;
-    previous.amount_total = (BigInt(previous.amount_total) + BigInt(row.amount ?? "0")).toString();
-    previous.statuses[row.status] = (previous.statuses[row.status] ?? 0) + 1;
-    by_asset[assetKey] = previous;
+    asset.resolution_count += group.count;
+    asset.amount_total = (BigInt(asset.amount_total) + BigInt(group.amount_total)).toString();
+    asset.statuses[group.status] = (asset.statuses[group.status] ?? 0) + group.count;
+    by_asset[assetKey] = asset;
   }
 
-  return {
-    resolution_count: rows.length,
-    by_status,
-    by_asset
-  };
+  return { resolution_count, by_status, by_asset };
 }
 
-function reconciliationCsv(report) {
-  const headers = [
-    "resolution_id",
-    "offer_id",
-    "status",
-    "amount",
-    "asset_type",
-    "asset_symbol",
-    "payment_hash",
-    "invoice_mode",
-    "created_at",
-    "updated_at",
-    "received_at",
-    "settled_at",
-    "expired_at",
-    "failed_at",
-    "cancelled_at",
-    "settlement_reference",
-    "invoice_url",
-    "receipt_url"
-  ];
-  const rows = report.rows.map((row) => headers.map((header) => csvEscape(row[header])).join(","));
-  return [headers.join(","), ...rows].join("\n") + "\n";
+const RECONCILIATION_CSV_COLUMNS = [
+  "resolution_id",
+  "offer_id",
+  "status",
+  "amount",
+  "asset_type",
+  "asset_symbol",
+  "payment_hash",
+  "invoice_mode",
+  "created_at",
+  "updated_at",
+  "received_at",
+  "settled_at",
+  "expired_at",
+  "failed_at",
+  "cancelled_at",
+  "settlement_reference",
+  "invoice_url",
+  "receipt_url"
+];
+
+// Sends an offer's whole payment history as CSV, oldest first. It is read
+// from the store and written a page at a time, so the resolver never holds
+// more than one page of it.
+async function sendReconciliationCsv(response, store, offerId, origin) {
+  response.writeHead(200, {
+    "content-type": "text/csv; charset=utf-8",
+    "content-disposition": `attachment; filename="fiber-offers-${offerId.slice(2, 10)}.csv"`,
+    "cache-control": "no-store"
+  });
+  response.write(`${RECONCILIATION_CSV_COLUMNS.join(",")}\n`);
+  let cursor;
+  do {
+    const page = await store.listResolutionsPage(offerId, { limit: PAGE_LIMIT_MAX, order: "asc", cursor });
+    const lines = page.items.map((resolution) => {
+      const row = reconciliationRow(publicResolution(resolution, origin, offerId));
+      return RECONCILIATION_CSV_COLUMNS.map((column) => csvEscape(row[column])).join(",");
+    });
+    // Wait when the client reads more slowly than the store answers.
+    if (lines.length > 0 && !response.write(`${lines.join("\n")}\n`)) {
+      await new Promise((resolve) => response.once("drain", resolve));
+    }
+    cursor = page.next_cursor;
+  } while (cursor && !response.destroyed);
+  response.end();
 }
 
 function receiptResponse(entry, record, origin) {
@@ -1986,6 +2105,9 @@ function createBackgroundWorkers(context, options = {}) {
 
   const workers = {
     enabled: config.enabled,
+    // The batch sizes and the retry policy, also used by an operator's
+    // request to deliver now.
+    config,
     start() {
       if (state.running) return;
       state.running = true;
@@ -2031,70 +2153,154 @@ function createBackgroundWorkers(context, options = {}) {
       };
     },
     async runSettlementSyncPass() {
-      return runTask(state.settlement_sync, () => syncOpenResolutionsForAllOffers(context));
+      return runTask(state.settlement_sync, () => runSettlementPass(context, config));
     },
     async runWebhookDeliveryPass() {
-      return runTask(state.webhook_delivery, () =>
-        drainWebhookEventsForAllOffers(context, {
-          retryFailed: true,
-          maxAttempts: config.webhookMaxAttempts,
-          minRetryAgeMs: config.webhookRetryMinAgeMs
-        })
-      );
+      return runTask(state.webhook_delivery, () => runWebhookPass(context, config));
     }
   };
 
   return workers;
 }
 
-async function syncOpenResolutionsForAllOffers(context) {
-  if (context.invoiceAdapter.mode === "mock" || typeof context.invoiceAdapter.syncInvoice !== "function") {
-    // There is no node to ask, but invoices still run out: record that.
-    let expired = 0;
-    for (const entry of await context.store.listOffers()) {
-      const origin = context.publicOrigin ?? entry.offer.resolver_url;
-      expired += await settleOverdueResolutions(context, entry.offer.offer_id, origin);
+// How many per-item results a pass keeps for diagnostics.
+const PASS_RESULTS_KEPT = 50;
+
+// One settlement pass: takes the invoices that still await an outcome, the ones
+// asked about longest ago first, a bounded batch at a time, and finds out what
+// became of each. It goes on to the next batch while batches come back full and
+// the pass has time left, so its cost follows what is open, never the number of
+// offers or resolutions stored, and it ends before the next pass is due.
+// Another worker running at the same time gets different batches.
+async function runSettlementPass(context, config) {
+  const prunedReservations = await context.store.pruneStaleReservations();
+  const origins = new Map();
+  const originFor = async (offerId) => {
+    if (context.publicOrigin) return context.publicOrigin;
+    if (!origins.has(offerId)) origins.set(offerId, (await context.store.getOffer(offerId))?.offer.resolver_url);
+    return origins.get(offerId);
+  };
+
+  const deadline = Date.now() + passBudgetMs(config.settlementSyncIntervalMs);
+  const totals = { claimed: 0, checked: 0, changed: 0, expired: 0, skipped: 0, failed: 0 };
+  const kept = [];
+  let full;
+  do {
+    const claimed = await context.store.claimOpenResolutions(config.settlementBatchSize, {
+      // Leaves alone what this or another worker asked about within the interval.
+      staleMs: Math.floor(config.settlementSyncIntervalMs * 0.9)
+    });
+    const results = await mapWithConcurrency(claimed, config.settlementConcurrency, async (record) =>
+      settleClaimedResolution(context, record, await originFor(record.offer_id))
+    );
+    const count = (test) => results.filter(test).length;
+    totals.claimed += claimed.length;
+    // Asked of the node.
+    totals.checked += count((result) => result.invoice_source !== undefined || result.failed);
+    totals.changed += count((result) => result.changed);
+    totals.expired += count((result) => result.changed && result.next_status === "invoice_expired");
+    // Nothing to ask and nothing to record yet.
+    totals.skipped += count((result) => result.skipped);
+    totals.failed += count((result) => result.failed);
+    for (const result of results) {
+      if (kept.length < PASS_RESULTS_KEPT && (result.changed || result.failed || result.skipped)) kept.push(result);
     }
-    return {
-      skipped: true,
-      reason: "invoice_sync_unsupported",
-      invoice_mode: context.invoiceAdapter.mode,
-      expired
-    };
-  }
-
-  const offers = await context.store.listOffers();
-  const results = [];
-
-  for (const entry of offers) {
-    const origin = context.publicOrigin ?? entry.offer.resolver_url;
-    results.push(await syncOfferResolutions(context, entry.offer.offer_id, origin, { includeTerminal: false }));
-  }
+    full = claimed.length === config.settlementBatchSize;
+  } while (full && Date.now() < deadline);
 
   return {
-    offers: offers.length,
-    checked: results.reduce((total, result) => total + result.checked, 0),
-    changed: results.reduce((total, result) => total + result.changed, 0),
-    skipped: results.reduce((total, result) => total + result.skipped, 0),
-    failed: results.reduce((total, result) => total + result.failed, 0),
-    results
+    invoice_mode: context.invoiceAdapter.mode,
+    ...totals,
+    pruned_reservations: prunedReservations,
+    // The pass ran out of time with invoices still waiting; the next one goes on.
+    has_more: full,
+    results: kept
   };
 }
 
-async function drainWebhookEventsForAllOffers(context, options = {}) {
-  const offers = await context.store.listOffers();
-  const results = [];
+// How long a pass may keep taking batches: most of its interval, so that it
+// has ended when the next one starts. With no interval, one batch.
+function passBudgetMs(intervalMs) {
+  return Math.floor(intervalMs * 0.8);
+}
 
-  for (const entry of offers) {
-    results.push(await drainWebhookEvents(context, entry.offer.offer_id, options));
+async function settleClaimedResolution(context, record, origin) {
+  const offerId = record.offer_id;
+  if (canSyncFromInvoiceSource(context, record)) {
+    try {
+      const { resolution: _resolution, ...synced } = await syncResolutionFromInvoiceSource(context, offerId, record.id, origin, record);
+      return synced;
+    } catch (error) {
+      return {
+        offer_id: offerId,
+        resolution_id: record.id,
+        failed: true,
+        status: record.status,
+        error: { code: error.code ?? "INVOICE_SYNC_FAILED", message: error.message, details: error.details }
+      };
+    }
   }
 
+  // There is no node to ask about this one: a mock invoice, one issued in
+  // another mode, or one without a payment hash. Its lifetime still runs out.
+  const expiresAt = Date.parse(record.invoice?.expires_at ?? "");
+  if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
+    const result = await applyResolutionTransition(context, offerId, record, "invoice_expired", origin, {
+      source: "resolver",
+      note: "invoice lifetime elapsed",
+      expired_at: record.invoice.expires_at
+    });
+    if (result.applied) {
+      return { offer_id: offerId, resolution_id: record.id, changed: true, previous_status: record.status, next_status: "invoice_expired" };
+    }
+  }
   return {
-    offers: offers.length,
-    attempted: results.reduce((total, result) => total + result.attempted, 0),
-    delivered: results.reduce((total, result) => total + result.delivered, 0),
-    failed: results.reduce((total, result) => total + result.failed, 0),
-    results
+    offer_id: offerId,
+    resolution_id: record.id,
+    skipped: true,
+    status: record.status,
+    reason: !record.invoice?.payment_hash
+      ? "missing_payment_hash"
+      : context.invoiceAdapter.mode === "mock" || typeof context.invoiceAdapter.syncInvoice !== "function"
+        ? "invoice_sync_unsupported"
+        : "invoice_source_mismatch"
+  };
+}
+
+// One delivery pass: takes the deliveries that are due, a bounded batch at a
+// time while batches come back full and the pass has time left, and attempts
+// each; then removes events past their retention. Another worker running at
+// the same time gets different deliveries.
+async function runWebhookPass(context, config) {
+  const deadline = Date.now() + passBudgetMs(config.webhookDeliveryIntervalMs);
+  const totals = { attempted: 0, delivered: 0, failed: 0, dead: 0 };
+  const kept = [];
+  let full;
+  do {
+    const claims = await context.store.claimPendingDeliveries(config.webhookBatchSize, {
+      leaseMs: webhookLeaseMs(context, config)
+    });
+    const deliveries = await mapWithConcurrency(claims, config.webhookConcurrency, (claim) =>
+      attemptWebhookDelivery(context, claim, config)
+    );
+    for (const [key, value] of Object.entries(webhookDeliveryCounts(deliveries))) totals[key] += value;
+    kept.push(...deliveries.slice(0, PASS_RESULTS_KEPT - kept.length));
+    full = claims.length === config.webhookBatchSize;
+  } while (full && Date.now() < deadline);
+
+  const prunedEvents =
+    config.webhookEventRetentionMs > 0
+      ? await context.store.pruneWebhookEvents({
+          before: new Date(Date.now() - config.webhookEventRetentionMs).toISOString(),
+          limit: 500
+        })
+      : 0;
+
+  return {
+    ...totals,
+    pruned_events: prunedEvents,
+    has_more: full,
+    deliveries: kept
   };
 }
 
@@ -2105,7 +2311,13 @@ function backgroundWorkerOptionsFromEnv(env) {
     settlementSyncIntervalMs: positiveInteger(env.RESOLVER_SETTLEMENT_SYNC_INTERVAL_MS, 3000),
     webhookDeliveryIntervalMs: positiveInteger(env.RESOLVER_WEBHOOK_RETRY_INTERVAL_MS, 30000),
     webhookMaxAttempts: positiveInteger(env.RESOLVER_WEBHOOK_MAX_ATTEMPTS, 8),
-    webhookRetryMinAgeMs: positiveInteger(env.RESOLVER_WEBHOOK_RETRY_MIN_AGE_MS, 30000)
+    webhookRetryMinAgeMs: positiveInteger(env.RESOLVER_WEBHOOK_RETRY_MIN_AGE_MS, 30000),
+    webhookRetryMaxDelayMs: positiveInteger(env.RESOLVER_WEBHOOK_RETRY_MAX_DELAY_MS, 3600000),
+    webhookBatchSize: positiveInteger(env.RESOLVER_WEBHOOK_BATCH_SIZE, 50),
+    webhookConcurrency: positiveInteger(env.RESOLVER_WEBHOOK_CONCURRENCY, 5),
+    webhookEventRetentionMs: positiveInteger(env.RESOLVER_WEBHOOK_EVENT_RETENTION_DAYS, 30) * 86400000,
+    settlementBatchSize: positiveInteger(env.RESOLVER_SETTLEMENT_SYNC_BATCH_SIZE, 200),
+    settlementConcurrency: positiveInteger(env.RESOLVER_SETTLEMENT_SYNC_CONCURRENCY, 8)
   };
 }
 
@@ -2115,8 +2327,19 @@ function normalizeBackgroundWorkerOptions(options = {}) {
     runOnStart: Boolean(options.runOnStart),
     settlementSyncIntervalMs: positiveInteger(options.settlementSyncIntervalMs, 30000),
     webhookDeliveryIntervalMs: positiveInteger(options.webhookDeliveryIntervalMs, 30000),
-    webhookMaxAttempts: positiveInteger(options.webhookMaxAttempts, 8),
-    webhookRetryMinAgeMs: positiveInteger(options.webhookRetryMinAgeMs, 30000)
+    // Attempts before a delivery is given up on.
+    webhookMaxAttempts: Math.max(1, positiveInteger(options.webhookMaxAttempts, 8)),
+    // The wait after the first failure; each later wait is twice the last.
+    webhookRetryMinAgeMs: positiveInteger(options.webhookRetryMinAgeMs, 30000),
+    webhookRetryMaxDelayMs: positiveInteger(options.webhookRetryMaxDelayMs, 3600000),
+    // How many deliveries one pass takes, and how many it makes at a time.
+    webhookBatchSize: Math.max(1, positiveInteger(options.webhookBatchSize, 50)),
+    webhookConcurrency: Math.max(1, positiveInteger(options.webhookConcurrency, 5)),
+    // Events with nothing left to deliver are removed after this long. 0 keeps them.
+    webhookEventRetentionMs: positiveInteger(options.webhookEventRetentionMs, 30 * 86400000),
+    // How many open invoices one pass asks about, and how many at a time.
+    settlementBatchSize: Math.max(1, positiveInteger(options.settlementBatchSize, 200)),
+    settlementConcurrency: Math.max(1, positiveInteger(options.settlementConcurrency, 8))
   };
 }
 
@@ -2443,10 +2666,12 @@ function offerListItem(entry, origin, username = undefined) {
   };
 }
 
-async function configuredNodeIdentity(context) {
+// The node this resolver issues invoices from. The adapter reuses a recent
+// answer; `fresh` makes it ask the node now.
+async function configuredNodeIdentity(context, options = {}) {
   if (typeof context.invoiceAdapter.getNodeIdentity !== "function") return undefined;
   try {
-    return await context.invoiceAdapter.getNodeIdentity();
+    return await context.invoiceAdapter.getNodeIdentity(options);
   } catch (error) {
     if (!context.enforceNodeOwnership) return undefined;
     throw httpError(503, "FIBER_NODE_ID_UNAVAILABLE", "recipient node identity is temporarily unavailable", {
@@ -2455,8 +2680,8 @@ async function configuredNodeIdentity(context) {
   }
 }
 
-async function verifyOfferNodeOwnership(offer, context) {
-  const identity = await configuredNodeIdentity(context);
+async function verifyOfferNodeOwnership(offer, context, options = {}) {
+  const identity = await configuredNodeIdentity(context, options);
   if (!identity) {
     return {
       status: "unverified",
@@ -2579,7 +2804,9 @@ async function recurrenceStatus(entry, store, approvalId = undefined) {
   if (!recurrence) {
     return { offer_id: entry.offer.offer_id, enabled: false, revoked: Boolean(entry.disabled) };
   }
-  const resolutions = await store.getResolutions(entry.offer.offer_id);
+  // Cycles that ended unpaid were released and are not read; one subscription's
+  // status reads that subscription's cycles only.
+  const resolutions = await store.getCountedResolutions(entry.offer.offer_id, approvalId ? { approvalId } : {});
   const base = {
     offer_id: entry.offer.offer_id,
     enabled: true,
@@ -2729,15 +2956,6 @@ function sendJson(response, status, body) {
 function sendSvg(response, status, body) {
   response.writeHead(status, {
     "content-type": "image/svg+xml; charset=utf-8",
-    "cache-control": "no-store"
-  });
-  response.end(body);
-}
-
-function sendCsv(response, status, body, filename) {
-  response.writeHead(status, {
-    "content-type": "text/csv; charset=utf-8",
-    "content-disposition": `attachment; filename="${filename}"`,
     "cache-control": "no-store"
   });
   response.end(body);
