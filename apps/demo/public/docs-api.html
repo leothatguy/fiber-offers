@@ -21,36 +21,72 @@
 
           <section id="authentication">
             <h2>Authentication</h2>
-            <p>The payment path is open: offer fetches, Fiber Address lookup, QR codes, readiness, invoice requests, and a single resolution or receipt addressed by its resolution ID. Everything on the merchant's side requires <code>RESOLVER_API_KEY</code> as a bearer token, <code>x-api-key</code>, or a signed operator session established through <code>POST /operator/session</code>: offer registration and inventory, the list of an offer's resolutions, reconciliation exports, settlement writes, webhooks, diagnostics, and topology.</p>
+            <p>The payment path is open: offer fetches, Fiber Address lookup, QR codes, readiness, invoice requests, and a single resolution or receipt addressed by its resolution ID. Everything on the merchant's side needs a resolver key with the right scope: offer registration and inventory, the offer switch, the list of an offer's resolutions, reconciliation exports, settlement writes, webhooks, diagnostics, and topology. The key is <code>RESOLVER_API_KEY</code> or a named key, sent as a bearer token or <code>x-api-key</code>. A browser uses a session opened with a key instead.</p>
             <p>An offer ID is printed in every payment link, so it never grants access to more than the offer itself. Routes under <code>/demo</code> exist only when the resolver runs with <code>RESOLVER_DEMO_MODE=true</code>.</p>
             <pre><code>Authorization: Bearer change-me
 # or
-x-api-key: change-me</code></pre>
+x-api-key: change-me
+# a named key is sent the same way
+Authorization: Bearer fok_...</code></pre>
+            <p>A missing credential, or one that does not check out, gets <code>401 UNAUTHORIZED</code>. A valid one with too low a scope gets <code>403 INSUFFICIENT_SCOPE</code>, with <code>required_scope</code> and <code>scope</code> in <code>details</code>. When the resolver cannot check a credential it grants nothing, and an operator route answers <code>503 AUTH_UNAVAILABLE</code>, which can be retried. A client address that presents more than 20 different bad credentials within one rate-limit window gets <code>429 RATE_LIMITED</code> for new credentials until that window ends; keys and sessions already seen working are still served, and a dead session cookie is cleared.</p>
+            <h3>Browser sessions</h3>
+            <p><code>POST /operator/session</code> with <code>{ "api_key": "..." }</code> opens a session with that key's scope. It answers <code>204</code> and sets an <code>HttpOnly</code>, <code>SameSite=Strict</code> cookie, named <code>__Host-fiber_offers_operator</code> and marked <code>Secure</code> on HTTPS. The resolver stores the session and keeps only a hash of its secret. A session lasts <code>RESOLVER_ADMIN_SESSION_TTL_SECONDS</code>, 8 hours by default. It ends sooner when its key is revoked or expires, and a session opened with <code>RESOLVER_API_KEY</code> ends when that value changes.</p>
+            <p>A change made with the cookie must come from the resolver's own pages, or it gets <code>403 CROSS_SITE_REQUEST</code>. A key sent in a header is not affected. <code>GET /operator/session</code> returns <code>authenticated</code>, <code>scope</code>, and the key's <code>id</code> and <code>name</code>. <code>DELETE /operator/session</code> ends the caller's own session on the resolver, so a copied cookie stops working too. <code>DELETE /operator/sessions</code> ends every open session.</p>
             <div class="callout"><strong>Why invoice requests stay public</strong><span>A payer must be able to resolve a signed merchant offer without possessing merchant credentials. The offer signature and request validation protect the payment semantics; API credentials protect merchant and operator mutations.</span></div>
+          </section>
+
+          <section id="keys">
+            <h2>Keys and scopes</h2>
+            <p><code>RESOLVER_API_KEY</code> is the root key. It has the admin scope, is never stored, and is checked in memory, so it works while the database is down. An admin key makes named keys, each with one scope. A higher scope includes everything a lower one covers.</p>
+            <table>
+              <thead><tr><th>Scope</th><th>Covers</th><th>Give it to</th></tr></thead>
+              <tbody>
+                <tr><td><code>read</code></td><td>Every operator read: offer list, resolutions, reconciliation, webhooks and their events, the recurrence summary, diagnostics, and topology.</td><td>Accounting and monitoring.</td></tr>
+                <tr><td><code>manage</code></td><td>Read, plus every operator change: offers, Fiber Addresses, the offer switch, syncs, status writes, and webhooks.</td><td>The shop's backend.</td></tr>
+                <tr><td><code>admin</code></td><td>Manage, plus keys and sessions, and saying by hand that a live invoice was received or paid.</td><td>The people who manage keys.</td></tr>
+              </tbody>
+            </table>
+            <pre><code>POST /operator/keys
+Authorization: Bearer change-me
+content-type: application/json
+
+{
+  "name": "shop backend",
+  "scope": "manage",
+  "expires_at": "2027-06-01T00:00:00Z"
+}</code></pre>
+            <p>The answer is <code>201</code> with <code>key</code> and <code>token</code>. The token starts with <code>fok_</code> and appears in this answer only: the resolver stores a SHA-256 hash of it. <code>expires_at</code> is optional. <code>GET /operator/keys</code> lists <code>RESOLVER_API_KEY</code> first, then every named key, revoked ones included, with <code>last_used_at</code> and <code>usable</code>. It never returns a token or a hash.</p>
+            <p><code>DELETE /operator/keys/:key_id</code> revokes a named key. It stops working on every replica at its next request, and so do the sessions opened with it. An expired key stops the same way. <code>RESOLVER_API_KEY</code> cannot be revoked here (<code>409 ENV_KEY_NOT_REVOCABLE</code>): change it on every replica instead. Without <code>RESOLVER_API_KEY</code> the resolver is open for local development, every caller is the operator, and <code>POST /operator/keys</code> answers <code>409 AUTH_NOT_CONFIGURED</code>.</p>
           </section>
 
           <section id="endpoints">
             <h2>Endpoint map</h2>
             <table>
-              <thead><tr><th>Method and path</th><th>Purpose</th><th>Auth when configured</th></tr></thead>
+              <thead><tr><th>Method and path</th><th>Purpose</th><th>Scope when configured</th></tr></thead>
               <tbody>
                 <tr><td><code>GET /health</code></td><td>Whether the resolver is up, and its invoice mode. Dependency detail is added for operators.</td><td>No</td></tr>
-                <tr><td><code>GET|POST|DELETE /operator/session</code></td><td>Inspect, establish, or clear the browser operator session.</td><td>POST validates the API key</td></tr>
-                <tr><td><code>GET /diagnostics</code>, <code>GET /topology</code></td><td>Resolver, Fiber RPC, worker, and topology health.</td><td>Yes</td></tr>
-                <tr><td><code>GET /offers</code></td><td>List compact offer summaries for an operator console.</td><td>Yes</td></tr>
-                <tr><td><code>POST /offers</code></td><td>Register an offer the merchant signed.</td><td>Yes</td></tr>
-                <tr><td><code>POST /demo/offers</code></td><td>Create a sample offer signed with a key the resolver generates. Demo mode only.</td><td>Yes</td></tr>
+                <tr><td><code>GET|POST /operator/session</code></td><td>Inspect the caller's key and scope, or open a browser session with a key.</td><td>No; POST checks the key</td></tr>
+                <tr><td><code>DELETE /operator/session</code></td><td>End the caller's own session and clear the cookie.</td><td><code>read</code></td></tr>
+                <tr><td><code>DELETE /operator/sessions</code></td><td>End every open session.</td><td><code>admin</code></td></tr>
+                <tr><td><code>GET|POST /operator/keys</code></td><td>List keys, or create a named key with a scope.</td><td><code>admin</code></td></tr>
+                <tr><td><code>DELETE /operator/keys/:key_id</code></td><td>Revoke a named key and the sessions opened with it.</td><td><code>admin</code></td></tr>
+                <tr><td><code>GET /diagnostics</code>, <code>GET /topology</code></td><td>Resolver, Fiber RPC, worker, and topology health.</td><td><code>read</code></td></tr>
+                <tr><td><code>GET /offers</code></td><td>List compact offer summaries for an operator console.</td><td><code>read</code></td></tr>
+                <tr><td><code>POST /offers</code></td><td>Register an offer the merchant signed.</td><td><code>manage</code></td></tr>
+                <tr><td><code>POST /demo/offers</code></td><td>Create a sample offer signed with a key the resolver generates. Demo mode only.</td><td><code>manage</code></td></tr>
                 <tr><td><code>GET /offers/:offer_id</code></td><td>Offer, encoded payload, links, QR URLs, and metadata.</td><td>No</td></tr>
+                <tr><td><code>POST /offers/:offer_id/disable</code>, <code>POST /offers/:offer_id/enable</code></td><td>Switch the offer off, or back on. Needs no signature from the offer's key.</td><td><code>manage</code></td></tr>
+                <tr><td><code>DELETE /offers/:offer_id</code></td><td>Revoke the offer for good, with a revocation signed by the offer's key.</td><td>No; the signature authorizes it</td></tr>
                 <tr><td><code>POST /offers/:offer_id/check</code></td><td>Validate a payment request without creating an invoice.</td><td>No</td></tr>
                 <tr><td><code>POST /offers/:offer_id/invoice</code></td><td>Create or replay an invoice resolution.</td><td>No</td></tr>
-                <tr><td><code>GET /offers/:offer_id/resolutions</code></td><td>List the offer's resolution records.</td><td>Yes</td></tr>
+                <tr><td><code>GET /offers/:offer_id/resolutions</code></td><td>List the offer's resolution records.</td><td><code>read</code></td></tr>
                 <tr><td><code>GET /offers/:offer_id/resolutions/:resolution_id</code></td><td>One resolution, for whoever holds its ID.</td><td>No</td></tr>
-                <tr><td><code>GET /offers/:offer_id/recurrence-status</code></td><td>With <code>approval_id</code>: one subscription, for its payer. Without: the summary across subscribers.</td><td>Only without <code>approval_id</code></td></tr>
-                <tr><td><code>GET|POST /offers/:offer_id/webhooks</code></td><td>List or register webhook endpoints.</td><td>Yes</td></tr>
-                <tr><td><code>PATCH|DELETE /offers/:offer_id/webhooks/:webhook_id</code></td><td>Pause, resume, update, or remove an endpoint.</td><td>Yes</td></tr>
-                <tr><td><code>POST /offers/:offer_id/webhooks/:webhook_id/test</code></td><td>Send a signed test event to one endpoint.</td><td>Yes</td></tr>
-                <tr><td><code>POST /offers/:offer_id/webhooks/:webhook_id/rotate-secret</code></td><td>Rotate and reveal a replacement signing secret once.</td><td>Yes</td></tr>
-                <tr><td><code>GET /offers/:offer_id/webhook-events</code></td><td>Inspect event and delivery attempt history.</td><td>Yes</td></tr>
+                <tr><td><code>GET /offers/:offer_id/recurrence-status</code></td><td>With <code>approval_id</code>: one subscription, for its payer. Without: the summary across subscribers.</td><td><code>read</code>, only without <code>approval_id</code></td></tr>
+                <tr><td><code>GET|POST /offers/:offer_id/webhooks</code></td><td>List or register webhook endpoints.</td><td><code>read</code> to list, <code>manage</code> to register</td></tr>
+                <tr><td><code>PATCH|DELETE /offers/:offer_id/webhooks/:webhook_id</code></td><td>Pause, resume, update, or remove an endpoint.</td><td><code>manage</code></td></tr>
+                <tr><td><code>POST /offers/:offer_id/webhooks/:webhook_id/test</code></td><td>Send a signed test event to one endpoint.</td><td><code>manage</code></td></tr>
+                <tr><td><code>POST /offers/:offer_id/webhooks/:webhook_id/rotate-secret</code></td><td>Rotate and reveal a replacement signing secret once.</td><td><code>manage</code></td></tr>
+                <tr><td><code>GET /offers/:offer_id/webhook-events</code></td><td>Inspect event and delivery attempt history.</td><td><code>read</code></td></tr>
                 <tr><td><code>GET /.well-known/fiberoffer/:username</code></td><td>Resolve a Fiber Address.</td><td>No</td></tr>
               </tbody>
             </table>
@@ -77,6 +113,30 @@ x-api-key: change-me</code></pre>
     "encoded_offer": "fbroffer1..."
   }'</code></pre>
             <p>The registered response contains <code>offer_id</code>, <code>payment_link</code>, <code>encoded_offer</code>, <code>qr_link_url</code>, <code>qr_offer_url</code>, and the optional <code>fiber_address</code>.</p>
+          </section>
+
+          <section id="offer-switch">
+            <h2>Switch an offer off or revoke it</h2>
+            <p>An offer can be stopped in two ways. Revocation is signed by the offer's own key and is permanent. The operator's switch needs a key or session with the manage scope and no signature, so it also stops an offer whose lifecycle key is lost, and it can be undone.</p>
+            <pre><code>POST /offers/:offer_id/disable
+Authorization: Bearer fok_...
+content-type: application/json
+
+{ "reason": "Sold out" }
+
+POST /offers/:offer_id/enable
+Authorization: Bearer fok_...</code></pre>
+            <p><code>reason</code> is optional, at most 200 characters. The resolver records the switch as <code>operator_disabled</code>, with <code>disabled_at</code>, the key's ID and name, and the reason. Only callers with a key or session see that record. Switching off an offer that is already off keeps the first record. A revoked offer can be switched neither off nor on (<code>409 OFFER_REVOKED</code>), but the offer's key can still revoke an offer that is switched off.</p>
+            <table>
+              <thead><tr><th>What the payer calls</th><th>Switched off</th><th>Revoked</th></tr></thead>
+              <tbody>
+                <tr><td><code>POST /offers/:offer_id/invoice</code></td><td><code>410 OFFER_DISABLED</code></td><td><code>410 OFFER_REVOKED</code></td></tr>
+                <tr><td><code>POST /offers/:offer_id/check</code></td><td>The <code>offer_state</code> check fails with <code>OFFER_DISABLED</code>.</td><td>The <code>offer_state</code> check fails with <code>OFFER_REVOKED</code>.</td></tr>
+                <tr><td><code>GET /offers/:offer_id</code></td><td><code>disabled: true</code>, no <code>revoked_at</code></td><td><code>disabled: true</code> and <code>revoked_at</code></td></tr>
+                <tr><td><code>GET /offers/:offer_id/recurrence-status</code></td><td><code>disabled: true</code>, <code>revoked: false</code></td><td><code>disabled: true</code>, <code>revoked: true</code></td></tr>
+              </tbody>
+            </table>
+            <p>Invoices issued before the switch stay payable until they expire. The switch stops new ones.</p>
           </section>
 
           <section id="readiness">
@@ -126,13 +186,13 @@ POST /offers/:offer_id/resolutions/sync
 GET /offers/:offer_id/resolutions/:resolution_id/receipt.json
 GET /offers/:offer_id/reconciliation.json
 GET /offers/:offer_id/reconciliation.csv</code></pre>
-            <p>A single resolution and its receipt are readable by whoever holds the resolution ID. The resolution list, reconciliation files, status writes, and sync operations require the API key. Reconciliation files are read-only views intended for merchant systems, support workflows, and accounting exports.</p>
+            <p>A single resolution and its receipt are readable by whoever holds the resolution ID. The resolution list and reconciliation files need the read scope; status writes and syncs need manage. Setting <code>invoice_received</code> or <code>invoice_paid</code> by hand needs admin, unless the invoice is a mock, because either status sends a signed webhook, such as <code>invoice.paid</code>, that the shop acts on. Every change made through the status route is recorded in <code>status_history</code> with source <code>manual</code>; a <code>source</code> the caller sends is kept as <code>details.reported_source</code>. Reconciliation files are read-only views intended for merchant systems, support workflows, and accounting exports.</p>
           </section>
 
           <div class="docs-pagination"><a href="/docs/concepts"><span>Previous</span><strong>Concepts and offers</strong></a><a href="/docs/wallets"><span>Next</span><strong>Wallet payments</strong></a></div>
         </article>
       </main>
-      <aside class="docs-toc"><p class="toc-label">On this page</p><nav aria-label="API sections"><a href="#authentication">Authentication</a><a href="#endpoints">Endpoint map</a><a href="#create-offer">Create offers</a><a href="#readiness">Readiness</a><a href="#invoice">Invoice resolution</a><a href="#records">Records and exports</a></nav></aside>
+      <aside class="docs-toc"><p class="toc-label">On this page</p><nav aria-label="API sections"><a href="#authentication">Authentication</a><a href="#keys">Keys and scopes</a><a href="#endpoints">Endpoint map</a><a href="#create-offer">Create offers</a><a href="#offer-switch">Switch off or revoke</a><a href="#readiness">Readiness</a><a href="#invoice">Invoice resolution</a><a href="#records">Records and exports</a></nav></aside>
     </div>
   </body>
 </html>

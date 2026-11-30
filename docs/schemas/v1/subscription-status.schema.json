@@ -10,7 +10,14 @@
       "description": "Whether the offer is recurring.",
       "type": "boolean"
     },
-    "revoked": { "type": "boolean" },
+    "revoked": {
+      "description": "True only once the offer key has revoked the offer, which is permanent (spec 12).",
+      "type": "boolean"
+    },
+    "disabled": {
+      "description": "True while the offer is revoked or switched off by its merchant (spec 12.1). A switched-off offer has disabled true and revoked false, and may be switched on again.",
+      "type": "boolean"
+    },
     "terms": { "$ref": "offer.schema.json#/$defs/recurrence" },
     "approval_id": { "$ref": "common.schema.json#/$defs/subscriptionId" },
     "cycles_paid": { "type": "integer", "minimum": 0 },

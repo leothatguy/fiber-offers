@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { assertInvoiceCapacity } from "./resolution-rules.js";
 import { SecretCipher } from "./secret-cipher.js";
-import { decodeCursor, encodeCursor, normalizeUsername } from "./store.js";
+import { assertOfferPayable, decodeCursor, encodeCursor, normalizeUsername, offerUnavailable } from "./store.js";
 
 export class PostgresOfferStore {
   constructor(options = {}) {
@@ -169,13 +169,14 @@ export class PostgresOfferStore {
   }
 
   async revokeOffer(offerId, revocation) {
+    // An offer the operator switched off can still be revoked by its key.
     const result = await this.pool.query(
       `UPDATE fiber_offers SET
          disabled = true,
          revocation = $2,
          revoked_at = to_timestamp($3),
          updated_at = now()
-       WHERE offer_id = $1 AND disabled = false
+       WHERE offer_id = $1 AND revoked_at IS NULL
        RETURNING *`,
       [offerId, json(revocation), revocation.revoked_at]
     );
@@ -185,12 +186,55 @@ export class PostgresOfferStore {
     throw storeError("offer is already revoked", "OFFER_REVOKED", 409);
   }
 
+  // The operator's switch: the offer takes no more invoice requests until it
+  // is switched on again. `record` says who did it and why ({key_id,
+  // key_name, reason}). Switching off an offer that is already off keeps the
+  // first record. Each change is one conditional write, so it cannot cross a
+  // signed revocation made at the same moment.
+  async disableOffer(offerId, record = {}) {
+    const result = await this.pool.query(
+      `UPDATE fiber_offers SET
+         disabled = true,
+         operator_disabled = jsonb_strip_nulls(jsonb_build_object(
+           'disabled_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+           'key_id', $2::text, 'key_name', $3::text, 'reason', $4::text)),
+         updated_at = now()
+       WHERE offer_id = $1 AND disabled = false
+       RETURNING *`,
+      [offerId, record.key_id ?? null, record.key_name ?? null, record.reason ?? null]
+    );
+    if (result.rows[0]) return offerRow(result.rows[0]);
+    const existing = await this.getOffer(offerId);
+    if (!existing) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
+    // Already switched off: the first record stands. Otherwise it is revoked,
+    // by its key or by a flag set before the switch existed.
+    if (offerUnavailable(existing)?.code === "OFFER_DISABLED") return existing;
+    throw storeError("offer is revoked and cannot be paid already", "OFFER_REVOKED", 409);
+  }
+
+  // Lifts the operator's switch. A signed revocation cannot be lifted.
+  async enableOffer(offerId) {
+    const result = await this.pool.query(
+      `UPDATE fiber_offers SET disabled = false, operator_disabled = NULL, updated_at = now()
+       WHERE offer_id = $1 AND revoked_at IS NULL AND operator_disabled IS NOT NULL
+       RETURNING *`,
+      [offerId]
+    );
+    if (result.rows[0]) return offerRow(result.rows[0]);
+    const existing = await this.getOffer(offerId);
+    if (!existing) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
+    if (offerUnavailable(existing)?.code === "OFFER_REVOKED") {
+      throw storeError("offer is revoked; a revocation cannot be undone", "OFFER_REVOKED", 409);
+    }
+    return existing;
+  }
+
   async reserveInvoiceAttempt(offerId, input) {
     return this.#transaction(async (client) => {
       const offerResult = await client.query("SELECT * FROM fiber_offers WHERE offer_id = $1 FOR UPDATE", [offerId]);
       const entry = offerResult.rows[0] ? offerRow(offerResult.rows[0]) : undefined;
       if (!entry) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
-      if (entry.disabled) throw storeError("offer has been revoked", "OFFER_REVOKED", 410);
+      assertOfferPayable(entry);
 
       await client.query(
         "DELETE FROM fiber_resolutions WHERE offer_id = $1 AND status = 'invoice_pending' AND reservation_expires_at < now()",
@@ -773,6 +817,105 @@ export class PostgresOfferStore {
     return deliveryRow(result.rows[0]);
   }
 
+  // ---- Operator keys and sessions ----------------------------------------
+  //
+  // A key record holds a hash of the key, never the key. `listApiKeys` and the
+  // records returned by the writes leave the hash out.
+
+  async createApiKey(input) {
+    try {
+      const result = await this.pool.query(
+        `INSERT INTO fiber_api_keys (key_id, name, scope, secret_hash, created_by, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING *`,
+        [input.id, input.name, input.scope, input.secret_hash, input.created_by ?? null, input.expires_at ?? null]
+      );
+      return apiKeyRow(result.rows[0]);
+    } catch (error) {
+      if (error.code === "23505") throw storeError("key_id already exists", "KEY_ID_TAKEN", 409);
+      throw error;
+    }
+  }
+
+  // The full record, hash included, for checking a key.
+  async getApiKey(keyId) {
+    const result = await this.pool.query("SELECT * FROM fiber_api_keys WHERE key_id = $1", [keyId]);
+    return result.rows[0] ? { ...apiKeyRow(result.rows[0]), secret_hash: result.rows[0].secret_hash } : undefined;
+  }
+
+  async listApiKeys() {
+    const result = await this.pool.query("SELECT * FROM fiber_api_keys ORDER BY created_at, key_id");
+    return result.rows.map(apiKeyRow);
+  }
+
+  // Revoking a revoked key changes nothing and is not an error.
+  async revokeApiKey(keyId, options = {}) {
+    const result = await this.pool.query(
+      `UPDATE fiber_api_keys SET revoked_at = now(), revoked_by = $2
+       WHERE key_id = $1 AND revoked_at IS NULL
+       RETURNING *`,
+      [keyId, options.revokedBy ?? null]
+    );
+    if (result.rows[0]) return apiKeyRow(result.rows[0]);
+    const existing = await this.getApiKey(keyId);
+    if (!existing) throw storeError("key_id was not found", "KEY_NOT_FOUND", 404);
+    const { secret_hash: _hash, ...record } = existing;
+    return record;
+  }
+
+  // Notes that a key was used, at most once a minute.
+  async touchApiKey(keyId) {
+    await this.pool.query(
+      `UPDATE fiber_api_keys SET last_used_at = now()
+       WHERE key_id = $1 AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')`,
+      [keyId]
+    );
+  }
+
+  async createOperatorSession(input) {
+    return this.#transaction(async (client) => {
+      await client.query("DELETE FROM fiber_operator_sessions WHERE expires_at <= now()");
+      const result = await client.query(
+        `INSERT INTO fiber_operator_sessions (session_id, key_id, key_fingerprint, secret_hash, expires_at)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING *`,
+        [input.id, input.key_id, input.key_fingerprint ?? null, input.secret_hash, input.expires_at]
+      );
+      return sessionRow(result.rows[0]);
+    });
+  }
+
+  // The session with the key it was opened with (`key`), as one read.
+  // `key` is absent for a session opened with RESOLVER_API_KEY.
+  async getOperatorSession(sessionId) {
+    const result = await this.pool.query(
+      `SELECT s.*, to_jsonb(k) - 'secret_hash' AS key
+       FROM fiber_operator_sessions s
+       LEFT JOIN fiber_api_keys k ON k.key_id = s.key_id
+       WHERE s.session_id = $1`,
+      [sessionId]
+    );
+    const row = result.rows[0];
+    if (!row) return undefined;
+    return { ...sessionRow(row), ...(row.key ? { key: apiKeyRow(row.key) } : {}) };
+  }
+
+  async revokeOperatorSession(sessionId) {
+    const result = await this.pool.query(
+      "UPDATE fiber_operator_sessions SET revoked_at = now() WHERE session_id = $1 AND revoked_at IS NULL",
+      [sessionId]
+    );
+    return result.rowCount > 0;
+  }
+
+  // Ends every session still open. Returns how many.
+  async revokeOperatorSessions() {
+    const result = await this.pool.query(
+      "UPDATE fiber_operator_sessions SET revoked_at = now() WHERE revoked_at IS NULL AND expires_at > now()"
+    );
+    return result.rowCount;
+  }
+
   async summary() {
     const result = await this.pool.query(`
       SELECT
@@ -809,12 +952,45 @@ function offerRow(row) {
     offer: row.offer,
     encoded_offer: row.encoded_offer,
     disabled: row.disabled,
+    operator_disabled: row.operator_disabled ?? undefined,
     ownership: row.ownership,
     revocation: row.revocation,
     revoked_at: iso(row.revoked_at),
     created_at: iso(row.created_at),
     updated_at: iso(row.updated_at)
   });
+}
+
+// A key row, from a query or from to_jsonb (whose times are strings).
+function apiKeyRow(row) {
+  return clean({
+    id: row.key_id,
+    name: row.name,
+    scope: row.scope,
+    created_by: row.created_by ?? undefined,
+    created_at: isoTime(row.created_at),
+    expires_at: isoTime(row.expires_at),
+    revoked_at: isoTime(row.revoked_at),
+    revoked_by: row.revoked_by ?? undefined,
+    last_used_at: isoTime(row.last_used_at)
+  });
+}
+
+function sessionRow(row) {
+  return clean({
+    id: row.session_id,
+    key_id: row.key_id,
+    key_fingerprint: row.key_fingerprint ?? undefined,
+    secret_hash: row.secret_hash,
+    created_at: iso(row.created_at),
+    expires_at: iso(row.expires_at),
+    revoked_at: iso(row.revoked_at)
+  });
+}
+
+function isoTime(value) {
+  if (value === null || value === undefined) return undefined;
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 }
 
 function resolutionRow(row) {

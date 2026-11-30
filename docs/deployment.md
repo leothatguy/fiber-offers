@@ -10,7 +10,7 @@ RESOLVER_RATE_LIMIT_MAX=120 \
 npm run dev
 ```
 
-When `RESOLVER_API_KEY` is set, operator routes require:
+When `RESOLVER_API_KEY` is set, operator routes require a key:
 
 ```text
 Authorization: Bearer change-me
@@ -22,11 +22,14 @@ or:
 x-api-key: change-me
 ```
 
-The browser operator workspace exchanges this key at `POST /operator/session`
-for a signed, short-lived, `HttpOnly`, same-site cookie. The key is held only in
-the login form long enough to complete that exchange and is never written to
-browser storage. CLI and backend integrations continue to use bearer or
-`x-api-key` authentication.
+`RESOLVER_API_KEY` is the root key and can do everything. Use it to make named
+keys, each with one scope, for the people and systems that need access; see
+[Operator Keys](#operator-keys). Without `RESOLVER_API_KEY` the resolver is
+open and every caller is the operator, which suits local development only.
+
+The browser operator workspace exchanges a key at `POST /operator/session` for
+a session cookie ([Sign-in sessions](#sign-in-sessions)). CLI and backend
+integrations send the key in one of the headers above.
 
 ### After an upgrade: offers that no longer verify
 
@@ -50,18 +53,20 @@ Open to anyone, because a payer's wallet calls them:
 - revoking an offer, which is authorised by a signature from the offer's key;
 - `GET /health`, which says only whether the resolver is up.
 
-Everything else needs the key: registering and listing offers, Fiber Address
-binding, the list of an offer's resolutions, reconciliation exports, the
-recurrence summary across subscribers, settlement sync and status changes,
-webhooks, `GET /diagnostics` and `GET /topology`. An offer ID is printed in
+Everything else needs a key or a session with the right
+[scope](#scopes): registering and listing offers, Fiber Address binding,
+switching an offer off and on, the list of an offer's resolutions,
+reconciliation exports, the recurrence summary across subscribers, settlement
+sync and status changes, webhooks, named keys, signing out and ending
+sessions, `GET /diagnostics` and `GET /topology`. An offer ID is printed in
 every payment link, so anything that lists an offer's payments would otherwise
 hand the merchant's payment history to anyone holding a link.
 
 Public responses carry the invoice and its payment hash, never the raw request
 sent to the Fiber node or its raw answer. `POST /offers/:offer_id/check` runs a
-route check on the payer node only for operators.
+route check on the payer node only for a caller with a key or a session.
 
-The full table is `EXPECTED_ACCESS` in
+The full table, with the scope of each route, is `EXPECTED_ACCESS` in
 `apps/resolver/test/route-access.test.js`; that test fails if a route is added
 without stating who may call it.
 
@@ -75,11 +80,223 @@ warning at startup when it is on.
 | --- | --- |
 | `POST /demo/offers` creates an offer with a key generated on the server and returns the private key | An offer's key should never be held by the resolver |
 | `POST` and `GET /demo/webhook-receiver`, a sample webhook inbox (last 50 deliveries, 64 KiB each, no request headers kept) | Unauthenticated writes |
-| `RESOLVER_PUBLIC_OPERATOR_ACCESS=true` gives every visitor an operator session | It makes every operator route public |
+| `RESOLVER_PUBLIC_OPERATOR_ACCESS=true` gives every visitor the `manage` scope, with no sign-in | It makes every `read` and `manage` route public |
 | Anonymous `POST /offers/:offer_id/check` calls run route checks on `PAYER_FIBER_RPC_URL` | They run on the operator's own payer node and report its channels |
 
 `RESOLVER_PUBLIC_OPERATOR_ACCESS` is ignored, with a warning in the log, unless
-demo mode is on.
+demo mode is on. Visitors given the `manage` scope this way get no cookie and
+nothing is stored for them. They get no `admin` route (keys, ending sessions,
+marking a real invoice paid), and none of what only a key or session sees:
+health details and freedom from the read limit.
+
+## Operator Keys
+
+`RESOLVER_API_KEY` is the root key. It has the `admin` scope, is never stored,
+and is compared in memory, so sent in a header it still works while the
+database is down. Use it to make a named key for each person or system that
+needs access, with the lowest scope that does the job.
+
+Named keys are for one merchant's own people and systems. One resolver serves
+one merchant node ([Live Fiber RPC](#live-fiber-rpc)); a named key is not a
+tenant account.
+
+### Scopes
+
+| Scope | What it allows | Give it to |
+| --- | --- | --- |
+| `read` | Every operator read: offer lists, resolutions, reconciliation exports, webhooks and their events, the recurrence summary, `GET /diagnostics`, `GET /topology` | Accounting and monitoring |
+| `manage` | `read`, plus every change: registering offers, Fiber Addresses, switching offers off and on, settlement sync, status changes, webhooks and deliveries | The shop's backend |
+| `admin` | `manage`, plus making, listing and revoking keys, ending every session, and marking a real invoice received or paid by hand | The people who manage keys |
+
+Setting a resolution to `invoice_received` or `invoice_paid` by hand needs
+`admin`, unless the invoice is a mock (the demo's "Mark paid"). A `manage` key
+is what a shop's backend holds, and a "paid" set with it would send a genuine
+signed `invoice.paid` webhook for money that never arrived. The other manual
+outcomes (cancelled, failed, expired) need `manage`.
+
+A missing or bad key or cookie answers `401 UNAUTHORIZED`. A valid one with too
+low a scope answers `403 INSUFFICIENT_SCOPE`, with `required_scope` and `scope`
+in `details`. A key or cookie that does not check out is remembered for a
+minute: sending it again costs no lookup and counts once, and a dead session
+cookie is cleared in the response. Once an address has sent more than 20
+different bad keys or cookies within one rate-limit window, new ones from it
+get `429 RATE_LIMITED` on operator routes, without a lookup, until the window
+ends. Keys and sessions already seen working from that address are still
+served and still checked, so a shop backend behind the same NAT as a
+misbehaving client keeps working. If the
+database cannot check a named key or a session, nothing is granted: operator
+routes answer `503 AUTH_UNAVAILABLE`, which can be retried.
+
+### Making, listing and revoking keys
+
+Each of these needs an admin key, which at first is `RESOLVER_API_KEY`. Over
+HTTP:
+
+```bash
+curl -sS -X POST https://offers.merchant.example/operator/keys \
+  -H "authorization: Bearer $RESOLVER_API_KEY" \
+  -H 'content-type: application/json' \
+  --data '{"name":"shop backend","scope":"manage"}'
+```
+
+With the CLI, which takes the key from `RESOLVER_API_KEY` or `--api-key`:
+
+```bash
+fiber-offers keys create --name "shop backend" --scope manage
+fiber-offers keys create --name accounting --scope read --expires-at 2027-06-30T00:00:00Z
+fiber-offers keys list
+fiber-offers keys revoke KEY_ID
+```
+
+- `name` is 1 to 64 letters, numbers, spaces, dots, underscores or dashes,
+  starting with a letter or number. `scope` is `read`, `manage` or `admin`.
+  `expires_at` is optional and must be in the future; the key stops working by
+  itself then.
+- The answer, `201 { key, token }`, is the only place the token appears. The
+  resolver keeps a SHA-256 hash of it, never the token, and cannot show it
+  again. Store it straight away where it will be used. It is sent exactly like
+  `RESOLVER_API_KEY`, as `Authorization: Bearer` or `x-api-key`.
+- `GET /operator/keys` lists `RESOLVER_API_KEY` first (`id: "key_env"`,
+  `from_environment: true`), then every named key, revoked ones included, with
+  who made it, when, its expiry, when it was revoked and by whom, when it was
+  last used, and whether it is `usable`. It never shows a token or a hash.
+- `DELETE /operator/keys/:key_id` revokes a key. Revoking it again is not an
+  error. `key_env` cannot be revoked (`409 ENV_KEY_NOT_REVOCABLE`): change
+  `RESOLVER_API_KEY` instead, as below.
+
+A revoked or expired key stops working on every replica at its next request,
+because nothing is cached, and the sessions opened with it end with it.
+
+Keys can be made only once `RESOLVER_API_KEY` is set. On an open resolver
+`POST /operator/keys` answers `409 AUTH_NOT_CONFIGURED`, so the first caller
+cannot choose the keys.
+
+### Rotating a key
+
+There is no rotate endpoint, because one would cut the old key off before the
+new one is in place. Rotate in three steps:
+
+1. Make a new key with the same name and scope.
+2. Deploy it everywhere the old one is used.
+3. Watch the old key's `last_used_at` in `fiber-offers keys list`. When it
+   stops moving, revoke the old key.
+
+`last_used_at` is updated at most once a minute, so give it a few minutes
+before deciding it has stopped.
+
+### Changing RESOLVER_API_KEY
+
+Set the new value on every replica and restart them together. Sessions opened
+with the old value end: each one carries a fingerprint of the value it was
+opened with, so a replica with a different value refuses it. Replicas that
+restart at different times would refuse each other's sessions until they all
+have the new value. Named keys, and the sessions opened with them, are not
+affected.
+
+Anything that still sends the old value is refused once its replica restarts.
+Give backends and scripts named keys, so a change of `RESOLVER_API_KEY` touches
+only the people who hold it.
+
+### Sign-in sessions
+
+The browser workspace signs in with `POST /operator/session` and
+`{ "api_key": "..." }`, either `RESOLVER_API_KEY` or a named key. The session
+has that key's scope. The key is held only in the login form long enough for
+that exchange and is never written to browser storage. Each client may try 10
+times per rate-limit window.
+
+The resolver stores sessions, in PostgreSQL or in the file store. The cookie
+holds a session ID and a secret, and only a hash of the secret is kept. A
+session lasts `RESOLVER_ADMIN_SESSION_TTL_SECONDS` from sign-in (default
+`28800`, eight hours) and is valid only while it has not been ended and its key
+still works. Any replica accepts a session opened on another. Expired sessions
+are removed when a new one is opened.
+
+The cookie is `HttpOnly; SameSite=Strict; Path=/`. On an `https` resolver it is
+also `Secure` and named `__Host-fiber_offers_operator`, so a page on a sibling
+subdomain cannot set it; on plain `http` it is `fiber_offers_operator`.
+
+A change (any method but `GET` and `HEAD`) made with the cookie must come from
+the resolver's own pages. The browser's `Sec-Fetch-Site` header must say
+`same-origin`, or, from a browser that does not send it, `Origin` must equal
+the resolver's origin (`RESOLVER_PUBLIC_URL` when set). Otherwise the answer is
+`403 CROSS_SITE_REQUEST`. Requests that carry a key in a header are not
+affected.
+
+Signing out (`DELETE /operator/session`) ends the session on the resolver, so a
+copied cookie stops working too. An admin can end every open session at once
+with `DELETE /operator/sessions`, which answers `200 { ended }` with how many.
+An ended session stops working on every replica at its next request.
+
+### The operator log
+
+Every change an operator makes is written to the resolver's log as one JSON
+line:
+
+```text
+{"event":"operator_action","at":"2026-11-30T10:15:00.000Z","action":"POST /offers/:offerId/disable","key_id":"key_...","key_name":"shop backend","via":"key","client":"203.0.113.7","params":{"offerId":"0x..."},"status":200}
+```
+
+`via` is `key`, `session`, `public` (a demo visitor) or `open` (no
+`RESOLVER_API_KEY`). `client` is the client address, read as for rate limits.
+Signing in is logged with `action: "session.opened"`. Reads and refused
+requests are not logged. These lines are the audit trail of who changed what:
+keep the resolver's logs (`docker compose logs` shows them) for as long as you
+need to answer that.
+
+### Upgrading from a single API key
+
+- Migration `008_operator_keys_sessions_and_offer_disable.sql` adds the tables
+  for keys and sessions and the record of an offer switched off. Compose runs
+  it in its `migrate` service. A single process on PostgreSQL runs
+  `npm run db:migrate` before it starts. The JSON file store needs nothing: a
+  file written by an earlier version still loads.
+- Session cookies issued before the upgrade no longer verify. Everyone signs in
+  once more.
+- `RESOLVER_API_KEY` works as before, in the same headers, and the production
+  checks are unchanged.
+- Setting a resolution to `invoice_received` or `invoice_paid` by hand now
+  needs `admin`, except for mock invoices. `RESOLVER_API_KEY` has it; a backend
+  moved to a `manage` key is refused with `403 INSUFFICIENT_SCOPE`.
+- The status history records every manual change with `source: "manual"`. A
+  `source` the caller sends is kept as `details.reported_source`.
+- Recurrence status says `revoked: true` only for a signed revocation. The new
+  `disabled` is true while the offer cannot be paid, for either reason.
+- On a demo resolver with public operator access, visitors get the `manage`
+  scope instead of a cookie with full access.
+
+## Switching an Offer Off
+
+A key or session with the `manage` scope can switch an offer off, so that it
+takes no invoice requests, and on again:
+
+```bash
+fiber-offers disable OFFER_ID --reason "price changed"
+fiber-offers enable OFFER_ID
+```
+
+Over HTTP these are `POST /offers/:offer_id/disable`, with an optional
+`{ "reason" }` of up to 200 characters, and `POST /offers/:offer_id/enable`.
+
+| | Switching off | Revoking |
+| --- | --- | --- |
+| Authorised by | A key or session with the `manage` scope | A signature from the offer's own lifecycle key |
+| Undone | With `enable` | Never |
+| Recorded as | `operator_disabled`: when, by which key, and the reason | `revoked_at` and the signed `revocation` |
+| A payer's invoice request gets | `410 OFFER_DISABLED` | `410 OFFER_REVOKED` |
+
+Switching off needs no lifecycle key, so it is the way to stop an offer whose
+key is lost. Switching off an offer that is already off keeps the first
+record. The offer's key can still revoke an offer that is switched off; a
+revoked offer cannot be switched off or on (`409 OFFER_REVOKED`).
+
+Neither cancels an invoice already issued. One issued before the switch stays
+payable until it expires, at most `FIBER_INVOICE_TTL_SECONDS` after it was
+issued (default `900`); the switch stops new ones.
+
+Payers see `disabled: true` on the offer and an `offer_state` check that fails
+with `OFFER_DISABLED`. `GET /offers/:offer_id` adds who switched it off and why
+(`operator_disabled`) only for a caller with a key or session.
 
 ## Docker
 
@@ -222,9 +439,9 @@ RPC only for controlled topology and end-to-end tests.
 `GET /health` checks PostgreSQL, Redis, and the configured invoice source, and
 returns `503` when one of them is down (in live mode, when FNN cannot be
 reached). Anonymous callers get `ok`, `service` and `invoice_mode` only; with
-the API key the response also names the failing dependency and the node. One
-probe answers health checks for five seconds, so they cannot be used to load
-the node. `GET /diagnostics` (API key required) has the detailed peer and
+a key or session the response also names the failing dependency and the node.
+One probe answers health checks for five seconds, so they cannot be used to
+load the node. `GET /diagnostics` (the `read` scope) has the detailed peer and
 channel report.
 
 Scale API or worker processes independently:
@@ -234,8 +451,8 @@ docker compose up --build --scale fiber-offers=4 --scale worker=2
 ```
 
 All API replicas are stateless. PostgreSQL owns offer, address, resolution,
-idempotency, recurrence-cycle, webhook, and outbox state. Redis owns distributed
-rate-limit counters and BullMQ scheduling state.
+idempotency, recurrence-cycle, webhook, outbox, operator key and sign-in session
+state. Redis owns distributed rate-limit counters and BullMQ scheduling state.
 
 ## Public URL and reverse proxies
 
@@ -264,10 +481,10 @@ readiness checks and invoice creation: `RESOLVER_RATE_LIMIT_MAX` requests
 `RESOLVER_RATE_LIMIT_WINDOW_MS` (default one minute). Public reads (an offer,
 a resolution, a receipt, a Fiber Address lookup) get a looser limit of their
 own, `RESOLVER_READ_RATE_LIMIT_MAX`, five times the other by default. A caller
-holding the API key is not held to the read limit, so a merchant's backend can
-read resolutions as fast as webhooks announce them. If the limiter's Redis is
-unreachable, requests are served unlimited and the failure is logged; set
-`RESOLVER_RATE_LIMIT_FAIL_OPEN=false` to answer `503` instead.
+with any valid key or session is not held to the read limit, so a merchant's
+backend can read resolutions as fast as webhooks announce them. If the
+limiter's Redis is unreachable, requests are served unlimited and the failure
+is logged; set `RESOLVER_RATE_LIMIT_FAIL_OPEN=false` to answer `503` instead.
 
 ## PostgreSQL
 
@@ -345,6 +562,8 @@ npm run dev
 
 The resolver reads the node's network from `node_info` on mainnet and testnet and refuses offers signed for a different one. On a private chain, set `FIBER_NETWORK=dev` so the same check applies. `FIBER_RPC_TIMEOUT_MS` (default `15000`) bounds every call to the node. The node's identity, chain and token list are read from `node_info` and reused for `FIBER_NODE_INFO_TTL_MS` (default `30000`; `0` asks every time), so an invoice request costs the node one call, not two; registering an offer always asks the node afresh. `FIBER_INVOICE_TTL_SECONDS` (default `900`) is how long each issued invoice stays payable.
 
+One resolver serves one merchant node. The resolver is part of the merchant's own node stack, and its node is set in its configuration, never in a request. Hosting several merchants on one resolver is not a goal: it would put RPC access to each merchant's node in the hands of one operator. [Named keys](#operator-keys) are for the people and systems of that one merchant, not for tenants.
+
 ### Token (UDT and RGB++) offers
 
 An offer names a token by `type_script_hash`. To mint a token invoice the
@@ -366,8 +585,6 @@ Registering an offer for a token the resolver has no script for fails with
 serve under `invoice_source.assets.udt`.
 
 With Docker, point `FIBER_RPC_URL` at the host or service address reachable from the container. The payer node is not resolver configuration: each payer wallet uses its own node to dry-run and send the invoice. Set `PAYER_FIBER_RPC_URL` only in controlled topology or E2E test environments.
-
-The current deployment boundary is one resolver instance to one merchant node. For multi-tenant hosting, store encrypted node profiles server-side, bind each offer to an authenticated tenant, and resolve the node profile from that ownership record. Do not accept RPC URLs or credentials in public offer and invoice requests.
 
 ## The File Store
 
@@ -568,11 +785,12 @@ For a public demo:
 - deploy behind HTTPS;
 - set `RESOLVER_DEMO_MODE=true` (see [Demo mode](#demo-mode)), and
   `RESOLVER_PUBLIC_OPERATOR_ACCESS=true` only if every visitor should get the
-  operator workspace;
+  `manage` scope in the operator workspace;
 - use a testnet node with no funds you care about: demo mode lets visitors
   create offers and read the node's diagnostics;
-- set `RESOLVER_API_KEY`;
-- enter that key only in the dashboard unlock dialog or a trusted CLI/backend;
+- set `RESOLVER_API_KEY`, and give each person or system its own named key
+  ([Operator Keys](#operator-keys));
+- enter keys only in the workspace's unlock dialog or a trusted CLI/backend;
 - set `RESOLVER_SECRET_ENCRYPTION_KEY` so webhook secrets are encrypted with AES-256-GCM on disk;
 - keep `RESOLVER_ALLOW_PRIVATE_WEBHOOKS=false` so webhooks can reach public addresses only (see [Webhook Targets](#webhook-targets));
 - keep the Fiber RPC endpoint private and continuously monitored;
@@ -582,7 +800,6 @@ For a public demo:
 
 ## Production Hardening Still Needed
 
-- Merchant-scoped identity and API-key management.
 - Centralized metrics, tracing, and alerting for API, queue, database, and Fiber RPC health.
 - Managed secret rotation and encrypted backups.
 - Production TLS certificates and ingress policy; the included Nginx config is HTTP-only.

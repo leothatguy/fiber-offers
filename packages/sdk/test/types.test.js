@@ -284,6 +284,22 @@ async function resolverClientSamples() {
     await call("getReconciliation", "of the offer", offer);
     await call("deleteWebhook", "removed", offer, webhook.id);
 
+    await call("getOperatorSession", "with the root key");
+    const named = await call("createApiKey", "a manage key", { name: "shop backend", scope: "manage" });
+    await call("createApiKey", "a read key that expires", {
+      name: "accounts",
+      scope: "read",
+      expires_at: new Date(Date.now() + 86_400_000).toISOString()
+    });
+    await call("listApiKeys", "the root key and the named ones");
+    await call("disableOffer", "switched off, with a reason", offer, { reason: "paused" });
+    await call("getOffer", "while switched off", offer.offer_id);
+    await call("listOffers", "with an offer switched off");
+    await call("getRecurrenceStatus", "of a switched-off offer", offer);
+    await call("enableOffer", "switched on again", offer);
+    await call("revokeApiKey", "the manage key", named.key.id);
+    await call("endOperatorSessions", "with none open");
+
     const cycle = signRecurrenceRequest(plan, { amount: "2000", asset: ckb, recurrence_cycle: 1 }, subscriber.privateKeyPem);
     await call("getRecurrenceStatus", "a subscription before its first cycle", plan, cycle.approval_id);
     const cycleInvoice = await call("requestInvoice", "a subscription cycle", plan, cycle);

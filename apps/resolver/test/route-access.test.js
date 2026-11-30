@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createSignedOffer, encodeOffer, generateOfferKeyPair } from "../../../packages/protocol/src/index.js";
 import { MockInvoiceAdapter } from "../src/invoice-adapter.js";
+import { SCOPES, scopeAllows } from "../src/operator-auth.js";
 import { createServer, describeRoutes, InMemoryOfferStore } from "../src/server.js";
 
 const API_KEY = "route-access-test-key";
@@ -16,7 +17,14 @@ const EXPECTED_ACCESS = {
   "GET /health": "public",
   "GET /operator/session": "public",
   "POST /operator/session": "public",
-  "DELETE /operator/session": "operator",
+  // Any key or session may end its own session.
+  "DELETE /operator/session": "read",
+
+  // Keys and sessions.
+  "DELETE /operator/sessions": "admin",
+  "GET /operator/keys": "admin",
+  "POST /operator/keys": "admin",
+  "DELETE /operator/keys/:keyId": "admin",
 
   // The payment path: what a payer's wallet calls.
   "GET /.well-known/fiberoffer/:username": "public",
@@ -28,35 +36,40 @@ const EXPECTED_ACCESS = {
   "GET /offers/:offerId/recurrence-status?approval_id=:approval_id": "public",
   "GET /offers/:offerId/resolutions/:resolutionId": "public",
   "GET /offers/:offerId/resolutions/:resolutionId/receipt.json": "public",
-  // Authorised by a signature from the offer's own key, not by the API key.
+  // Authorised by a signature from the offer's own key, not by an API key.
   "DELETE /offers/:offerId": "public",
 
-  // The merchant's side.
-  "GET /diagnostics": "operator",
-  "GET /topology": "operator",
-  "GET /offers": "operator",
-  "POST /offers": "operator",
-  "POST /fiber-addresses": "operator",
-  "GET /offers/:offerId/resolutions": "operator",
-  "GET /offers/:offerId/recurrence-status": "operator",
-  "GET /offers/:offerId/reconciliation.:format": "operator",
-  "POST /offers/:offerId/resolutions/sync": "operator",
-  "POST /offers/:offerId/resolutions/:resolutionId/sync": "operator",
-  "POST /offers/:offerId/resolutions/:resolutionId/status": "operator",
-  "GET /offers/:offerId/webhooks": "operator",
-  "POST /offers/:offerId/webhooks": "operator",
-  "PATCH /offers/:offerId/webhooks/:webhookId": "operator",
-  "DELETE /offers/:offerId/webhooks/:webhookId": "operator",
-  "POST /offers/:offerId/webhooks/:webhookId/rotate-secret": "operator",
-  "POST /offers/:offerId/webhooks/:webhookId/test": "operator",
-  "GET /offers/:offerId/webhook-events": "operator",
-  "POST /offers/:offerId/webhook-events/deliver": "operator",
-  "POST /offers/:offerId/webhook-events/:eventId/deliver": "operator",
+  // The merchant's side: reading their records...
+  "GET /diagnostics": "read",
+  "GET /topology": "read",
+  "GET /offers": "read",
+  "GET /offers/:offerId/resolutions": "read",
+  "GET /offers/:offerId/recurrence-status": "read",
+  "GET /offers/:offerId/reconciliation.:format": "read",
+  "GET /offers/:offerId/webhooks": "read",
+  "GET /offers/:offerId/webhook-events": "read",
+
+  // ...and changing them. Saying an invoice was paid by hand needs admin,
+  // checked in the handler, since the route also takes other statuses.
+  "POST /offers": "manage",
+  "POST /fiber-addresses": "manage",
+  "POST /offers/:offerId/disable": "manage",
+  "POST /offers/:offerId/enable": "manage",
+  "POST /offers/:offerId/resolutions/sync": "manage",
+  "POST /offers/:offerId/resolutions/:resolutionId/sync": "manage",
+  "POST /offers/:offerId/resolutions/:resolutionId/status": "manage",
+  "POST /offers/:offerId/webhooks": "manage",
+  "PATCH /offers/:offerId/webhooks/:webhookId": "manage",
+  "DELETE /offers/:offerId/webhooks/:webhookId": "manage",
+  "POST /offers/:offerId/webhooks/:webhookId/rotate-secret": "manage",
+  "POST /offers/:offerId/webhooks/:webhookId/test": "manage",
+  "POST /offers/:offerId/webhook-events/deliver": "manage",
+  "POST /offers/:offerId/webhook-events/:eventId/deliver": "manage",
 
   // Served only when RESOLVER_DEMO_MODE=true.
-  "POST /demo/offers": "demo operator",
+  "POST /demo/offers": "demo manage",
   "POST /demo/webhook-receiver": "demo public",
-  "GET /demo/webhook-receiver": "demo operator"
+  "GET /demo/webhook-receiver": "demo read"
 };
 
 test("every route states who may call it", () => {
@@ -75,7 +88,7 @@ test("with an API key set, no operator or demo route answers an anonymous caller
         // Not there at all, with or without credentials.
         assert.equal(anonymous.status, 404, label);
         assert.equal((await call(baseUrl, route, sample, { "x-api-key": API_KEY })).status, 404, label);
-      } else if (route.access === "operator") {
+      } else if (route.access !== "public") {
         assert.equal(anonymous.status, 401, label);
         assert.equal(anonymous.body.error.code, "UNAUTHORIZED", label);
       } else if (label === "POST /operator/session") {
@@ -92,9 +105,9 @@ test("operator routes answer the API key, and demo routes exist only in demo mod
   await withResolver({ demoMode: true }, async ({ baseUrl, sample }) => {
     for (const route of describeRoutes()) {
       const label = `${route.method} ${route.path}`;
-      if (route.access !== "operator") continue;
+      if (route.access === "public") continue;
       assert.equal((await call(baseUrl, route, sample)).status, 401, label);
-      assert.notEqual((await call(baseUrl, route, sample, { "x-api-key": API_KEY })).status, 401, label);
+      assert.ok(![401, 403].includes((await call(baseUrl, route, sample, { "x-api-key": API_KEY })).status), label);
     }
     const delivered = await fetch(`${baseUrl}/demo/webhook-receiver`, {
       method: "POST",
@@ -102,6 +115,85 @@ test("operator routes answer the API key, and demo routes exist only in demo mod
       body: "{}"
     });
     assert.equal(delivered.status, 204);
+  });
+});
+
+test("a named key reaches exactly the routes its scope covers, by header or by session", async () => {
+  await withResolver({ demoMode: true }, async ({ baseUrl, sample }) => {
+    const tokens = {};
+    for (const scope of SCOPES) {
+      const created = await postJson(`${baseUrl}/operator/keys`, { name: `${scope} key`, scope }, { "x-api-key": API_KEY });
+      assert.equal(created.status, 201);
+      tokens[scope] = created.body.token;
+    }
+    // The browser's way in: a session per key, sent from the resolver's own page.
+    const sessions = {};
+    for (const scope of SCOPES) {
+      const login = await fetch(`${baseUrl}/operator/session`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ api_key: tokens[scope] })
+      });
+      assert.equal(login.status, 204);
+      sessions[scope] = login.headers.get("set-cookie").split(";")[0];
+    }
+
+    // DELETE /operator/session and /operator/sessions would end the sessions
+    // under test; they are covered on their own in operator-keys.test.js.
+    const routes = describeRoutes().filter(
+      (route) => route.access !== "public" && !["DELETE /operator/session", "DELETE /operator/sessions"].includes(`${route.method} ${route.path}`)
+    );
+    for (const route of routes) {
+      const label = `${route.method} ${route.path}`;
+      for (const scope of SCOPES) {
+        for (const [way, headers] of [
+          ["header", { authorization: `Bearer ${tokens[scope]}` }],
+          ["session", { cookie: sessions[scope], origin: baseUrl }]
+        ]) {
+          const answer = await call(baseUrl, route, sample, headers);
+          if (scopeAllows(scope, route.access)) {
+            assert.ok(![401, 403].includes(answer.status), `${label}, ${scope} ${way}: ${answer.status} ${JSON.stringify(answer.body)}`);
+          } else {
+            assert.equal(answer.status, 403, `${label}, ${scope} ${way}`);
+            assert.equal(answer.body.error.code, "INSUFFICIENT_SCOPE", `${label}, ${scope} ${way}`);
+            assert.deepEqual(answer.body.error.details, { required_scope: route.access, scope }, `${label}, ${scope} ${way}`);
+          }
+        }
+      }
+    }
+  });
+});
+
+test("a change made with the session cookie must come from the resolver's own pages", async () => {
+  await withResolver({ demoMode: false }, async ({ baseUrl, sample }) => {
+    const login = await fetch(`${baseUrl}/operator/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ api_key: API_KEY })
+    });
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    const disable = (headers) =>
+      fetch(`${baseUrl}/offers/${sample.offerId}/disable`, {
+        method: "POST",
+        headers: { "content-type": "text/plain", cookie, ...headers },
+        body: "{}"
+      }).then(async (response) => ({ status: response.status, body: await response.json() }));
+
+    // A form posted from another page of the same site, or a client that
+    // says nothing about where it was sent from.
+    for (const headers of [{ "sec-fetch-site": "same-site" }, { "sec-fetch-site": "cross-site", origin: baseUrl }, { origin: "https://shop.example" }, {}]) {
+      const refused = await disable(headers);
+      assert.equal(refused.status, 403, JSON.stringify(headers));
+      assert.equal(refused.body.error.code, "CROSS_SITE_REQUEST");
+    }
+    assert.equal((await fetch(`${baseUrl}/offers/${sample.offerId}`).then((response) => response.json())).disabled, false);
+
+    // Reads need no such check, and the resolver's own page passes.
+    assert.equal((await fetch(`${baseUrl}/offers`, { headers: { cookie } })).status, 200);
+    assert.equal((await disable({ "sec-fetch-site": "same-origin" })).status, 200);
+    assert.equal((await fetch(`${baseUrl}/offers/${sample.offerId}/enable`, { method: "POST", headers: { cookie, origin: baseUrl } })).status, 200);
+    // A key in a header is not a cookie a browser sends by itself.
+    assert.equal((await fetch(`${baseUrl}/offers/${sample.offerId}/disable`, { method: "POST", headers: { "x-api-key": API_KEY } })).status, 200);
   });
 });
 
@@ -216,7 +308,7 @@ test("public responses carry the invoice, not the node's raw RPC exchange", asyn
   });
 });
 
-test("operator access for every visitor needs demo mode", async () => {
+test("operator access for every visitor needs demo mode, and stops short of admin", async () => {
   const warnings = [];
   const logger = { error() {}, info() {}, warn: (message) => warnings.push(message) };
 
@@ -227,15 +319,36 @@ test("operator access for every visitor needs demo mode", async () => {
     assert.equal(body.authenticated, false);
     assert.equal(body.public_operator_access, false);
     assert.equal(body.demo_mode, false);
+    assert.equal((await fetch(`${baseUrl}/offers`)).status, 401);
     assert.match(warnings.join("\n"), /RESOLVER_PUBLIC_OPERATOR_ACCESS is ignored/);
   });
 
   await withResolver({ demoMode: true, publicOperatorAccess: true, logger }, async ({ baseUrl }) => {
     const session = await fetch(`${baseUrl}/operator/session`);
     const body = await session.json();
-    assert.match(session.headers.get("set-cookie"), /^fiber_offers_operator=/);
+    // No cookie and nothing stored: a visitor is simply given the manage scope.
+    assert.equal(session.headers.get("set-cookie"), null);
     assert.equal(body.authenticated, true);
+    assert.equal(body.scope, "manage");
+    assert.equal(body.key, null);
     assert.equal(body.demo_mode, true);
+    assert.equal((await fetch(`${baseUrl}/offers`)).status, 200);
+    // A visitor may switch an offer off, but is not shown who did it, in the
+    // list or in the offer.
+    const [listed] = (await fetch(`${baseUrl}/offers`).then((response) => response.json())).offers;
+    assert.equal((await fetch(`${baseUrl}/offers/${listed.offer_id}/disable`, { method: "POST" })).status, 200);
+    const afterList = (await fetch(`${baseUrl}/offers`).then((response) => response.json())).offers[0];
+    assert.deepEqual([afterList.disabled, afterList.operator_disabled], [true, undefined]);
+    assert.equal((await fetch(`${baseUrl}/offers/${listed.offer_id}`).then((response) => response.json())).operator_disabled, undefined);
+    const withKey = await fetch(`${baseUrl}/offers`, { headers: { "x-api-key": API_KEY } }).then((response) => response.json());
+    assert.equal(withKey.offers[0].operator_disabled.key_id, undefined);
+    assert.ok(withKey.offers[0].operator_disabled.disabled_at);
+    const keys = await fetch(`${baseUrl}/operator/keys`);
+    assert.equal(keys.status, 403);
+    assert.equal((await keys.json()).error.code, "INSUFFICIENT_SCOPE");
+    // Nor does it count as the operator where operators see more.
+    const health = await fetch(`${baseUrl}/health`).then((response) => response.json());
+    assert.equal(health.dependencies, undefined);
   });
 });
 
@@ -401,7 +514,8 @@ async function withResolver(options, callback) {
         eventId: "evt_sample",
         username: "shop",
         format: "json",
-        approval_id: `sub_${"a".repeat(40)}`
+        approval_id: `sub_${"a".repeat(40)}`,
+        keyId: "key_aaaaaaaaaaaaaaaa"
       }
     });
   } finally {

@@ -61,7 +61,11 @@ try {
   );
   const username = `check-${randomBytes(4).toString("hex")}`;
 
-  if (apiKey) {
+  if (apiKey && health.public_operator_access) {
+    // A demo that gives every visitor the manage scope still keeps keys and
+    // sessions to an admin.
+    await refused(() => wallet.listApiKeys(), 403, "listing keys without the key");
+  } else if (apiKey) {
     // With a key configured, a caller without it cannot register or list.
     await refused(() => wallet.registerOffer(offer), 401, "registering an offer without the key");
     await refused(() => wallet.listOffers(), 401, "listing offers without the key");

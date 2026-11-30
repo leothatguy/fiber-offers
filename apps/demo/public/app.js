@@ -16,6 +16,8 @@ const state = {
   activityRefreshInFlight: false,
   operatorLoginPromise: undefined,
   operatorLoginResolve: undefined,
+  operatorLoginDismissible: false,
+  operatorSession: undefined,
   // Whether this resolver serves the /demo routes (RESOLVER_DEMO_MODE).
   demoMode: false
 };
@@ -46,6 +48,7 @@ async function init() {
   showView(viewFromLocationHash(), { updateLocation: false });
   await loadHealth();
   const session = await api("/operator/session").catch(() => undefined);
+  state.operatorSession = session;
   state.demoMode = session?.demo_mode === true;
   applyDemoMode();
   if (!paymentOfferId && session?.auth_required && !session.authenticated) await showOperatorLogin();
@@ -180,6 +183,7 @@ function bindElements() {
     "recurrenceApprovalTerms",
     "recurrenceApprovalButton",
     "markPaidButton",
+    "offerSwitchButton",
     "refreshStatusButton",
     "readinessBox",
     "readinessSummary",
@@ -242,6 +246,8 @@ function bindElements() {
     "operatorLoginForm",
     "operatorApiKeyInput",
     "operatorLoginError",
+    "operatorLoginIntro",
+    "operatorLoginCancelButton",
     "toast"
   ]) {
     els[id] = document.getElementById(id);
@@ -285,6 +291,7 @@ function bindEvents() {
   els.markPaidButton.addEventListener("click", markLatestPaid);
   els.refreshStatusButton.addEventListener("click", refreshStatus);
   els.copyLinkButton.addEventListener("click", copyPaymentLink);
+  els.offerSwitchButton.addEventListener("click", toggleOfferSwitch);
   els.refreshDiagnosticsButton.addEventListener("click", loadDiagnostics);
   els.webhookForm.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -315,7 +322,13 @@ function bindEvents() {
     if (event.target === els.invoiceDetailsDialog) els.invoiceDetailsDialog.close();
   });
   els.operatorLoginForm.addEventListener("submit", loginOperator);
-  els.operatorLoginDialog.addEventListener("cancel", (event) => event.preventDefault());
+  // Without a key the workspace cannot work, so that sign-in cannot be
+  // dismissed. One asked for a stronger key can.
+  els.operatorLoginDialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    if (state.operatorLoginDismissible) finishOperatorLogin(false);
+  });
+  els.operatorLoginCancelButton.addEventListener("click", () => finishOperatorLogin(false));
   for (const button of document.querySelectorAll(".invoice-copy-button")) {
     button.addEventListener("click", () => copyInvoiceDetail(button));
   }
@@ -421,11 +434,18 @@ async function loadHealth() {
   }
 }
 
-function showOperatorLogin() {
+// Resolves true once signed in, or false when a dismissible sign-in (asked for
+// a key with a wider scope) is cancelled.
+function showOperatorLogin(options = {}) {
   if (state.operatorLoginPromise) return state.operatorLoginPromise;
   state.operatorLoginPromise = new Promise((resolve) => {
     state.operatorLoginResolve = resolve;
   });
+  state.operatorLoginDismissible = Boolean(options.dismissible);
+  els.operatorLoginCancelButton.hidden = !options.dismissible;
+  els.operatorLoginIntro.textContent =
+    options.message ??
+    "Enter this deployment's resolver API key, or a named key made with it. It is exchanged for a private session cookie and is not stored by the browser.";
   els.operatorLoginError.hidden = true;
   els.operatorLoginError.textContent = "";
   if (!els.operatorLoginDialog.open) els.operatorLoginDialog.showModal();
@@ -445,11 +465,8 @@ async function loginOperator(event) {
       authRetried: true
     });
     els.operatorApiKeyInput.value = "";
-    els.operatorLoginDialog.close();
-    const resolve = state.operatorLoginResolve;
-    state.operatorLoginPromise = undefined;
-    state.operatorLoginResolve = undefined;
-    resolve?.();
+    state.operatorSession = await api("/operator/session").catch(() => state.operatorSession);
+    finishOperatorLogin(true);
   } catch (error) {
     els.operatorLoginError.textContent = error.message;
     els.operatorLoginError.hidden = false;
@@ -457,6 +474,15 @@ async function loginOperator(event) {
   } finally {
     button.disabled = false;
   }
+}
+
+function finishOperatorLogin(signedIn) {
+  els.operatorLoginDialog.close();
+  const resolve = state.operatorLoginResolve;
+  state.operatorLoginPromise = undefined;
+  state.operatorLoginResolve = undefined;
+  state.operatorLoginDismissible = false;
+  resolve?.(signedIn);
 }
 
 async function loadDiagnostics() {
@@ -555,7 +581,7 @@ function renderOfferDirectory() {
     title.textContent = offer.description || offer.fiber_address || "Untitled offer";
     const status = document.createElement("span");
     status.className = `offer-list-state ${offer.disabled ? "is-disabled" : "is-live"}`;
-    status.textContent = offer.disabled ? "Paused" : "Live";
+    status.textContent = offerStateLabel(offer);
     head.append(title, status);
 
     const address = document.createElement("span");
@@ -881,8 +907,11 @@ function renderOffer() {
 
   els.offerTitle.textContent = response.offer.description || "Untitled offer";
   els.offerDetailSubtitle.textContent = response.fiber_address ?? "Signed payment endpoint";
-  els.offerState.textContent = `Active · ${response.offer.network}`;
-  setTone(els.offerState, "ok");
+  els.offerState.textContent = `${offerStateLabel(response)} · ${response.offer.network}`;
+  setTone(els.offerState, response.revoked_at ? "error" : response.disabled ? "warn" : "ok");
+  // A signed revocation is final; only the merchant's own switch can be undone.
+  els.offerSwitchButton.hidden = Boolean(response.revoked_at);
+  els.offerSwitchButton.textContent = response.disabled ? "Switch on" : "Switch off";
   els.offerIdValue.textContent = response.offer_id;
   els.fiberAddressValue.textContent = response.fiber_address ?? "-";
   els.paymentLinkValue.textContent = response.payment_link;
@@ -896,6 +925,37 @@ function renderOffer() {
   drawFingerprint(response.offer_id);
   renderOfferContext(response);
   renderOverview();
+}
+
+// Revoked by the offer's key, switched off by the merchant, or live.
+function offerStateLabel(offer) {
+  if (offer.revoked_at) return "Revoked";
+  if (offer.disabled) return "Switched off";
+  return "Live";
+}
+
+// Switching an offer off stops new invoice requests until it is switched on
+// again. It needs a key with the manage scope, unlike a revocation, which is
+// signed with the offer's own key and cannot be undone.
+async function toggleOfferSwitch() {
+  const response = state.offerResponse;
+  if (!response?.offer_id || response.revoked_at) return;
+  const switchingOff = !response.disabled;
+  setBusy(true);
+  try {
+    const updated = await api(`/offers/${response.offer_id}/${switchingOff ? "disable" : "enable"}`, {
+      method: "POST",
+      body: {}
+    });
+    state.offerResponse = { ...response, ...updated };
+    renderOffer();
+    await loadOfferInventory();
+    toast(switchingOff ? "Offer switched off: it takes no new invoice requests" : "Offer switched on");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    setBusy(false);
+  }
 }
 
 function renderOfferContext(response = state.offerResponse) {
@@ -2037,8 +2097,20 @@ async function api(path, options = {}) {
   }
   const text = await response.text();
   const body = text ? JSON.parse(text) : undefined;
+  const details = body?.error?.details;
+  const scopeRefused = response.status === 403 && body?.error?.code === "INSUFFICIENT_SCOPE" && details?.required_scope;
+  const scopeMessage = scopeRefused
+    ? state.operatorSession?.public_operator_access && !state.operatorSession?.key
+      ? `Visitors to this demo have the ${details.scope} scope. This needs a key with the ${details.required_scope} scope.`
+      : `This needs a key with the ${details.required_scope} scope; you are signed in with ${details.scope}.`
+    : undefined;
+  // Offer to sign in with a key that has the scope, once, and try again.
+  if (scopeRefused && !options.authRetried && !location.pathname.startsWith("/pay/")) {
+    const signedIn = await showOperatorLogin({ dismissible: true, message: `${scopeMessage} Sign in with one to continue, or cancel.` });
+    if (signedIn) return api(path, { ...options, authRetried: true });
+  }
   if (!response.ok) {
-    const error = new Error(body?.error?.message ?? `Request failed with ${response.status}`);
+    const error = new Error(scopeMessage ?? body?.error?.message ?? `Request failed with ${response.status}`);
     error.status = response.status;
     error.code = body?.error?.code;
     throw error;

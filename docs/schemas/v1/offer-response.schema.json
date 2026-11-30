@@ -15,10 +15,13 @@
     },
     "payment_link": { "type": "string" },
     "disabled": {
-      "description": "Reference resolver: true once the offer is revoked or switched off.",
+      "description": "Reference resolver: true while the offer is revoked (revoked_at is then present) or switched off by its merchant (spec 12.1). Only a switch-off can be lifted.",
       "type": "boolean"
     },
-    "revoked_at": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "revoked_at": {
+      "description": "Reference resolver: when the offer was revoked. Absent for an offer that is only switched off.",
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
     "valid": {
       "description": "Reference resolver: whether the stored offer passes verification under the rules this resolver runs.",
       "type": "boolean"

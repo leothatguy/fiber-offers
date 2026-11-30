@@ -15,9 +15,13 @@ export class InMemoryOfferStore {
         usernames: {},
         resolutions: {},
         webhooks: {},
-        webhook_events: {}
+        webhook_events: {},
+        api_keys: {},
+        operator_sessions: {}
       }
     );
+    this.state.api_keys ??= {};
+    this.state.operator_sessions ??= {};
   }
 
   async load() {}
@@ -42,6 +46,8 @@ export class InMemoryOfferStore {
       // proof of when and by whom it was revoked.
       ...(previous?.revoked_at !== undefined ? { revoked_at: previous.revoked_at } : {}),
       ...(previous?.revocation !== undefined ? { revocation: previous.revocation } : {}),
+      // Nor does it lift an operator's switch-off.
+      ...(previous?.operator_disabled !== undefined ? { operator_disabled: previous.operator_disabled } : {}),
       ownership: options.ownership ?? previous?.ownership
     };
 
@@ -122,11 +128,53 @@ export class InMemoryOfferStore {
     await this.load();
     const entry = this.state.offers[offerId];
     if (!entry) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
-    if (entry.disabled) throw storeError("offer is already revoked", "OFFER_REVOKED", 409);
+    // An offer the operator switched off can still be revoked by its key.
+    if (entry.revoked_at) throw storeError("offer is already revoked", "OFFER_REVOKED", 409);
 
     entry.disabled = true;
     entry.revoked_at = new Date(revocation.revoked_at * 1000).toISOString();
     entry.revocation = revocation;
+    entry.updated_at = new Date().toISOString();
+    await this.save();
+    return clone(entry);
+  }
+
+  // The operator's switch: the offer takes no more invoice requests until it
+  // is switched on again. `record` says who did it and why ({key_id,
+  // key_name, reason}). Switching off an offer that is already off keeps the
+  // first record.
+  async disableOffer(offerId, record = {}) {
+    await this.load();
+    const entry = this.state.offers[offerId];
+    if (!entry) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
+    if (offerUnavailable(entry)?.code === "OFFER_REVOKED") {
+      throw storeError("offer is revoked and cannot be paid already", "OFFER_REVOKED", 409);
+    }
+    if (entry.operator_disabled) return clone(entry);
+    const now = new Date().toISOString();
+    entry.disabled = true;
+    entry.operator_disabled = withoutUndefined({
+      disabled_at: now,
+      key_id: record.key_id,
+      key_name: record.key_name,
+      reason: record.reason
+    });
+    entry.updated_at = now;
+    await this.save();
+    return clone(entry);
+  }
+
+  // Lifts the operator's switch. A signed revocation cannot be lifted.
+  async enableOffer(offerId) {
+    await this.load();
+    const entry = this.state.offers[offerId];
+    if (!entry) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
+    if (offerUnavailable(entry)?.code === "OFFER_REVOKED") {
+      throw storeError("offer is revoked; a revocation cannot be undone", "OFFER_REVOKED", 409);
+    }
+    if (!entry.operator_disabled) return clone(entry);
+    delete entry.operator_disabled;
+    entry.disabled = false;
     entry.updated_at = new Date().toISOString();
     await this.save();
     return clone(entry);
@@ -152,7 +200,7 @@ export class InMemoryOfferStore {
     await this.load();
     const entry = this.state.offers[offerId];
     if (!entry) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
-    if (entry.disabled) throw storeError("offer has been revoked", "OFFER_REVOKED", 410);
+    assertOfferPayable(entry);
 
     const now = Date.now();
     this.state.resolutions[offerId] ??= [];
@@ -648,6 +696,118 @@ export class InMemoryOfferStore {
     return clone(delivery);
   }
 
+  // ---- Operator keys and sessions ----------------------------------------
+  //
+  // A key record holds a hash of the key, never the key. `listApiKeys` and the
+  // records returned by the writes leave the hash out.
+
+  async createApiKey(input) {
+    await this.load();
+    if (this.state.api_keys[input.id]) throw storeError("key_id already exists", "KEY_ID_TAKEN", 409);
+    const key = withoutUndefined({
+      id: input.id,
+      name: input.name,
+      scope: input.scope,
+      secret_hash: input.secret_hash,
+      created_by: input.created_by,
+      created_at: new Date().toISOString(),
+      expires_at: input.expires_at
+    });
+    this.state.api_keys[input.id] = key;
+    await this.save();
+    return apiKeyRecord(key);
+  }
+
+  // The full record, hash included, for checking a key.
+  async getApiKey(keyId) {
+    await this.load();
+    const key = this.state.api_keys[keyId];
+    return key ? clone(key) : undefined;
+  }
+
+  async listApiKeys() {
+    await this.load();
+    return Object.values(this.state.api_keys)
+      .sort((left, right) => left.created_at.localeCompare(right.created_at) || left.id.localeCompare(right.id))
+      .map(apiKeyRecord);
+  }
+
+  // Revoking a revoked key changes nothing and is not an error.
+  async revokeApiKey(keyId, options = {}) {
+    await this.load();
+    const key = this.state.api_keys[keyId];
+    if (!key) throw storeError("key_id was not found", "KEY_NOT_FOUND", 404);
+    if (!key.revoked_at) {
+      key.revoked_at = new Date().toISOString();
+      if (options.revokedBy !== undefined) key.revoked_by = options.revokedBy;
+      await this.save();
+    }
+    return apiKeyRecord(key);
+  }
+
+  // Notes that a key was used, at most once a minute. Not saved on its own:
+  // the file store writes it with the next change.
+  async touchApiKey(keyId) {
+    const key = this.state.api_keys[keyId];
+    if (!key) return;
+    const now = Date.now();
+    if (key.last_used_at && now - Date.parse(key.last_used_at) < 60_000) return;
+    key.last_used_at = new Date(now).toISOString();
+  }
+
+  async createOperatorSession(input) {
+    await this.load();
+    const now = Date.now();
+    for (const [id, session] of Object.entries(this.state.operator_sessions)) {
+      if (Date.parse(session.expires_at) <= now) delete this.state.operator_sessions[id];
+    }
+    const session = withoutUndefined({
+      id: input.id,
+      key_id: input.key_id,
+      key_fingerprint: input.key_fingerprint,
+      secret_hash: input.secret_hash,
+      created_at: new Date(now).toISOString(),
+      expires_at: input.expires_at
+    });
+    this.state.operator_sessions[input.id] = session;
+    await this.save();
+    return clone(session);
+  }
+
+  // The session with the key it was opened with (`key`), as one read.
+  // `key` is absent for a session opened with RESOLVER_API_KEY.
+  async getOperatorSession(sessionId) {
+    await this.load();
+    const session = this.state.operator_sessions[sessionId];
+    if (!session) return undefined;
+    const key = this.state.api_keys[session.key_id];
+    return { ...clone(session), ...(key ? { key: apiKeyRecord(key) } : {}) };
+  }
+
+  async revokeOperatorSession(sessionId) {
+    await this.load();
+    const session = this.state.operator_sessions[sessionId];
+    if (!session || session.revoked_at) return false;
+    session.revoked_at = new Date().toISOString();
+    await this.save();
+    return true;
+  }
+
+  // Ends every session still open. Returns how many.
+  async revokeOperatorSessions() {
+    await this.load();
+    const now = Date.now();
+    const at = new Date(now).toISOString();
+    let count = 0;
+    for (const session of Object.values(this.state.operator_sessions)) {
+      if (session.revoked_at || Date.parse(session.expires_at) <= now) continue;
+      session.revoked_at = at;
+      count += 1;
+    }
+    if (count > 0) await this.save();
+    return count;
+  }
+
   async summary() {
     await this.load();
     const resolutionCounts = Object.values(this.state.resolutions).map((records) => records.length);
@@ -704,6 +864,8 @@ export class JsonOfferStore extends InMemoryOfferStore {
       this.state.resolutions ??= {};
       this.state.webhooks ??= {};
       this.state.webhook_events ??= {};
+      this.state.api_keys ??= {};
+      this.state.operator_sessions ??= {};
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
     }
@@ -867,6 +1029,23 @@ function pageOf(items, keyOf, options = {}) {
   };
 }
 
+// Why an offer takes no invoice requests, or undefined when it does. A signed
+// revocation is permanent; an operator's switch-off can be lifted. An offer
+// flagged unpayable with neither record (by hand, before the switch existed)
+// counts as revoked, so the switch cannot be used to make it payable again.
+export function offerUnavailable(entry) {
+  if (!entry?.disabled) return undefined;
+  if (entry.revoked_at || !entry.operator_disabled) {
+    return { code: "OFFER_REVOKED", message: "offer has been revoked" };
+  }
+  return { code: "OFFER_DISABLED", message: "offer has been switched off by its merchant" };
+}
+
+export function assertOfferPayable(entry) {
+  const unavailable = offerUnavailable(entry);
+  if (unavailable) throw storeError(unavailable.message, unavailable.code, 410);
+}
+
 export function normalizeUsername(username) {
   if (typeof username !== "string" || username.trim() === "") {
     throw storeError("username is required", "INVALID_USERNAME", 400);
@@ -889,6 +1068,16 @@ function storeError(message, code, status) {
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
+}
+
+function withoutUndefined(value) {
+  return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined));
+}
+
+// A key as it may be shown: everything but the hash.
+function apiKeyRecord(key) {
+  const { secret_hash: _hash, ...record } = key;
+  return clone(record);
 }
 
 function webhookSecretHint(secret) {

@@ -81,6 +81,20 @@ Configuration precedence is:
 Prefer environment files over `--api-key` because command-line arguments may be
 visible in process listings and shell history.
 
+The key may be the resolver's root key, `RESOLVER_API_KEY`, or a named key made
+with [`keys create`](#keys). Do not put a named key in the resolver's own
+`.env`: Compose reads `RESOLVER_API_KEY` from there as the root key. A named key
+works only within its scope:
+
+| Commands | Scope needed |
+| --- | --- |
+| `list` | `read` |
+| `create`, `register`, `disable`, `enable` | `manage` |
+| `keys` | `admin` |
+
+`RESOLVER_API_KEY` has the `admin` scope, which covers the other two. `revoke`
+needs no resolver key at all: it is signed with the offer's own key.
+
 ## `init`
 
 ```bash
@@ -91,7 +105,8 @@ fiber-offers init \
 
 `init` creates:
 
-- `.env` with a random PostgreSQL password, resolver API key, and encryption key;
+- `.env` with a random PostgreSQL password, root resolver key
+  (`RESOLVER_API_KEY`), and encryption key;
 - Fiber RPC and public resolver configuration;
 - `.fiber-offers/keys/` for lifecycle records;
 - `.fiber-offers/.gitignore` to prevent key commits.
@@ -123,9 +138,9 @@ environment (or the `.env` file the CLI loads). `doctor` and `create` send it
 to the node, and only to the node. `create` needs `read("node")`.
 
 The resolver names the node behind it to operators only, so `doctor` sends the
-management key (`RESOLVER_API_KEY` or `--api-key`) with its health request.
-Without a valid key `same_node` is `null` and a `note` says the two nodes could
-not be compared.
+resolver key (`RESOLVER_API_KEY` or `--api-key`) with its health request. A key
+of any scope will do. Without a valid key `same_node` is `null` and a `note`
+says the two nodes could not be compared.
 
 Example output shape:
 
@@ -244,7 +259,7 @@ The CLI loads the original signed offer and optional username from its lifecycle
 record. It does not create a new identity or signature.
 
 If `create` saved the offer but registration failed, its error includes the
-preserved key-file path and retry command. Fix the resolver URL or API key, then
+preserved key-file path and retry command. Fix the resolver URL or key, then
 run `register`.
 
 ## `list`
@@ -263,29 +278,99 @@ fiber-offers revoke 0x<offer-id> --reason "Product retired"
 ```
 
 The CLI reads the saved lifecycle private key, creates a short-lived signed
-revocation proof, and sends it to the resolver. Possession of the resolver API
-key alone is not enough to forge this proof.
+revocation proof, and sends it to the resolver. Possession of a resolver key
+alone is not enough to forge this proof.
 
 Revocation is permanent for that offer ID. Create a new signed offer to resume a
 retired product.
 
+## `disable` and `enable`
+
+```bash
+fiber-offers disable 0x<offer-id> --reason "Lifecycle key lost"
+fiber-offers enable 0x<offer-id>
+```
+
+`disable` switches the offer off on the resolver: payers get
+`410 OFFER_DISABLED` and no new invoices until `enable` switches it back on.
+`--reason` is optional, up to 200 characters. Invoices issued before the switch
+stay payable until they expire.
+
+The two ways to stop an offer differ:
+
+| | `revoke` | `disable` |
+| --- | --- | --- |
+| Needs | the offer's lifecycle key | a resolver key with the `manage` scope |
+| Undone by | nothing: it is permanent | `enable` |
+| Recorded as | the signed revocation proof | `operator_disabled`: when, which key, and the reason |
+
+Use `revoke` to retire an offer for good. Use `disable` to pause one, or to stop
+an offer whose lifecycle key is lost. An offer that is switched off can still be
+revoked later. A revoked offer cannot be switched off or on
+(`409 OFFER_REVOKED`).
+
+The output carries `disabled` and, for `disable`, the `operator_disabled`
+record.
+
+## `keys`
+
+Named resolver keys let each person or system use its own key, with its own
+scope, instead of sharing `RESOLVER_API_KEY`. Each `keys` command needs a key
+with the `admin` scope, such as `RESOLVER_API_KEY`.
+
+```bash
+fiber-offers keys create --name "shop backend" --scope manage
+fiber-offers keys create --name accounting --scope read --expires-at 2027-06-30T00:00:00Z
+fiber-offers keys list
+fiber-offers keys revoke key_<id>
+```
+
+| Scope | Allows |
+| --- | --- |
+| `read` | the merchant's offers, payments, reconciliation, webhooks and diagnostics |
+| `manage` | `read`, plus changes: registering offers, `disable`/`enable`, settlement sync, webhooks |
+| `admin` | `manage`, plus keys, ending browser sessions, and marking a real invoice received or paid by hand |
+
+Give the shop's backend a `manage` key and accounting or monitoring a `read`
+key. Keep `admin` for the people who manage keys.
+
+`keys create` prints the new key once, as `token`. The resolver keeps only a
+hash of it and cannot show it again, so store it straight away. `--name` is 1-64
+letters, numbers, spaces, dots, underscores or dashes, starting with a letter or
+number. `--expires-at` is an optional ISO 8601 time in the future. The resolver
+makes no keys until `RESOLVER_API_KEY` is set (`409 AUTH_NOT_CONFIGURED`).
+
+`keys list` shows `RESOLVER_API_KEY` first, as `key_env`, then every named key,
+revoked ones too, with `usable`, `expires_at` and `last_used_at`. It never shows
+a token.
+
+`keys revoke` stops the key, and the dashboard sessions opened with it, at the
+next request on every replica. `RESOLVER_API_KEY` cannot be revoked this way
+(`409 ENV_KEY_NOT_REVOCABLE`): change it on every replica instead.
+
+To rotate a key, create a new one with the same name and scope, deploy it where
+the old one was used, then revoke the old one once its `last_used_at` stops
+moving. `last_used_at` is updated at most once a minute.
+
 ## Use an existing hosted resolver
 
 The CLI can use a remote resolver only when that resolver is configured for the
-same merchant Fiber node and the operator gives you its API key:
+same merchant Fiber node and its operator gives you a key for it. A named key
+with the `manage` scope is enough to create and register offers:
 
 ```bash
 export RESOLVER_PUBLIC_URL=https://offers.merchant.example
-export RESOLVER_API_KEY=replace-with-the-merchant-operator-key
+export RESOLVER_API_KEY=replace-with-the-key-you-were-given
 export FIBER_HOST_RPC_URL=http://127.0.0.1:8227
 
 fiber-offers doctor
 fiber-offers create --description "Coffee" --amount 100000000
 ```
 
-The public demo resolver is not a general multi-merchant node registry. A new
-independent merchant should self-host the resolver and connect its own Fiber node
-until account-scoped multi-tenancy is implemented.
+One resolver serves one merchant node, by design. The public demo resolver is
+not a multi-merchant registry, and named keys are for the people and systems of
+one merchant, not for tenants. A new independent merchant self-hosts the
+resolver and connects its own Fiber node.
 
 ## Local files and backup
 
@@ -304,7 +389,9 @@ username, resolver URL, and creation time. Back up these records together with
 the resolver database and deployment secrets.
 
 Losing a lifecycle record does not lose received Fiber funds, but it removes the
-merchant's ability to produce the signed revocation proof for that offer.
+merchant's ability to produce the signed revocation proof for that offer. The
+offer can still be stopped on the resolver with
+[`disable`](#disable-and-enable).
 
 ## Script-friendly usage
 
@@ -325,9 +412,17 @@ Errors are JSON on standard error and use stable codes such as
 
 ### `valid API key is required`
 
-The CLI is reaching a protected resolver with no key or the wrong key. Load the
-same `RESOLVER_API_KEY` used by that resolver. Do not create another offer; use
-the preserved `register 0x<offer-id>` command after correcting configuration.
+The CLI is reaching a protected resolver with no key, the wrong key, or a named
+key that was revoked or has expired. Load the same `RESOLVER_API_KEY` used by
+that resolver, or a named key that `keys list` shows as `usable`. Do not create
+another offer; use the preserved `register 0x<offer-id>` command after
+correcting configuration.
+
+### `INSUFFICIENT_SCOPE`
+
+The key is valid but its scope is too low for the command. The message names
+the scope the command needs, such as `this needs a key with the manage scope`.
+Use a key with that scope; see the table under [Configuration](#configuration).
 
 ### `resolver and Fiber node are not ready`
 
@@ -349,6 +444,8 @@ inventory, not unregistered local key records.
 - Never commit `.env` or `.fiber-offers/keys`.
 - Do not paste lifecycle private keys into the dashboard or resolver.
 - Prefer an environment file to `--api-key`.
+- Give each person or system its own named key with the lowest scope it needs,
+  and revoke a key as soon as it is no longer used.
 - Keep Fiber RPC on loopback, a private network, or behind strong authentication.
 - Back up database state, resolver secrets, and lifecycle keys together.
 - Run `doctor` after changing node, resolver, proxy, or deployment configuration.

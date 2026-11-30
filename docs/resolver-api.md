@@ -6,14 +6,16 @@ resolution, revoking, subscription status and Fiber Address lookup. This
 document covers what the reference resolver offers beyond that, mostly to the
 merchant. None of it is required of another resolver.
 
-For the list of routes and which need the API key, see the
-[quick reference](api-quick-reference.md). For configuration, see
-[Deployment](deployment.md). The wallet-facing routes are also described as
-OpenAPI, with a JSON Schema for each body, in [`schemas/`](schemas/README.md).
+For the list of routes and the key scope each needs, see the
+[quick reference](api-quick-reference.md). Keys, scopes and sign-in are
+described under [Operator keys and sessions](#operator-keys-and-sessions). For
+configuration, see [Deployment](deployment.md). The wallet-facing routes are
+also described as OpenAPI, with a JSON Schema for each body, in
+[`schemas/`](schemas/README.md).
 
 ## Lists
 
-Four routes return lists, and all need the API key:
+Four routes return lists, and all need a key with the `read` scope:
 
 ```text
 GET /offers
@@ -95,8 +97,64 @@ an `invoice` it was already issued, or the idempotency key of an earlier
 request, is checked as that same payment, not as a new use of the offer.
 
 A route check on a payer node (`topology`, `route_check`) is included only for
-operators, or for everyone when the resolver runs in demo mode. A wallet does
-its own route check on its own node.
+callers with a key or session, or for everyone when the resolver runs in demo
+mode. A wallet does its own route check on its own node.
+
+## Switching an offer off
+
+```text
+POST /offers/:offer_id/disable      (manage)
+POST /offers/:offer_id/enable       (manage)
+```
+
+`disable` is the merchant's own switch. The offer takes no invoice requests
+until `enable` switches it on again. It needs no signature from the offer's
+key, so it is the way to stop an offer whose key is lost. It is kept apart from
+revocation, which is signed with the offer's key and cannot be undone.
+
+```json
+{ "reason": "Out of stock" }
+```
+
+`reason` is optional, at most 200 characters; anything else is refused with
+`400 INVALID_REASON`. Both routes answer `200` with the offer as
+`GET /offers/:offer_id` returns it. While it is off, that includes who switched
+it off:
+
+```json
+{
+  "offer_id": "0x...",
+  "disabled": true,
+  "operator_disabled": {
+    "disabled_at": "2027-01-15T09:00:00.000Z",
+    "key_id": "key_abcdefghijklmnop",
+    "key_name": "shop backend",
+    "reason": "Out of stock"
+  }
+}
+```
+
+Switching off an offer that is already off keeps the first record. Switching
+it on removes `operator_disabled`. A revoked offer can be switched neither off
+nor on: both answer `409 OFFER_REVOKED`. The offer's key can still revoke an
+offer that is switched off, and registering the offer again leaves it off.
+
+While an offer is switched off:
+
+- an invoice request gets `410 OFFER_DISABLED`. A revoked offer still gets
+  `410 OFFER_REVOKED`;
+- the readiness check fails `offer_state` with the code `OFFER_DISABLED`;
+- `GET /offers/:offer_id` shows `disabled: true` and no `revoked_at`.
+  `operator_disabled` is shown only to callers with a key or session;
+- recurrence status, with or without `approval_id`, shows `disabled: true` and
+  `revoked: false`. `revoked` is true only after a signed revocation, which is
+  permanent; `disabled` is true while the offer cannot be paid, for either
+  reason.
+
+Invoices issued before the switch stay payable until they expire
+(`FIBER_INVOICE_TTL_SECONDS`, 900 seconds by default); the switch stops new
+ones. A wallet should not retry on its own after `OFFER_DISABLED`: the
+merchant can lift it, but only when they choose to.
 
 ## Resolutions and settlement
 
@@ -114,13 +172,13 @@ node:
 
 Background workers poll the node for open invoices (every three seconds by
 default), so a payment is normally recorded within a few seconds without any
-call. These routes do the same on demand, and need the API key:
+call. These routes do the same on demand:
 
 ```text
-GET  /offers/:offer_id/resolutions
-POST /offers/:offer_id/resolutions/:resolution_id/sync
-POST /offers/:offer_id/resolutions/sync
-POST /offers/:offer_id/resolutions/:resolution_id/status
+GET  /offers/:offer_id/resolutions                          (read)
+POST /offers/:offer_id/resolutions/:resolution_id/sync      (manage)
+POST /offers/:offer_id/resolutions/sync                     (manage)
+POST /offers/:offer_id/resolutions/:resolution_id/status    (manage)
 ```
 
 `sync` asks the node about one resolution, or all open ones, and records what
@@ -129,6 +187,21 @@ the node:
 
 ```json
 { "status": "invoice_paid", "source": "backoffice", "settlement_reference": "order-1042" }
+```
+
+Setting `invoice_received` or `invoice_paid` by hand needs the `admin` scope,
+unless the invoice is a mock. A `manage` key gets `403 INSUFFICIENT_SCOPE`
+with `required_scope: "admin"`. `manage` is what a shop's backend holds, and a
+"paid" set with it would send a genuine signed `invoice.paid` webhook for money
+never received. `invoice_cancelled`, `invoice_failed` and `invoice_expired`
+need only `manage`.
+
+The history entry of a change made by hand always says `"source": "manual"`.
+A `source` the caller sends is kept as `details.reported_source`: it is the
+caller's claim, not the record's source. The body above is recorded as:
+
+```json
+{ "status": "invoice_paid", "at": "2027-01-15T08:03:10.000Z", "source": "manual", "details": { "reported_source": "backoffice" } }
 ```
 
 A change that would move backwards, or out of a final status, is refused with
@@ -178,8 +251,8 @@ moment its expiry passes, even before that is recorded.
 
 ```text
 GET /offers/:offer_id/resolutions/:resolution_id/receipt.json
-GET /offers/:offer_id/reconciliation.json      (API key)
-GET /offers/:offer_id/reconciliation.csv       (API key)
+GET /offers/:offer_id/reconciliation.json      (read)
+GET /offers/:offer_id/reconciliation.csv       (read)
 ```
 
 A receipt is the resolver's record of one payment attempt, readable by whoever
@@ -196,18 +269,19 @@ resolution and receipt URLs.
 ## Webhooks
 
 A merchant registers an HTTPS endpoint per offer and is told about each change
-of status. All webhook routes need the API key.
+of status. Reading webhooks and their events needs the `read` scope; every
+other webhook route needs `manage`.
 
 ```text
-GET    /offers/:offer_id/webhooks
-POST   /offers/:offer_id/webhooks
-PATCH  /offers/:offer_id/webhooks/:webhook_id
-DELETE /offers/:offer_id/webhooks/:webhook_id
-POST   /offers/:offer_id/webhooks/:webhook_id/test
-POST   /offers/:offer_id/webhooks/:webhook_id/rotate-secret
-GET    /offers/:offer_id/webhook-events
-POST   /offers/:offer_id/webhook-events/deliver
-POST   /offers/:offer_id/webhook-events/:event_id/deliver
+GET    /offers/:offer_id/webhooks                               (read)
+POST   /offers/:offer_id/webhooks                               (manage)
+PATCH  /offers/:offer_id/webhooks/:webhook_id                   (manage)
+DELETE /offers/:offer_id/webhooks/:webhook_id                   (manage)
+POST   /offers/:offer_id/webhooks/:webhook_id/test              (manage)
+POST   /offers/:offer_id/webhooks/:webhook_id/rotate-secret     (manage)
+GET    /offers/:offer_id/webhook-events                         (read)
+POST   /offers/:offer_id/webhook-events/deliver                 (manage)
+POST   /offers/:offer_id/webhook-events/:event_id/deliver       (manage)
 ```
 
 ```json
@@ -296,13 +370,14 @@ removed.
 
 ```text
 GET /health
-GET /diagnostics      (API key)
-GET /topology         (API key)
+GET /diagnostics      (read)
+GET /topology         (read)
 ```
 
 `/health` answers `200` when the store, the rate limiter and the merchant node
 are reachable and `503` otherwise. Anonymous callers get `ok`, `service` and
-`invoice_mode`; with the API key the response names each dependency.
+`invoice_mode`. With any key or session the response adds `auth_required`,
+`demo_mode` and `public_operator_access`, and names each dependency.
 
 `/diagnostics` reports the store's counts, the node's reachability, peers and
 channel capacity, the tokens the resolver can issue invoices for, and the
@@ -313,24 +388,191 @@ state of the background workers.
 blockers and next actions. It is for controlled test setups. A merchant's
 resolver has no payer node.
 
-## Operator session
+## Operator keys and sessions
+
+The merchant's own routes need an operator key, sent as
+`Authorization: Bearer <key>` or `x-api-key: <key>`, or the session cookie of
+the browser workspace.
+
+`RESOLVER_API_KEY` is the root key. It has the `admin` scope, is never stored,
+and is compared in memory, so it works while the database is down. Without it
+the resolver is open and every caller is the operator, which is for local
+development only.
+
+Each key has one scope, and each scope includes the one before it:
+
+| Scope | Allows |
+| --- | --- |
+| `read` | Every operator read: offer and resolution lists, reconciliation, webhooks and their events, the recurrence summary across subscribers, `/diagnostics` and `/topology`. Also ending its own session |
+| `manage` | `read`, plus every change: registering offers, binding Fiber Addresses, switching offers off and on, sync and status, webhooks and their deliveries |
+| `admin` | `manage`, plus keys, ending every session, and marking an invoice received or paid by hand |
+
+Give `manage` to the shop's backend, `read` to accounting or monitoring, and
+`admin` only to the people who manage keys. The
+[quick reference](api-quick-reference.md) gives the scope of every route. Any
+key or session, whatever its scope, also gets what only an operator sees: the
+details of `/health`, the route check on the payer node, `operator_disabled` on
+`GET /offers/:offer_id`, and freedom from the limit on public reads (an offer,
+a resolution, a receipt, a Fiber Address lookup).
+
+A request with no credential, or one that does not check out, gets
+`401 UNAUTHORIZED`. A valid key whose scope is too low gets
+`403 INSUFFICIENT_SCOPE`, with the scope needed and the one it has:
+
+```json
+{
+  "error": {
+    "code": "INSUFFICIENT_SCOPE",
+    "message": "this needs a key with the admin scope",
+    "details": { "required_scope": "admin", "scope": "manage" }
+  }
+}
+```
+
+A credential that does not check out is remembered for a minute, so sending
+it again is refused without a lookup and counts once. Once a client address
+has presented more than 20 different bad credentials within one rate-limit
+window (`RESOLVER_RATE_LIMIT_WINDOW_MS`, a minute by default), new credentials
+from it are not looked up until the window ends, and operator routes answer
+`429 RATE_LIMITED`. Keys and sessions the resolver has already seen work are
+still served, and still checked each time, so a shop backend sharing an
+address with a misbehaving client is not shut out. `RESOLVER_API_KEY` sent in
+a header always works, because it is compared in memory. A session cookie
+that no longer works is cleared in the response. If the store cannot
+check a credential, it grants nothing: operator routes answer
+`503 AUTH_UNAVAILABLE`, which can be retried, and public routes treat the
+caller as anonymous.
+
+On a demo resolver with `RESOLVER_PUBLIC_OPERATOR_ACCESS=true`, every visitor
+has the `manage` scope without signing in. That gives no `admin` route, no
+health details and no freedom from the limit on public reads.
+
+Every change an operator makes is logged as one JSON line,
+`"event": "operator_action"`, with the route and the ID and name of the key
+that made it.
+
+### Named keys
+
+```text
+GET    /operator/keys              (admin)
+POST   /operator/keys              (admin)
+DELETE /operator/keys/:key_id      (admin)
+```
+
+An admin makes a named key for each person or system that needs one:
+
+```json
+{ "name": "shop backend", "scope": "manage", "expires_at": "2027-06-30T00:00:00Z" }
+```
+
+`name` is 1 to 64 letters, numbers, spaces, dots, underscores or dashes,
+starting with a letter or number. `scope` is `read`, `manage` or `admin`.
+`expires_at` is optional and must be in the future. The answer is `201`:
+
+```json
+{
+  "key": {
+    "id": "key_abcdefghijklmnop",
+    "name": "shop backend",
+    "scope": "manage",
+    "created_by": "key_env",
+    "created_at": "2027-01-15T08:00:00.000Z",
+    "expires_at": "2027-06-30T00:00:00.000Z"
+  },
+  "token": "fok_abcdefghijklmnop_..."
+}
+```
+
+The token is in this answer only. The resolver stores a SHA-256 hash of it and
+cannot show it again. It is sent the same way as `RESOLVER_API_KEY`. A value
+that does not have the form of a key is refused without a lookup.
+
+`GET` answers `{ "keys": [ ... ] }`. `RESOLVER_API_KEY` comes first, as
+`{ "id": "key_env", "name": "RESOLVER_API_KEY", "scope": "admin", "from_environment": true }`,
+then every named key, revoked ones included. Each has `id`, `name`, `scope`,
+`created_by`, `created_at` and `usable`, and when set `expires_at`,
+`revoked_at`, `revoked_by` and `last_used_at`. No answer carries a token or a
+hash.
+
+`DELETE` revokes a key and answers `200` with `{ "key": { ... } }`. Revoking a
+key twice is not an error. A revoked or expired key stops working on every
+replica at its next request, and so do the sessions opened with it.
+
+`last_used_at` is updated at most once a minute. To replace a key, make a new
+one with the same name and scope, put it where the old one is used, and revoke
+the old one once its `last_used_at` stops moving. There is no rotate route: it
+would cut off the old key before the new one is in place.
+
+| Error | When |
+| --- | --- |
+| `400 INVALID_KEY_NAME` | `name` is missing or not of the form above |
+| `400 INVALID_KEY_SCOPE` | `scope` is not `read`, `manage` or `admin` |
+| `400 INVALID_KEY_EXPIRY` | `expires_at` is not a date and time in the future |
+| `404 KEY_NOT_FOUND` | No key has that ID |
+| `409 ENV_KEY_NOT_REVOCABLE` | The ID is `key_env`. `RESOLVER_API_KEY` is replaced by changing it on every replica |
+| `409 AUTH_NOT_CONFIGURED` | `RESOLVER_API_KEY` is not set. On an open resolver the first caller would otherwise choose the keys |
+
+### Sessions
 
 ```text
 GET    /operator/session
 POST   /operator/session
-DELETE /operator/session      (API key)
+DELETE /operator/session       (read)
+DELETE /operator/sessions      (admin)
 ```
 
-The browser console exchanges the API key for a signed, short-lived,
-`HttpOnly`, same-site cookie with `POST`. Backends and the CLI send the key as
-`Authorization: Bearer` or `x-api-key` instead. `GET` reports whether a key is
-required, whether the caller is signed in, and whether the resolver is in demo
-mode.
+The browser workspace signs in with `POST` and `{ "api_key": "..." }`, either
+`RESOLVER_API_KEY` or a named key. The answer is `204` with a cookie, and the
+session has that key's scope. A wrong key gets `401 UNAUTHORIZED`; more than
+10 attempts in one rate-limit window get `429 RATE_LIMITED`. Backends and the
+CLI send the key in a header instead.
+
+The resolver stores each session. The cookie holds the session's ID and a
+secret, and only a hash of the secret is kept. The cookie is `HttpOnly`,
+`SameSite=Strict` and `Path=/`. Over https it is also `Secure` and is named
+`__Host-fiber_offers_operator`; over plain http it is `fiber_offers_operator`.
+A session lasts `RESOLVER_ADMIN_SESSION_TTL_SECONDS` (8 hours by default). It
+ends earlier when it is signed out or ended by an admin, or when its key is
+revoked or expires. One opened with `RESOLVER_API_KEY` ends when that variable
+changes.
+
+`DELETE /operator/session` ends the caller's own session on the resolver, so a
+copy of the cookie stops working too, and clears the cookie.
+`DELETE /operator/sessions` ends every open session, the caller's own
+included, and answers `200` with how many it ended:
+
+```json
+{ "ended": 3 }
+```
+
+A change made with the session cookie, that is any method but `GET` and
+`HEAD`, must come from the resolver's own pages. It needs
+`Sec-Fetch-Site: same-origin` or, from a browser that does not send that
+header, an `Origin` equal to the resolver's own. Otherwise it is refused with
+`403 CROSS_SITE_REQUEST`. A key sent in a header is not affected.
+
+`GET /operator/session` says who is calling:
+
+```json
+{
+  "auth_required": true,
+  "authenticated": true,
+  "scope": "manage",
+  "key": { "id": "key_abcdefghijklmnop", "name": "shop backend" },
+  "public_operator_access": false,
+  "demo_mode": false
+}
+```
+
+An anonymous caller gets `authenticated: false` and `null` for `scope` and
+`key`. On a demo resolver that gives every visitor the `manage` scope, `key`
+is `null` and `public_operator_access` is `true`.
 
 ## What the reference resolver stores
 
 Offers, Fiber Address bindings, resolutions with their status history,
-webhooks with encrypted signing secrets, and the webhook outbox. With
-`DATABASE_URL` set it uses PostgreSQL, which supports several API replicas and
-a separate worker; without it, a JSON file for a single process. Rate limits
-use Redis when `REDIS_URL` is set and memory otherwise.
+webhooks with encrypted signing secrets, the webhook outbox, named operator
+keys (as hashes) and sign-in sessions. With `DATABASE_URL` set it uses
+PostgreSQL, which supports several API replicas and a separate worker; without
+it, a JSON file for a single process. Rate limits use Redis when `REDIS_URL`
+is set and memory otherwise.

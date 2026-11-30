@@ -36,7 +36,9 @@ import {
   createOffer,
   parseFiberAddress,
   verifyInvoiceForOffer,
+  type CreatedApiKey,
   type InvoiceResolutionResponse,
+  type OperatorScope,
   type PaymentFlowResult,
   type RecurrenceStatus,
   type ResolutionRecord,
@@ -237,6 +239,24 @@ export async function merchantOperations(offer: SignedFiberOffer, revocation: Of
   void done;
   // @ts-expect-error a revocation is the signed proof, not a reason
   await merchant.revokeOffer(offer, { reason: "closed" });
+
+  const made: CreatedApiKey = await merchant.createApiKey({ name: "shop backend", scope: "manage" });
+  const madeScope: OperatorScope = made.key.scope;
+  const once: string = made.token;
+  void [madeScope, once];
+  // @ts-expect-error a scope is read, manage or admin
+  await merchant.createApiKey({ name: "shop backend", scope: "owner" });
+  const keyList = await merchant.listApiKeys();
+  const usable: boolean = keyList.keys.every((listed) => listed.usable !== false);
+  void usable;
+  await merchant.revokeApiKey(made.key.id);
+  const switchedOff = await merchant.disableOffer(offer, { reason: "lifecycle key lost" });
+  const offReason: string | undefined = switchedOff.operator_disabled?.reason;
+  void offReason;
+  await merchant.enableOffer(offer);
+  const whoami = await merchant.getOperatorSession();
+  const whoamiScope: OperatorScope | null = whoami.scope;
+  void whoamiScope;
 
   const found = await merchant.resolveFiberAddress("shop@offers.merchant.example");
   const { username, domain } = parseFiberAddress(found.address);

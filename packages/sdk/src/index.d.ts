@@ -122,9 +122,14 @@ export interface RegisteredOfferResponse {
   fiber_address?: string;
   lookup_url?: string;
   payment_link?: string;
-  /** True once the offer is revoked. */
+  /**
+   * True while the offer cannot be paid: revoked by its key (`revoked_at` is
+   * set) or switched off by its merchant.
+   */
   disabled?: boolean;
   revoked_at?: string;
+  /** Shown to operators only: who switched the offer off, when and why. */
+  operator_disabled?: OperatorDisabledRecord;
   /** False when the stored offer no longer passes verification and cannot be paid. */
   valid?: boolean;
   invalid_code?: string;
@@ -132,6 +137,56 @@ export interface RegisteredOfferResponse {
   created_at?: string;
   updated_at?: string;
   [key: string]: unknown;
+}
+
+export interface OperatorDisabledRecord {
+  disabled_at: string;
+  key_id?: string;
+  key_name?: string;
+  reason?: string;
+}
+
+/** "read" covers operator reads; "manage" also changes them; "admin" also keys and sessions. */
+export type OperatorScope = "read" | "manage" | "admin";
+
+export interface OperatorApiKey {
+  /** `key_env` for RESOLVER_API_KEY, otherwise `key_` and 16 characters. */
+  id: string;
+  name: string;
+  scope: OperatorScope;
+  /** True for RESOLVER_API_KEY, which is configured, not stored. */
+  from_environment?: boolean;
+  /** False once revoked or expired. */
+  usable?: boolean;
+  created_by?: string;
+  created_at?: string;
+  expires_at?: string;
+  revoked_at?: string;
+  revoked_by?: string;
+  /** Updated at most once a minute. */
+  last_used_at?: string;
+}
+
+export interface CreateApiKeyInput {
+  name: string;
+  scope: OperatorScope;
+  /** ISO 8601 date and time in the future. */
+  expires_at?: string;
+}
+
+export interface CreatedApiKey {
+  key: OperatorApiKey;
+  /** The key itself. It is in this answer only. */
+  token: string;
+}
+
+export interface OperatorSessionStatus {
+  auth_required: boolean;
+  authenticated: boolean;
+  scope: OperatorScope | null;
+  key: { id: string; name: string } | null;
+  public_operator_access: boolean;
+  demo_mode: boolean;
 }
 
 /** What resolving a Fiber Address returns: the offer, and the name that was asked for. */
@@ -168,6 +223,8 @@ export interface OfferListItem {
   amount_max?: string;
   single_use?: boolean;
   disabled?: boolean;
+  revoked_at?: string;
+  operator_disabled?: OperatorDisabledRecord;
   fiber_address?: string;
   payment_link?: string;
   /** False when the stored offer no longer passes verification and cannot be paid. */
@@ -330,6 +387,23 @@ export class FiberOffersClient {
   getRecurrenceStatus(offerOrId: OfferOrId, approvalId?: string): Promise<RecurrenceStatus>;
   /** Needs no API key: the revocation is signed by the offer key (`createOfferRevocation`). */
   revokeOffer(offerOrId: OfferOrId, revocation: OfferRevocation): Promise<RevokedOfferResponse>;
+  /**
+   * Manage scope. Switches the offer off on this resolver until `enableOffer`:
+   * no signature from the offer's key, can be undone, recorded with the key.
+   */
+  disableOffer(offerOrId: OfferOrId, options?: { reason?: string }): Promise<RegisteredOfferResponse>;
+  /** Manage scope. A revoked offer cannot be switched back on (OFFER_REVOKED). */
+  enableOffer(offerOrId: OfferOrId): Promise<RegisteredOfferResponse>;
+  /** Who the configured key is to the resolver. */
+  getOperatorSession(): Promise<OperatorSessionStatus>;
+  /** Admin scope. RESOLVER_API_KEY first, then every named key, revoked ones too. */
+  listApiKeys(): Promise<{ keys: OperatorApiKey[] }>;
+  /** Admin scope. The token is returned once; the resolver keeps only a hash. */
+  createApiKey(input: CreateApiKeyInput): Promise<CreatedApiKey>;
+  /** Admin scope. Stops the key and its sessions on every replica at once. */
+  revokeApiKey(keyId: string): Promise<{ key: OperatorApiKey }>;
+  /** Admin scope. Ends every browser session still open. */
+  endOperatorSessions(): Promise<{ ended: number }>;
   getResolution(offerOrId: OfferOrId, resolutionId: string): Promise<ResolutionRecord>;
   getReceipt(offerOrId: OfferOrId, resolutionId: string): Promise<JsonObject>;
   /** Operator only: the resolver requires its API key. */
@@ -1135,7 +1209,10 @@ export class FiberPaymentFlowClient {
 export interface RecurrenceStatus {
   offer_id: string;
   enabled: boolean;
+  /** Revoked by the offer's key: permanent. */
   revoked: boolean;
+  /** True while the offer cannot be paid: revoked, or switched off by its merchant. */
+  disabled: boolean;
   terms?: import("@fiber-offers/protocol").FiberOfferRecurrence;
   /** Cycles that have been paid. */
   cycles_paid?: number;

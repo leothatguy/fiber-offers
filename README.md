@@ -178,7 +178,7 @@ signed offer, and requests a fresh invoice. The returned `fibt...` value is then
 paid through the payer's own Fiber node.
 
 The merchant shares the stable address or payment link repeatedly. Customers do
-not receive the merchant API key, database password, encryption key, lifecycle
+not receive the merchant's resolver keys, database password, encryption key, lifecycle
 key, or Fiber RPC credentials. A raw FNN client currently accepts the final
 `fibt...` invoice; the Fiber Offers SDK or browser flow performs the preceding
 address-to-offer-to-invoice resolution.
@@ -270,7 +270,7 @@ See [Fiber RPC Access](docs/deployment.md#fiber-rpc-access) for the token the
 resolver needs. It can create and track invoices and cannot send payments or
 touch channels.
 
-The node URL and credentials are deployment secrets, not offer fields. A payment link identifies the resolver and offer; it never exposes the merchant RPC endpoint. Each self-hosted resolver instance currently maps to one merchant node. A multi-tenant hosted resolver should add a server-side tenant connection registry and select a trusted node profile by offer ownership, never accept arbitrary RPC URLs from browser or invoice requests.
+The node URL and credentials are deployment secrets, not offer fields. A payment link identifies the resolver and offer; it never exposes the merchant RPC endpoint, and the resolver never accepts RPC URLs from browser or invoice requests. One resolver serves one merchant node, by design: hosting several merchants on one resolver is a non-goal, because it would put access to all of their nodes in one operator's hands. See [Architecture](docs/architecture.md#node-ownership-boundary).
 
 `fiber:direct-channel-fixture` is report-only unless `FIBER_FIXTURE_OPEN_DIRECT_CHANNEL=true` is set. The plan can connect the payer, open a direct channel, or accept a merchant-side pending channel when Fiber reports manual acceptance is required.
 
@@ -306,7 +306,10 @@ The adapter is isolated in `apps/resolver/src/invoice-adapter.js` so node-versio
 
 ## API Surface
 
-The payment path is open. Routes marked `key` need the resolver's API key, and
+The payment path is open. Routes marked `key` need a resolver key, either
+`RESOLVER_API_KEY` or a named key: the `read` scope to read, `manage` to change.
+Signing out needs only `read`, and marking a real invoice received or paid by
+hand needs `admin`. Routes marked `admin` need a key with the `admin` scope, and
 routes marked `demo` exist only with `RESOLVER_DEMO_MODE=true`. See
 [What is public and what needs the key](docs/deployment.md#what-is-public-and-what-needs-the-key).
 
@@ -317,11 +320,17 @@ GET  /topology                                                  key
 GET  /operator/session
 POST /operator/session
 DELETE /operator/session                                        key
+DELETE /operator/sessions                                       admin
+GET  /operator/keys                                             admin
+POST /operator/keys                                             admin
+DELETE /operator/keys/:key_id                                   admin
 POST /demo/offers                                               key, demo
 GET  /offers                                                    key
 POST /offers                                                    key
 GET  /offers/:offer_id
 DELETE /offers/:offer_id                                        signed by the offer's key
+POST /offers/:offer_id/disable                                  key
+POST /offers/:offer_id/enable                                   key
 GET  /offers/:offer_id/qr.svg?payload=link
 GET  /offers/:offer_id/qr.svg?payload=offer
 POST /offers/:offer_id/check
@@ -342,10 +351,10 @@ PATCH /offers/:offer_id/webhooks/:webhook_id                    key
 DELETE /offers/:offer_id/webhooks/:webhook_id                   key
 POST /offers/:offer_id/webhooks/:webhook_id/test                key
 POST /offers/:offer_id/webhooks/:webhook_id/rotate-secret       key
-GET  /offers/:offer_id/webhook-events
-POST /offers/:offer_id/webhook-events/deliver
-POST /offers/:offer_id/webhook-events/:event_id/deliver
-POST /fiber-addresses
+GET  /offers/:offer_id/webhook-events                           key
+POST /offers/:offer_id/webhook-events/deliver                   key
+POST /offers/:offer_id/webhook-events/:event_id/deliver         key
+POST /fiber-addresses                                           key
 GET  /.well-known/fiberoffer/:username
 GET  /pay/:offer_id
 ```
@@ -357,7 +366,7 @@ Working:
 - Ed25519 signed static offer format.
 - Bech32m offer encoding, lowercase or uppercase, with one encoding per offer.
 - Live resolver-to-Fiber-node identity binding through `node_info`.
-- Signed offer revocation.
+- Signed offer revocation, and a merchant's switch that stops an offer without its lifecycle key and can be undone.
 - Canonical offer IDs.
 - Encoded `fbroffer1...` payloads.
 - Resolver-hosted offer registration.
@@ -386,16 +395,15 @@ Working:
 - PostgreSQL durable storage with transactional migrations and atomic cross-replica invoice reservations.
 - Redis distributed rate limiting and BullMQ settlement/webhook workers.
 - A two-replica Docker Compose topology behind Nginx with dependency health checks.
-- Independent merchant CLI for secret initialization, node ownership checks, offer creation, registration recovery, listing, and signed revocation.
+- Independent merchant CLI for secret initialization, node ownership checks, offer creation, registration recovery, listing, signed revocation, switching offers off and on, and named keys.
 - Live Fiber invoice creation and status synchronization, with an explicit mock adapter reserved for automated tests.
 - Fiber RPC adapter boundary.
 - Browser demo and Node SDK.
-- Signed `HttpOnly` operator sessions for API-key-protected dashboard deployments.
+- Named operator keys with `read`, `manage` and `admin` scopes, stored as hashes, and dashboard sessions stored by the resolver.
 
 Not production-ready yet:
 
 - Production-grade liquidity policy engine.
-- Merchant accounts and merchant-scoped dashboard authorization beyond the current single-deployment operator session.
 - Managed production secrets, backups, metrics, TLS, and alerting.
 
 See [docs/spec-v1.md](docs/spec-v1.md) for the specification, [docs/test-vectors](docs/test-vectors/README.md) for
