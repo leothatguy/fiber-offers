@@ -126,6 +126,47 @@ PostgreSQL and Redis data use separate named volumes.
 replica and remain stable across restarts. Simply changing the value makes
 existing webhook secrets undecryptable; change it with the procedure below.
 
+### The container user
+
+Every process in the image runs as the unprivileged `node` user (uid 1000),
+not as root. It can write in two places: the directory of the file store
+(`/app/apps/resolver/data`) and the directory in which the RPC relay keeps its
+socket (`/run/fiber-rpc`). A new volume mounted at either gets the right owner
+by itself.
+
+Upgrading from an image that ran as root:
+
+- **The Compose stack** needs nothing done. The relay's socket now lives in a
+  new volume, `fiber-rpc-relay`. The old one, `fiber-rpc-socket`, held only a
+  socket, is no longer used, and can be removed with `docker volume rm`.
+- **A file store kept in a volume or a bind mount** still belongs to root, and
+  the resolver stops at start with a permission error. Hand it over once:
+
+  ```bash
+  docker run --rm --user root -v YOUR_VOLUME:/app/apps/resolver/data IMAGE \
+    chown -R node:node /app/apps/resolver/data
+  ```
+
+### Checking a running resolver
+
+`npm run resolver:check -- --url URL [--api-key KEY]` uses a resolver from the
+outside, as a merchant and a wallet would: it registers an offer signed on the
+spot, finds it by Fiber Address, requests invoices, repeats a request with the
+same idempotency key, revokes the offer, and confirms that operator routes are
+closed without the key. It needs a resolver that issues mock invoices
+(`FIBER_INVOICE_MODE=mock`), so it suits a staging stack, not a resolver with a
+real node. Without `--api-key` it uses `RESOLVER_API_KEY` from its
+environment, which keeps the key off the command line. The script is in the
+image too, where that variable is already set:
+
+```bash
+docker compose exec fiber-offers node scripts/running-resolver-check.js \
+  --url http://127.0.0.1:8787
+```
+
+CI runs it against the image on its own and against the whole Compose stack
+(`.github/workflows/ci.yml`).
+
 ### Secret encryption and key rotation
 
 Webhook signing secrets are stored as `enc:v2:<salt>:<iv>:<tag>:<ciphertext>`:
