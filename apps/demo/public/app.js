@@ -180,6 +180,7 @@ function bindElements() {
     "recurrenceApprovalTerms",
     "recurrenceApprovalButton",
     "markPaidButton",
+    "offerSwitchButton",
     "refreshStatusButton",
     "readinessBox",
     "readinessSummary",
@@ -285,6 +286,7 @@ function bindEvents() {
   els.markPaidButton.addEventListener("click", markLatestPaid);
   els.refreshStatusButton.addEventListener("click", refreshStatus);
   els.copyLinkButton.addEventListener("click", copyPaymentLink);
+  els.offerSwitchButton.addEventListener("click", toggleOfferSwitch);
   els.refreshDiagnosticsButton.addEventListener("click", loadDiagnostics);
   els.webhookForm.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -555,7 +557,7 @@ function renderOfferDirectory() {
     title.textContent = offer.description || offer.fiber_address || "Untitled offer";
     const status = document.createElement("span");
     status.className = `offer-list-state ${offer.disabled ? "is-disabled" : "is-live"}`;
-    status.textContent = offer.disabled ? "Paused" : "Live";
+    status.textContent = offerStateLabel(offer);
     head.append(title, status);
 
     const address = document.createElement("span");
@@ -881,8 +883,11 @@ function renderOffer() {
 
   els.offerTitle.textContent = response.offer.description || "Untitled offer";
   els.offerDetailSubtitle.textContent = response.fiber_address ?? "Signed payment endpoint";
-  els.offerState.textContent = `Active · ${response.offer.network}`;
-  setTone(els.offerState, "ok");
+  els.offerState.textContent = `${offerStateLabel(response)} · ${response.offer.network}`;
+  setTone(els.offerState, response.revoked_at ? "error" : response.disabled ? "warn" : "ok");
+  // A signed revocation is final; only the merchant's own switch can be undone.
+  els.offerSwitchButton.hidden = Boolean(response.revoked_at);
+  els.offerSwitchButton.textContent = response.disabled ? "Switch on" : "Switch off";
   els.offerIdValue.textContent = response.offer_id;
   els.fiberAddressValue.textContent = response.fiber_address ?? "-";
   els.paymentLinkValue.textContent = response.payment_link;
@@ -896,6 +901,37 @@ function renderOffer() {
   drawFingerprint(response.offer_id);
   renderOfferContext(response);
   renderOverview();
+}
+
+// Revoked by the offer's key, switched off by the merchant, or live.
+function offerStateLabel(offer) {
+  if (offer.revoked_at) return "Revoked";
+  if (offer.disabled) return "Switched off";
+  return "Live";
+}
+
+// Switching an offer off stops new invoice requests until it is switched on
+// again. It needs a key with the manage scope, unlike a revocation, which is
+// signed with the offer's own key and cannot be undone.
+async function toggleOfferSwitch() {
+  const response = state.offerResponse;
+  if (!response?.offer_id || response.revoked_at) return;
+  const switchingOff = !response.disabled;
+  setBusy(true);
+  try {
+    const updated = await api(`/offers/${response.offer_id}/${switchingOff ? "disable" : "enable"}`, {
+      method: "POST",
+      body: {}
+    });
+    state.offerResponse = { ...response, ...updated };
+    renderOffer();
+    await loadOfferInventory();
+    toast(switchingOff ? "Offer switched off: it takes no new invoice requests" : "Offer switched on");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    setBusy(false);
+  }
 }
 
 function renderOfferContext(response = state.offerResponse) {
@@ -2038,7 +2074,12 @@ async function api(path, options = {}) {
   const text = await response.text();
   const body = text ? JSON.parse(text) : undefined;
   if (!response.ok) {
-    const error = new Error(body?.error?.message ?? `Request failed with ${response.status}`);
+    const details = body?.error?.details;
+    const message =
+      body?.error?.code === "INSUFFICIENT_SCOPE" && details?.required_scope
+        ? `This needs a key with the ${details.required_scope} scope; you are signed in with ${details.scope}.`
+        : body?.error?.message;
+    const error = new Error(message ?? `Request failed with ${response.status}`);
     error.status = response.status;
     error.code = body?.error?.code;
     throw error;
