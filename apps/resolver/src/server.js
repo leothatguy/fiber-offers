@@ -1,5 +1,5 @@
 import { createServer as createHttpServer } from "node:http";
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -32,7 +32,26 @@ import {
   subscriptionStatus,
   TERMINAL_RESOLUTION_STATUSES
 } from "./resolution-rules.js";
-import { InMemoryOfferStore, JsonOfferStore, normalizeUsername } from "./store.js";
+import {
+  ENV_KEY_ID,
+  ENV_KEY_NAME,
+  envKeyFingerprint,
+  KEY_NAME,
+  keyUsable,
+  newApiKeyToken,
+  newSessionToken,
+  parseApiKeyToken,
+  parseCookies,
+  parseSessionToken,
+  presentedKey,
+  safeSecretEqual,
+  sameOriginRequest,
+  SCOPES,
+  scopeAllows,
+  sessionCookieHeader,
+  sessionCookieName
+} from "./operator-auth.js";
+import { InMemoryOfferStore, JsonOfferStore, normalizeUsername, offerUnavailable } from "./store.js";
 import { deliverWebhookEvent } from "./webhook-delivery.js";
 import { assertWebhookUrlAllowed } from "./webhook-target.js";
 
@@ -42,6 +61,8 @@ const defaultDataPath = resolve(currentDir, "../data/offers.json");
 const maxJsonBytes = 1024 * 1024;
 const resolutionStatuses = new Set(PUBLIC_RESOLUTION_STATUSES);
 const terminalResolutionStatuses = new Set(TERMINAL_RESOLUTION_STATUSES);
+// Statuses that say money arrived.
+const PAYMENT_STATUSES = new Set(["invoice_received", "invoice_paid"]);
 const webhookSubscriptionEventTypes = new Set([
   "invoice.created",
   "invoice.received",
@@ -51,7 +72,9 @@ const webhookSubscriptionEventTypes = new Set([
   "invoice.cancelled"
 ]);
 const webhookEventTypes = new Set([...webhookSubscriptionEventTypes, "webhook.test"]);
-const operatorSessionCookie = "fiber_offers_operator";
+// A client that presents this many credentials that do not check out within a
+// rate-limit window is not looked up again until the window ends.
+const authFailureLimit = 20;
 // The demo webhook inbox keeps the most recent deliveries only.
 const demoInboxLimits = { entries: 50, entryBytes: 64 * 1024, totalBytes: 512 * 1024 };
 // How long one dependency probe answers /health, so anonymous health checks
@@ -157,7 +180,9 @@ export function createServer(options = {}) {
       positiveInteger(options.rateLimitMax ?? process.env.RESOLVER_RATE_LIMIT_MAX, 120) * 5
     ),
     enforceNodeOwnership: options.enforceNodeOwnership ?? invoiceAdapter.mode === "fiber-rpc",
-    invoiceLocks: new Map()
+    invoiceLocks: new Map(),
+    // Client address -> until when its credentials are not looked up.
+    authFailureBlocks: new Map()
   };
   const backgroundWorkers = createBackgroundWorkers(context, {
     ...backgroundWorkerOptionsFromEnv(process.env),
@@ -223,7 +248,9 @@ export function createServer(options = {}) {
 //
 //   access "public"    anyone: the payment path itself, or a read addressed by
 //                      an ID only its holder knows
-//   access "operator"  the API key or an operator session
+//   access "read"      a key or session with at least that scope (see
+//   access "manage"    operator-auth.js): read for the merchant's own records,
+//   access "admin"     manage to change them, admin for keys and sessions
 //   demo: true         the route exists only when RESOLVER_DEMO_MODE=true
 //   query              the route applies only when this query parameter is given
 //   offer: true        `:offerId` must name a stored offer (404 otherwise)
@@ -236,40 +263,40 @@ const PATH_PARAMETERS = {
   webhookId: "wh_[a-z0-9-]+",
   eventId: "evt_[a-z0-9-]+",
   username: "[^/]+",
-  format: "json|csv"
+  format: "json|csv",
+  keyId: "key_(?:env|[a-z2-7]{16})"
 };
 
 const ROUTES = [
   route("GET", "/health", { access: "public" }, getHealth),
-  route("GET", "/diagnostics", { access: "operator" }, async ({ response, context }) => {
+  route("GET", "/diagnostics", { access: "read" }, async ({ response, context }) => {
     sendJson(response, 200, await createDiagnostics(context));
   }),
-  route("GET", "/topology", { access: "operator" }, async ({ response, context }) => {
+  route("GET", "/topology", { access: "read" }, async ({ response, context }) => {
     sendJson(response, 200, await createTopologyReport(context));
   }),
 
   route("GET", "/operator/session", { access: "public" }, getOperatorSession),
   route("POST", "/operator/session", { access: "public" }, loginOperator),
-  route("DELETE", "/operator/session", { access: "operator" }, ({ request, response }) => {
-    response.writeHead(204, {
-      "cache-control": "no-store",
-      "set-cookie": expiredOperatorSessionHeader(request)
-    });
-    response.end();
-  }),
+  // Any key or session may end its own session.
+  route("DELETE", "/operator/session", { access: "read" }, logoutOperator),
+  route("DELETE", "/operator/sessions", { access: "admin" }, endOperatorSessions),
+  route("GET", "/operator/keys", { access: "admin" }, listApiKeys),
+  route("POST", "/operator/keys", { access: "admin" }, createApiKey),
+  route("DELETE", "/operator/keys/:keyId", { access: "admin" }, revokeApiKey),
 
-  route("POST", "/demo/offers", { access: "operator", demo: true }, async ({ request, response, context, origin }) => {
+  route("POST", "/demo/offers", { access: "manage", demo: true }, async ({ request, response, context, origin }) => {
     const body = await readJsonBody(request);
     sendJson(response, 201, await createDemoOffer(body, origin, context));
   }),
   route("POST", "/demo/webhook-receiver", { access: "public", demo: true }, receiveDemoWebhook),
-  route("GET", "/demo/webhook-receiver", { access: "operator", demo: true }, ({ response, context }) => {
+  route("GET", "/demo/webhook-receiver", { access: "read", demo: true }, ({ response, context }) => {
     sendJson(response, 200, { received: context.demoWebhookInbox.entries });
   }),
 
-  route("GET", "/offers", { access: "operator" }, listOffers),
-  route("POST", "/offers", { access: "operator" }, registerOffer),
-  route("POST", "/fiber-addresses", { access: "operator" }, bindFiberAddress),
+  route("GET", "/offers", { access: "read" }, listOffers),
+  route("POST", "/offers", { access: "manage" }, registerOffer),
+  route("POST", "/fiber-addresses", { access: "manage" }, bindFiberAddress),
   route(
     "GET",
     "/.well-known/fiberoffer/:username",
@@ -277,10 +304,14 @@ const ROUTES = [
     lookupFiberAddress
   ),
 
-  route("GET", "/offers/:offerId", { access: "public", offer: true, rateLimit: { scope: "offer-read", reads: true } }, async ({ response, context, entry, origin }) => {
+  route("GET", "/offers/:offerId", { access: "public", offer: true, rateLimit: { scope: "offer-read", reads: true } }, async ({ request, response, context, entry, origin }) => {
     const username = await context.store.getUsernameForOffer(entry.offer.offer_id);
-    sendJson(response, 200, offerResponse(entry, origin, username));
+    sendJson(response, 200, offerResponse(entry, origin, username, { operator: await isOperator(request, context) }));
   }),
+  // The merchant's own switch, apart from the signed revocation below: the
+  // offer takes no invoice requests until it is switched on again.
+  route("POST", "/offers/:offerId/disable", { access: "manage", offer: true }, disableOffer),
+  route("POST", "/offers/:offerId/enable", { access: "manage", offer: true }, enableOffer),
   // Revocation carries its own proof: a signature by the offer's key.
   route(
     "DELETE",
@@ -333,7 +364,7 @@ const ROUTES = [
   route(
     "GET",
     "/offers/:offerId/recurrence-status",
-    { access: "operator", offer: true },
+    { access: "read", offer: true },
     async ({ response, context, entry }) => {
       sendJson(response, 200, await recurrenceStatus(entry, context.store));
     }
@@ -365,7 +396,7 @@ const ROUTES = [
   route(
     "GET",
     "/offers/:offerId/resolutions",
-    { access: "operator", offer: true },
+    { access: "read", offer: true },
     async ({ response, context, params, origin, url }) => {
       const page = await context.store.listResolutionsPage(params.offerId, pageOptions(url, "asc"));
       sendJson(response, 200, {
@@ -378,7 +409,7 @@ const ROUTES = [
   route(
     "GET",
     "/offers/:offerId/reconciliation.:format",
-    { access: "operator", offer: true },
+    { access: "read", offer: true },
     async ({ response, context, params, origin, url }) => {
       if (params.format === "csv") {
         // The export is the whole history, read and sent a page at a time.
@@ -391,7 +422,7 @@ const ROUTES = [
   route(
     "POST",
     "/offers/:offerId/resolutions/sync",
-    { access: "operator", offer: true },
+    { access: "manage", offer: true },
     async ({ request, response, context, params, origin }) => {
       const body = await readJsonBody(request);
       const result = await syncOfferResolutions(context, params.offerId, origin, {
@@ -403,7 +434,7 @@ const ROUTES = [
   route(
     "POST",
     "/offers/:offerId/resolutions/:resolutionId/sync",
-    { access: "operator", offer: true },
+    { access: "manage", offer: true },
     async ({ response, context, params, origin }) => {
       sendJson(
         response,
@@ -415,10 +446,12 @@ const ROUTES = [
   route(
     "POST",
     "/offers/:offerId/resolutions/:resolutionId/status",
-    { access: "operator", offer: true },
+    { access: "manage", offer: true },
     async ({ request, response, context, params, origin }) => {
       const body = await readJsonBody(request);
-      const resolution = await updateResolutionStatus(context, params.offerId, params.resolutionId, body, origin);
+      const resolution = await updateResolutionStatus(context, params.offerId, params.resolutionId, body, origin, {
+        operator: await operatorOf(request, context)
+      });
       sendJson(response, 200, publicResolution(resolution, origin, params.offerId));
     }
   ),
@@ -426,7 +459,7 @@ const ROUTES = [
   route(
     "GET",
     "/offers/:offerId/webhooks",
-    { access: "operator", offer: true },
+    { access: "read", offer: true },
     async ({ response, context, params }) => {
       sendJson(response, 200, {
         offer_id: params.offerId,
@@ -437,7 +470,7 @@ const ROUTES = [
   route(
     "POST",
     "/offers/:offerId/webhooks",
-    { access: "operator", offer: true },
+    { access: "manage", offer: true },
     async ({ request, response, context, params }) => {
       const body = await readJsonBody(request);
       const webhook = await context.store.addWebhook(params.offerId, normalizeWebhookInput(body, context));
@@ -447,7 +480,7 @@ const ROUTES = [
   route(
     "PATCH",
     "/offers/:offerId/webhooks/:webhookId",
-    { access: "operator", offer: true },
+    { access: "manage", offer: true },
     async ({ request, response, context, params }) => {
       await storedWebhook(context, params);
       const body = await readJsonBody(request);
@@ -462,7 +495,7 @@ const ROUTES = [
   route(
     "DELETE",
     "/offers/:offerId/webhooks/:webhookId",
-    { access: "operator", offer: true },
+    { access: "manage", offer: true },
     async ({ response, context, params }) => {
       await storedWebhook(context, params);
       await context.store.deleteWebhook(params.offerId, params.webhookId);
@@ -472,7 +505,7 @@ const ROUTES = [
   route(
     "POST",
     "/offers/:offerId/webhooks/:webhookId/rotate-secret",
-    { access: "operator", offer: true },
+    { access: "manage", offer: true },
     async ({ response, context, params }) => {
       await storedWebhook(context, params);
       const updated = await context.store.updateWebhook(params.offerId, params.webhookId, {
@@ -481,11 +514,11 @@ const ROUTES = [
       sendJson(response, 200, publicWebhook(updated, { includeSecret: true }));
     }
   ),
-  route("POST", "/offers/:offerId/webhooks/:webhookId/test", { access: "operator", offer: true }, sendTestWebhook),
+  route("POST", "/offers/:offerId/webhooks/:webhookId/test", { access: "manage", offer: true }, sendTestWebhook),
   route(
     "GET",
     "/offers/:offerId/webhook-events",
-    { access: "operator", offer: true },
+    { access: "read", offer: true },
     async ({ response, context, params, url }) => {
       const page = await context.store.listWebhookEventsPage(params.offerId, pageOptions(url, "asc"));
       sendJson(response, 200, {
@@ -495,11 +528,11 @@ const ROUTES = [
       });
     }
   ),
-  route("POST", "/offers/:offerId/webhook-events/deliver", { access: "operator", offer: true }, deliverWebhookEvents),
+  route("POST", "/offers/:offerId/webhook-events/deliver", { access: "manage", offer: true }, deliverWebhookEvents),
   route(
     "POST",
     "/offers/:offerId/webhook-events/:eventId/deliver",
-    { access: "operator", offer: true },
+    { access: "manage", offer: true },
     deliverWebhookEvents
   )
 ];
@@ -523,8 +556,8 @@ function route(method, path, options, handler) {
       names.push(name);
       return `(${PATH_PARAMETERS[name]})`;
     });
-  if (!["public", "operator"].includes(options.access)) {
-    throw new Error(`route ${method} ${path} must declare access as "public" or "operator"`);
+  if (options.access !== "public" && !SCOPES.includes(options.access)) {
+    throw new Error(`route ${method} ${path} must declare access as "public" or one of ${SCOPES.join(", ")}`);
   }
   return {
     method,
@@ -582,11 +615,11 @@ async function handleRequest(request, response, context) {
   }
 
   const { route: selected, params } = matched;
-  if (selected.access === "operator") requireApiKey(request, context);
+  const operator = selected.access === "public" ? undefined : await requireScope(request, context, selected.access);
   if (selected.rateLimit?.reads) {
     // A read is limited loosely, and not at all for the operator, whose
     // backend reads resolutions as fast as webhooks announce them.
-    if (!isOperator(request, context)) {
+    if (!(await isOperator(request, context))) {
       await enforceRateLimit(request, context, selected.rateLimit.scope, { max: context.readRateLimitMax });
     }
   } else if (selected.rateLimit) {
@@ -599,6 +632,13 @@ async function handleRequest(request, response, context) {
     if (!call.entry) throw httpError(404, "OFFER_NOT_FOUND", "offer_id was not found");
   }
   await selected.handler(call);
+  // Every change an operator makes is logged with the key that made it.
+  if (operator && request.method !== "GET") {
+    logOperatorAction(context, request, operator, `${selected.method} ${selected.path}`, {
+      params,
+      status: response.statusCode
+    });
+  }
 }
 
 // Anyone may ask whether the resolver is up. Which dependency is down, and the
@@ -611,7 +651,7 @@ async function getHealth({ request, response, context }) {
     service: "fiber-offers-resolver",
     invoice_mode: context.invoiceAdapter.mode
   };
-  if (isOperator(request, context)) {
+  if (await isOperator(request, context)) {
     Object.assign(body, {
       auth_required: Boolean(context.apiKey),
       demo_mode: context.demoMode,
@@ -622,35 +662,143 @@ async function getHealth({ request, response, context }) {
   sendJson(response, ok ? 200 : 503, body);
 }
 
-function getOperatorSession({ request, response, context }) {
-  const publicSession = Boolean(context.apiKey && context.publicOperatorAccess);
-  if (publicSession && !hasValidApiCredential(request, context)) {
-    response.setHeader("set-cookie", operatorSessionHeader(context, request));
-  }
+// Whether the caller is signed in, and with which key and scope.
+async function getOperatorSession({ request, response, context }) {
+  const operator = await operatorOf(request, context);
   sendJson(response, 200, {
-    auth_required: Boolean(context.apiKey),
-    authenticated: !context.apiKey || publicSession || hasValidApiCredential(request, context),
-    public_operator_access: publicSession,
+    auth_required: operator.authRequired,
+    authenticated: Boolean(operator.scope),
+    scope: operator.scope ?? null,
+    key: operator.key_id ? { id: operator.key_id, name: operator.key_name } : null,
+    public_operator_access: operator.via === "public",
     demo_mode: context.demoMode
   });
 }
 
+// Opens a session for the browser workspace with RESOLVER_API_KEY or a named
+// key. The session has that key's scope and lasts while the key does.
 async function loginOperator({ request, response, context }) {
   if (!context.apiKey) {
     sendJson(response, 200, { authenticated: true, auth_required: false });
     return;
   }
-  // Each attempt is a guess at the API key.
+  // Each attempt is a guess at a key.
   await enforceRateLimit(request, context, "operator-login", { max: 10 });
   const body = await readJsonBody(request);
-  if (!safeSecretEqual(body.api_key, context.apiKey)) {
-    throw httpError(401, "UNAUTHORIZED", "valid API key is required");
-  }
+  const operator = await identifyKey(context, body.api_key);
+  if (!operator) throw httpError(401, "UNAUTHORIZED", "valid API key is required");
+
+  const session = newSessionToken();
+  const ttl = context.operatorSessionTtlSeconds;
+  await context.store.createOperatorSession({
+    id: session.id,
+    key_id: operator.key_id,
+    key_fingerprint: operator.key_id === ENV_KEY_ID ? envKeyFingerprint(context.apiKey, session.id) : undefined,
+    secret_hash: session.secret_hash,
+    expires_at: new Date(Date.now() + ttl * 1000).toISOString()
+  });
+  logOperatorAction(context, request, operator, "session.opened", { session_id: session.id });
   response.writeHead(204, {
     "cache-control": "no-store",
-    "set-cookie": operatorSessionHeader(context, request)
+    "set-cookie": sessionCookieHeader(session.value, ttl, isSecureRequest(request))
   });
   response.end();
+}
+
+async function logoutOperator({ request, response, context }) {
+  const operator = await operatorOf(request, context);
+  if (operator.session_id) await context.store.revokeOperatorSession(operator.session_id);
+  response.writeHead(204, {
+    "cache-control": "no-store",
+    "set-cookie": sessionCookieHeader("", 0, isSecureRequest(request))
+  });
+  response.end();
+}
+
+// Ends every session still open, the caller's own included.
+async function endOperatorSessions({ request, response, context }) {
+  const ended = await context.store.revokeOperatorSessions();
+  response.setHeader("set-cookie", sessionCookieHeader("", 0, isSecureRequest(request)));
+  sendJson(response, 200, { ended });
+}
+
+// RESOLVER_API_KEY is listed too, so the list shows every key that works.
+async function listApiKeys({ response, context }) {
+  const stored = await context.store.listApiKeys();
+  sendJson(response, 200, {
+    keys: [
+      ...(context.apiKey ? [{ id: ENV_KEY_ID, name: ENV_KEY_NAME, scope: "admin", from_environment: true }] : []),
+      ...stored.map((key) => ({ ...key, usable: keyUsable(key) }))
+    ]
+  });
+}
+
+// The new key is in the answer once and never again: only its hash is kept.
+async function createApiKey({ request, response, context }) {
+  if (!context.apiKey) {
+    // Without RESOLVER_API_KEY every caller is the operator, so the first
+    // caller would choose the keys. Keys are made once a root key is set.
+    throw httpError(409, "AUTH_NOT_CONFIGURED", "set RESOLVER_API_KEY before making named keys");
+  }
+  const body = await readJsonBody(request);
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  if (!KEY_NAME.test(name)) {
+    throw httpError(400, "INVALID_KEY_NAME", "name must be 1-64 characters: letters, numbers, space, dot, underscore or dash, starting with a letter or number");
+  }
+  if (!SCOPES.includes(body.scope)) {
+    throw httpError(400, "INVALID_KEY_SCOPE", `scope must be one of ${SCOPES.join(", ")}`, { supported_scopes: SCOPES });
+  }
+  let expiresAt;
+  if (body.expires_at !== undefined && body.expires_at !== null) {
+    const time = typeof body.expires_at === "string" ? Date.parse(body.expires_at) : Number.NaN;
+    if (!Number.isFinite(time) || time <= Date.now()) {
+      throw httpError(400, "INVALID_KEY_EXPIRY", "expires_at must be a date and time in the future");
+    }
+    expiresAt = new Date(time).toISOString();
+  }
+  const operator = await operatorOf(request, context);
+  const token = newApiKeyToken();
+  const key = await context.store.createApiKey({
+    id: token.id,
+    name,
+    scope: body.scope,
+    secret_hash: token.secret_hash,
+    created_by: operator.key_id,
+    expires_at: expiresAt
+  });
+  sendJson(response, 201, { key, token: token.token });
+}
+
+// A revoked key stops working on every replica at once, and so do the
+// sessions opened with it.
+async function revokeApiKey({ request, response, context, params }) {
+  if (params.keyId === ENV_KEY_ID) {
+    throw httpError(409, "ENV_KEY_NOT_REVOCABLE", "RESOLVER_API_KEY is replaced by changing it on every replica");
+  }
+  const operator = await operatorOf(request, context);
+  const key = await context.store.revokeApiKey(params.keyId, { revokedBy: operator.key_id });
+  sendJson(response, 200, { key: { ...key, usable: false } });
+}
+
+async function disableOffer({ request, response, context, params, origin }) {
+  const body = await readJsonBody(request);
+  if (body.reason !== undefined && (typeof body.reason !== "string" || body.reason.length > 200)) {
+    throw httpError(400, "INVALID_REASON", "reason must be text of at most 200 characters");
+  }
+  const operator = await operatorOf(request, context);
+  const entry = await context.store.disableOffer(params.offerId, {
+    key_id: operator.key_id,
+    key_name: operator.key_name,
+    reason: body.reason || undefined
+  });
+  const username = await context.store.getUsernameForOffer(params.offerId);
+  sendJson(response, 200, offerResponse(entry, origin, username, { operator: true }));
+}
+
+async function enableOffer({ response, context, params, origin }) {
+  const entry = await context.store.enableOffer(params.offerId);
+  const username = await context.store.getUsernameForOffer(params.offerId);
+  sendJson(response, 200, offerResponse(entry, origin, username, { operator: true }));
 }
 
 // The demo page points its sample webhook here. Entries are trimmed to what
@@ -730,7 +878,7 @@ async function registerOffer({ request, response, context, origin }) {
     ownership
   });
 
-  sendJson(response, 201, offerResponse(entry, origin, body.username));
+  sendJson(response, 201, offerResponse(entry, origin, body.username, { operator: true }));
 }
 
 async function bindFiberAddress({ request, response, context, origin }) {
@@ -778,7 +926,7 @@ async function checkOffer({ request, response, context, entry, origin }) {
     idempotencyKey,
     // A route check runs on the operator's own payer node and reports its
     // channels, so it is for operators, or for everyone on a demo resolver.
-    includeTopology: context.demoMode || isOperator(request, context)
+    includeTopology: context.demoMode || (await isOperator(request, context))
   });
   sendJson(response, 200, result);
 }
@@ -856,7 +1004,7 @@ async function createDemoOffer(body, origin, context) {
   const entry = await context.store.upsertOffer(offer, encodedOffer, { username, ownership });
 
   return {
-    ...offerResponse(entry, origin, username),
+    ...offerResponse(entry, origin, username, { operator: true }),
     public_key_pem: keys.publicKeyPem,
     offer_private_key_pem: keys.privateKeyPem
   };
@@ -1070,12 +1218,27 @@ async function withOfferInvoiceLock(context, offerId, operation) {
 }
 
 // An operator (or an external settlement source) sets a resolution's status.
-async function updateResolutionStatus(context, offerId, resolutionId, body, origin) {
+// Saying an invoice was received or paid needs the admin scope, unless the
+// invoice is a mock: a manage key is what a shop's backend holds, and a "paid"
+// it could set would send a genuine signed webhook for money never received.
+// The record says "manual" whatever the caller names as its source.
+async function updateResolutionStatus(context, offerId, resolutionId, body, origin, options = {}) {
   const current = await context.store.getResolution(offerId, resolutionId);
   if (!current) throw httpError(404, "RESOLUTION_NOT_FOUND", "resolution_id was not found");
 
   const nextStatus = normalizeResolutionStatus(body.status);
   const from = current.status ?? "invoice_created";
+  if (
+    PAYMENT_STATUSES.has(nextStatus) &&
+    current.invoice?.mode !== "mock" &&
+    options.operator &&
+    !scopeAllows(options.operator.scope, "admin")
+  ) {
+    throw httpError(403, "INSUFFICIENT_SCOPE", "only a key with the admin scope can say an invoice was paid", {
+      required_scope: "admin",
+      scope: options.operator.scope
+    });
+  }
   // Repeating the current status changes nothing and announces nothing.
   if (from === nextStatus) return current;
   if (!canTransition(from, nextStatus)) {
@@ -1089,11 +1252,17 @@ async function updateResolutionStatus(context, offerId, resolutionId, body, orig
     );
   }
 
+  // What the caller names as its source is kept in the details, as its claim.
+  let details = body.details;
+  if (body.source !== undefined && body.source !== "manual") {
+    const plain = details !== null && typeof details === "object" && !Array.isArray(details);
+    details = { ...(plain ? details : details === undefined ? {} : { value: details }), reported_source: body.source };
+  }
   const result = await applyResolutionTransition(context, offerId, current, nextStatus, origin, {
-    source: body.source ?? "manual",
+    source: "manual",
     note: body.note,
     settlement: normalizeSettlement(body),
-    details: body.details
+    details
   });
   if (!result.applied) {
     throw httpError(409, "RESOLUTION_STATUS_CHANGED", "resolution status changed while this update was being applied", {
@@ -1334,8 +1503,15 @@ async function checkOfferReadiness(entry, body, context, origin, options = {}) {
   const checks = [];
   const verification = safeVerifyOffer(entry.offer);
 
-  if (entry.disabled) {
-    checks.push(failCheck("offer_state", "Offer has been revoked", "OFFER_REVOKED"));
+  const unavailable = offerUnavailable(entry);
+  if (unavailable) {
+    checks.push(
+      failCheck(
+        "offer_state",
+        unavailable.code === "OFFER_DISABLED" ? "Offer has been switched off by its merchant" : "Offer has been revoked",
+        unavailable.code
+      )
+    );
   } else {
     checks.push(passCheck("offer_state", "Offer is active"));
   }
@@ -2507,72 +2683,173 @@ function createTopologyClientFromEnv(env, fetchImpl) {
   });
 }
 
-function requireApiKey(request, context) {
-  if (!context.apiKey) return;
+// ---- Operator identity -----------------------------------------------------
+//
+// Who sent a request, decided once and kept on the request:
+//   { authRequired, scope, via, key_id, key_name, session_id }
+// `via` is "open" (no RESOLVER_API_KEY: local development, every caller is
+// the operator), "key", "session", "public" (a demo resolver giving every
+// visitor the manage scope) or "anonymous". A credential that does not check
+// out adds `invalid`; one the store could not check adds `unavailable`; a
+// client that has presented too many bad ones adds `blocked`.
 
-  if (!hasValidApiCredential(request, context)) {
-    throw httpError(401, "UNAUTHORIZED", "valid API key is required");
+function operatorOf(request, context) {
+  request.operatorIdentity ??= identifyOperator(request, context);
+  return request.operatorIdentity;
+}
+
+async function identifyOperator(request, context) {
+  if (!context.apiKey) return { authRequired: false, scope: "admin", via: "open" };
+  const anonymous = context.publicOperatorAccess
+    ? { authRequired: true, scope: "manage", via: "public" }
+    : { authRequired: true, via: "anonymous" };
+
+  const key = presentedKey(request);
+  if (typeof key === "string" && key !== "") {
+    // The root key is compared in memory, so it works with the store down.
+    if (safeSecretEqual(key, context.apiKey)) return envKeyIdentity("key");
+    return lookUpCredential(request, context, anonymous, () => identifyKey(context, key));
   }
+
+  const cookie = parseCookies(request.headers.cookie)[sessionCookieName(isSecureRequest(request))];
+  if (cookie) return lookUpCredential(request, context, anonymous, () => identifySession(context, cookie));
+  return anonymous;
 }
 
-// Whether the caller may see what operators see. With no API key configured
-// (local development) every caller is the operator.
-function isOperator(request, context) {
-  return !context.apiKey || hasValidApiCredential(request, context);
+function envKeyIdentity(via) {
+  return { authRequired: true, scope: "admin", via, key_id: ENV_KEY_ID, key_name: ENV_KEY_NAME };
 }
 
-function hasValidApiCredential(request, context) {
-  const authorization = request.headers.authorization;
-  const bearer = typeof authorization === "string" && authorization.startsWith("Bearer ")
-    ? authorization.slice("Bearer ".length)
-    : undefined;
-  const headerKey = request.headers["x-api-key"];
-  const provided = bearer ?? (Array.isArray(headerKey) ? headerKey[0] : headerKey);
-  if (safeSecretEqual(provided, context.apiKey)) return true;
-
-  const token = parseCookies(request.headers.cookie)[operatorSessionCookie];
-  return verifyOperatorSession(token, context.apiKey);
+// RESOLVER_API_KEY or a usable named key, as presented; undefined otherwise.
+async function identifyKey(context, value) {
+  if (safeSecretEqual(value, context.apiKey)) return envKeyIdentity("key");
+  const parsed = parseApiKeyToken(value);
+  if (!parsed) return undefined;
+  const stored = await context.store.getApiKey(parsed.id);
+  if (!keyUsable(stored) || !safeSecretEqual(stored.secret_hash, parsed.hash)) return undefined;
+  // Last use is a hint for rotation, never a reason to fail the request.
+  Promise.resolve(context.store.touchApiKey?.(stored.id)).catch((error) => context.logger.error?.(error));
+  return { authRequired: true, scope: stored.scope, via: "key", key_id: stored.id, key_name: stored.name };
 }
 
-function operatorSessionHeader(context, request) {
-  const expiresAt = Math.floor(Date.now() / 1000) + context.operatorSessionTtlSeconds;
-  const payload = `${expiresAt}.${randomBytes(18).toString("base64url")}`;
-  const signature = createHmac("sha256", context.apiKey).update(payload).digest("base64url");
-  return cookieHeader(`${payload}.${signature}`, context.operatorSessionTtlSeconds, request);
+// A session is valid while it is neither ended nor expired and its key still
+// works. One opened with RESOLVER_API_KEY ends when the variable changes.
+async function identifySession(context, value) {
+  const parsed = parseSessionToken(value);
+  if (!parsed) return undefined;
+  const session = await context.store.getOperatorSession(parsed.id);
+  if (!session || session.revoked_at || Date.parse(session.expires_at) <= Date.now()) return undefined;
+  if (!safeSecretEqual(session.secret_hash, parsed.hash)) return undefined;
+  if (session.key_id === ENV_KEY_ID) {
+    if (!safeSecretEqual(session.key_fingerprint, envKeyFingerprint(context.apiKey, session.id))) return undefined;
+    return { ...envKeyIdentity("session"), session_id: session.id };
+  }
+  if (!keyUsable(session.key)) return undefined;
+  return {
+    authRequired: true,
+    scope: session.key.scope,
+    via: "session",
+    key_id: session.key.id,
+    key_name: session.key.name,
+    session_id: session.id
+  };
 }
 
-function expiredOperatorSessionHeader(request) {
-  return cookieHeader("", 0, request);
+// Checks a presented credential. A client that keeps presenting bad ones is
+// not looked up again until its window ends, and a store that cannot answer
+// grants nothing.
+async function lookUpCredential(request, context, anonymous, identify) {
+  const address = clientAddressOf(request);
+  const blockedUntil = context.authFailureBlocks.get(address);
+  if (blockedUntil > Date.now()) return { ...anonymous, invalid: true, blocked: true, retry_at: blockedUntil };
+  let identity;
+  try {
+    identity = await identify();
+  } catch (error) {
+    context.logger.error?.(error);
+    return { ...anonymous, invalid: true, unavailable: true };
+  }
+  if (identity) return identity;
+  await noteAuthFailure(context, address);
+  return { ...anonymous, invalid: true };
 }
 
-function cookieHeader(value, maxAge, request) {
-  const secure = requestOrigin(request).startsWith("https://") ? "; Secure" : "";
-  return `${operatorSessionCookie}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure}`;
+async function noteAuthFailure(context, address) {
+  let result;
+  try {
+    result = await context.rateLimiter.take(`operator-auth:${address}`, Date.now(), { max: authFailureLimit });
+  } catch (error) {
+    context.logger.error?.(error);
+    return;
+  }
+  if (result.allowed) return;
+  const now = Date.now();
+  if (context.authFailureBlocks.size >= 10000) {
+    for (const [blocked, until] of context.authFailureBlocks) if (until <= now) context.authFailureBlocks.delete(blocked);
+  }
+  context.authFailureBlocks.set(address, result.resetAt ?? now + 60000);
 }
 
-function verifyOperatorSession(token, apiKey) {
-  if (!token || !apiKey) return false;
-  const [expiresAt, nonce, signature, ...rest] = String(token).split(".");
-  if (rest.length > 0 || !/^\d+$/.test(expiresAt) || !nonce || !signature) return false;
-  if (Number(expiresAt) <= Math.floor(Date.now() / 1000)) return false;
-  const expected = createHmac("sha256", apiKey).update(`${expiresAt}.${nonce}`).digest("base64url");
-  return safeSecretEqual(signature, expected);
+// Lets the request through when the caller's scope covers `required`, and
+// returns who the caller is. A write made with the session cookie must come
+// from this resolver's own pages.
+async function requireScope(request, context, required) {
+  const operator = await operatorOf(request, context);
+  if (operator.scope && scopeAllows(operator.scope, required)) {
+    if (operator.via === "session" && !["GET", "HEAD"].includes(request.method) && !sameOriginRequest(request, requestOrigin(request))) {
+      throw httpError(
+        403,
+        "CROSS_SITE_REQUEST",
+        "a change made with the session cookie must come from this resolver's own pages; send the key in a header instead"
+      );
+    }
+    return operator;
+  }
+  if (operator.unavailable) {
+    throw httpError(503, "AUTH_UNAVAILABLE", "the credential could not be checked, try again", { retryable: true });
+  }
+  if (operator.blocked) {
+    throw httpError(429, "RATE_LIMITED", "too many requests with a credential that does not check out", {
+      retry_after_seconds: Math.max(1, Math.ceil((operator.retry_at - Date.now()) / 1000))
+    });
+  }
+  if (operator.scope && !operator.invalid) {
+    throw httpError(403, "INSUFFICIENT_SCOPE", `this needs a key with the ${required} scope`, {
+      required_scope: required,
+      scope: operator.scope
+    });
+  }
+  throw httpError(401, "UNAUTHORIZED", "valid API key is required");
 }
 
-function safeSecretEqual(left, right) {
-  if (typeof left !== "string" || typeof right !== "string") return false;
-  const leftBuffer = Buffer.from(left);
-  const rightBuffer = Buffer.from(right);
-  return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
+// Whether the caller sees what operators see: health details, route checks on
+// the payer node, no limit on reads. A demo's public access does not count.
+async function isOperator(request, context) {
+  const operator = await operatorOf(request, context);
+  return ["open", "key", "session"].includes(operator.via);
 }
 
-function parseCookies(header) {
-  if (typeof header !== "string") return {};
-  return Object.fromEntries(
-    header.split(";").map((item) => {
-      const separator = item.indexOf("=");
-      if (separator < 0) return [item.trim(), ""];
-      return [item.slice(0, separator).trim(), item.slice(separator + 1).trim()];
+function isSecureRequest(request) {
+  return requestOrigin(request).startsWith("https://");
+}
+
+function clientAddressOf(request) {
+  return request.clientAddress ?? request.socket?.remoteAddress ?? "unknown";
+}
+
+// One line per change an operator makes, with the key that made it. Kept in
+// the resolver's log, beside the records the change itself leaves.
+function logOperatorAction(context, request, operator, action, details = {}) {
+  context.logger.info?.(
+    JSON.stringify({
+      event: "operator_action",
+      at: new Date().toISOString(),
+      action,
+      key_id: operator.key_id,
+      key_name: operator.key_name,
+      via: operator.via,
+      client: clientAddressOf(request),
+      ...details
     })
   );
 }
@@ -2610,7 +2887,8 @@ function submittedOffer(body) {
   throw httpError(400, "MISSING_OFFER", "encoded_offer or offer is required");
 }
 
-function offerResponse(entry, origin, username = undefined) {
+// `operator`: the caller may see who switched the offer off and why.
+function offerResponse(entry, origin, username = undefined, options = {}) {
   const normalizedUsername = optionalUsername(username);
   const qrBase = `${origin}/offers/${entry.offer.offer_id}/qr.svg`;
   return {
@@ -2626,6 +2904,7 @@ function offerResponse(entry, origin, username = undefined) {
     updated_at: entry.updated_at,
     disabled: Boolean(entry.disabled),
     revoked_at: entry.revoked_at,
+    ...(options.operator && entry.operator_disabled ? { operator_disabled: entry.operator_disabled } : {}),
     ownership: entry.ownership,
     ...offerValidity(entry.offer)
   };
@@ -2656,6 +2935,8 @@ function offerListItem(entry, origin, username = undefined) {
     amount_max: offer.amount_max,
     single_use: offer.single_use,
     disabled: entry.disabled,
+    revoked_at: entry.revoked_at,
+    operator_disabled: entry.operator_disabled,
     fiber_address: normalizedUsername ? `${normalizedUsername}@${new URL(origin).host}` : undefined,
     payment_link: paymentLink(offer, origin),
     // False for an offer stored by an earlier version that no longer passes
@@ -2759,7 +3040,8 @@ async function unsupportedOfferAssets(assets, context) {
 }
 
 function assertOfferActive(entry) {
-  if (entry.disabled) throw httpError(410, "OFFER_REVOKED", "offer has been revoked");
+  const unavailable = offerUnavailable(entry);
+  if (unavailable) throw httpError(410, unavailable.code, unavailable.message);
 }
 
 // Every invoice request on a recurring offer is a cycle of one subscription and
@@ -2797,12 +3079,18 @@ function assertReplayedRecurrenceCycle(resolution, body) {
   }
 }
 
+// `revoked` is permanent; `disabled` is true while the offer cannot be paid,
+// revoked or switched off by its merchant.
+function offerState(entry) {
+  return { revoked: offerUnavailable(entry)?.code === "OFFER_REVOKED", disabled: Boolean(entry.disabled) };
+}
+
 // With `approval_id`: where that one subscription stands, for its payer.
 // Without: a summary of the offer across all its subscriptions.
 async function recurrenceStatus(entry, store, approvalId = undefined) {
   const recurrence = entry.offer.recurrence;
   if (!recurrence) {
-    return { offer_id: entry.offer.offer_id, enabled: false, revoked: Boolean(entry.disabled) };
+    return { offer_id: entry.offer.offer_id, enabled: false, ...offerState(entry) };
   }
   // Cycles that ended unpaid were released and are not read; one subscription's
   // status reads that subscription's cycles only.
@@ -2810,7 +3098,7 @@ async function recurrenceStatus(entry, store, approvalId = undefined) {
   const base = {
     offer_id: entry.offer.offer_id,
     enabled: true,
-    revoked: Boolean(entry.disabled),
+    ...offerState(entry),
     terms: recurrence
   };
   if (approvalId) {

@@ -884,23 +884,22 @@ test("exchanges the API key for a signed cross-replica operator session", async 
   );
 });
 
-test("public demo access establishes an operator session without exposing the API key", async () => {
+test("public demo access gives visitors the manage scope without a cookie or the API key", async () => {
   await withServer(
     async (baseUrl) => {
-      const login = await fetch(`${baseUrl}/operator/session`);
-      const body = await login.json();
-      const cookie = login.headers.get("set-cookie");
-      const cookiePair = cookie.split(";")[0];
-      const offers = await fetch(`${baseUrl}/offers`, { headers: { cookie: cookiePair } });
+      const session = await fetch(`${baseUrl}/operator/session`);
+      const body = await session.json();
+      const offers = await fetch(`${baseUrl}/offers`);
 
       assert.equal(body.auth_required, true);
       assert.equal(body.authenticated, true);
+      assert.equal(body.scope, "manage");
       assert.equal(body.public_operator_access, true);
-      assert.match(cookie, /^fiber_offers_operator=/);
-      assert.doesNotMatch(cookie, /test-key/);
+      assert.equal(session.headers.get("set-cookie"), null);
+      assert.doesNotMatch(JSON.stringify(body), /test-key/);
       assert.equal(offers.status, 200);
     },
-    { apiKey: "test-key", publicOperatorAccess: true }
+    { apiKey: "test-key", publicOperatorAccess: true, demoMode: true }
   );
 });
 
