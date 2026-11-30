@@ -1,15 +1,20 @@
 export {
+  ckbScriptHash,
   createSignedOffer,
   createOfferRevocation,
   decodeOffer,
   encodeOffer,
   generateOfferKeyPair,
+  normalizeCkbScript,
   offerToPaymentLink,
+  parseCkbScript,
   verifyOffer,
   verifyOfferRevocation
 } from "@fiber-offers/protocol";
 
 export type {
+  CkbScript,
+  CkbScriptHashType,
   FiberAsset,
   FiberAssetType,
   FiberOfferInput,
@@ -42,6 +47,8 @@ export interface FiberOffersClientOptions {
   resolverUrl?: string;
   fetchImpl?: FetchLike;
   apiKey?: string;
+  /** Abort a resolver request that has not completed in this many milliseconds. Default 30000; 0 disables. */
+  timeoutMs?: number;
 }
 
 export interface CreateOfferOptions extends Partial<FiberRpcClientOptions> {
@@ -56,8 +63,27 @@ export interface CreatedOffer {
   offer: SignedFiberOffer;
   encoded_offer: string;
   offer_private_key_pem: string;
-  node_identity: { node_id: string; source: string };
+  node_identity: {
+    node_id: string;
+    source: string;
+    /** Present when the node follows a public CKB chain. */
+    network?: FiberOfferNetwork;
+    network_source?: "config" | "chain_hash";
+  };
 }
+
+/** Fiber invoice currency code for each offer network. */
+export type FiberCurrency = "Fibb" | "Fibt" | "Fibd";
+export const FIBER_CURRENCIES: Readonly<Record<FiberOfferNetwork, FiberCurrency>>;
+/** Throws an error with code `UNSUPPORTED_NETWORK` for an unknown network. */
+export function fiberCurrencyForNetwork(network: FiberOfferNetwork): FiberCurrency;
+export function networkForFiberCurrency(currency: string): FiberOfferNetwork | undefined;
+/** `"mainnet"` or `"testnet"` for a public CKB chain; `undefined` for any other chain. */
+export function networkForChainHash(chainHash: string | undefined): "mainnet" | "testnet" | undefined;
+export function fiberNodeNetwork(
+  nodeInfo: { chain_hash?: string } | undefined,
+  configuredNetwork?: FiberOfferNetwork
+): { network: FiberOfferNetwork | undefined; source: "config" | "chain_hash" | undefined };
 
 export interface RegisterOfferOptions {
   username?: string;
@@ -192,7 +218,11 @@ export class FiberOffersClient {
   listOffers(): Promise<OfferListResponse>;
   diagnostics(): Promise<ResolverDiagnostics>;
   offerQrUrl(offerId: OfferId, payload?: "link" | "offer"): string;
-  checkPayment(offerOrId: OfferOrId, request: PaymentRequest): Promise<PaymentReadiness>;
+  checkPayment(
+    offerOrId: OfferOrId,
+    request: PaymentRequest,
+    options?: InvoiceRequestOptions
+  ): Promise<PaymentReadiness>;
   getResolutions(offerOrId: OfferOrId): Promise<ResolutionRecord[]>;
   getRecurrenceStatus(offerOrId: OfferOrId): Promise<RecurrenceStatus>;
   revokeOffer(offerOrId: OfferOrId, revocation: JsonObject): Promise<JsonObject>;
@@ -235,6 +265,28 @@ export interface FiberRpcClientOptions {
   username?: string;
   password?: string;
   fetchImpl?: FetchLike;
+  /** Abort a call that has not completed in this many milliseconds. Default 15000; 0 disables. */
+  timeoutMs?: number;
+}
+
+/**
+ * Shape of every error thrown by `FiberRpcClient.call`.
+ * `retryable` says whether repeating the same call could succeed.
+ */
+export interface FiberRpcError extends Error {
+  kind: "transport" | "timeout" | "http" | "rpc" | "invalid_response";
+  /** The node's JSON-RPC error code for kind "rpc", otherwise a `FIBER_RPC_*` string. */
+  code: string | number;
+  retryable: boolean;
+  status: 502;
+  http_status?: number;
+  details: {
+    method: string;
+    url: string;
+    error?: unknown;
+    http_status?: number;
+    cause_code?: string;
+  };
 }
 
 export class FiberRpcClient {
@@ -242,6 +294,7 @@ export class FiberRpcClient {
   username?: string;
   password?: string;
   fetchImpl: FetchLike;
+  timeoutMs: number;
   constructor(options: FiberRpcClientOptions);
   call<T = unknown>(method: string, params?: unknown[]): Promise<T>;
 }
@@ -331,8 +384,114 @@ export class FiberPaymentClient {
   sendPayment<T = FiberPaymentResult>(invoice: string, options?: FiberSendPaymentOptions): Promise<T>;
   dryRunPayment<T = FiberPaymentResult>(invoice: string, options?: FiberSendPaymentOptions): Promise<T>;
   checkPaymentRoute(invoice: string, options?: FiberSendPaymentOptions): Promise<FiberRouteCheckResult>;
+  /** The payer node's own reading of an invoice (`parse_invoice`). */
+  parseInvoice<T = { invoice: FiberParsedInvoice }>(invoice: string): Promise<T>;
   getPayment<T = FiberPaymentResult>(paymentHash: string): Promise<T>;
+  /** Polls `get_payment` until the payment is `Success` or `Failed`, or the deadline passes. */
+  waitForPayment(paymentHash: string, options?: WaitForPaymentOptions): Promise<PaymentWaitOutcome>;
 }
+
+export type FiberPaymentStatus = "Created" | "Inflight" | "Success" | "Failed";
+
+export interface WaitForPaymentOptions {
+  /** Default 60000. `0` checks once. */
+  timeoutMs?: number;
+  /** Default 1000. */
+  pollIntervalMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface PaymentWaitOutcome {
+  /** True once the node reports `Success` or `Failed`. */
+  settled: boolean;
+  status: FiberPaymentStatus | "Unknown";
+  payment?: FiberPaymentResult;
+  error?: unknown;
+}
+
+/**
+ * `send_payment` returning only means the node accepted the request. This
+ * polls until the payment settles. Throws when the node has no such payment.
+ */
+export function waitForFiberPayment(
+  getPayment: (paymentHash: string) => Promise<FiberPaymentResult>,
+  paymentHash: string,
+  options?: WaitForPaymentOptions
+): Promise<PaymentWaitOutcome>;
+export function fiberPaymentStatus(payment: unknown): FiberPaymentStatus | undefined;
+
+/** A Fiber invoice as a node reports it. Optional fields arrive in `data.attrs`. */
+export interface FiberParsedInvoice {
+  currency: string;
+  amount?: string;
+  signature?: string;
+  data: {
+    timestamp?: string;
+    payment_hash?: string;
+    attrs?: Array<Record<string, unknown>>;
+  };
+}
+
+export interface InvoiceVerificationCheck {
+  id: "invoice_format" | "payee" | "amount" | "currency" | "asset" | "expiry" | "binding" | "payment_hash";
+  status: "pass" | "fail";
+  code?: string;
+  message: string;
+  details?: JsonObject;
+}
+
+/** What the invoice really commits to, as read by the payer node. */
+export interface VerifiedInvoiceSummary {
+  currency?: string;
+  amount?: string;
+  payment_hash?: string;
+  payee_public_key?: string;
+  description?: string;
+  /** The offer and resolution named by the description's commitment. */
+  offer_id?: string;
+  resolution_id?: string;
+  type_script_hash?: string;
+  expires_at?: string;
+}
+
+export interface InvoiceVerificationOutcome {
+  ok: boolean;
+  checks: InvoiceVerificationCheck[];
+  invoice?: VerifiedInvoiceSummary;
+  failure?: { code: string; summary: string; details?: JsonObject; next_actions: string[] };
+}
+
+/**
+ * Checks that an invoice is the one a signed offer entitles the payer to: same
+ * payee node, amount, network and asset, and not expired. `parsed` must come
+ * from the payer's own node. Verify the offer's signature first.
+ */
+export function verifyInvoiceForOffer(input: {
+  offer: SignedFiberOffer;
+  request: PaymentRequest;
+  parsed: unknown;
+  expectedPaymentHash?: string;
+  /** The resolution the resolver said the invoice belongs to. */
+  expectedResolutionId?: string;
+  /** Default true: an invoice that names no offer is rejected. */
+  requireBinding?: boolean;
+  now?: number;
+}): InvoiceVerificationOutcome;
+export function normalizeParsedInvoice(parsed: unknown): JsonObject | undefined;
+
+/**
+ * The description a resolver gives an invoice: the offer's own description
+ * followed by a commitment, `(fiberoffer:<offer_id>:<resolution_id>)`.
+ */
+export function formatInvoiceDescription(
+  offer: { offer_id: string; description?: string },
+  resolutionId?: string
+): string;
+/** Reads the commitment at the end of an invoice description. */
+export function parseInvoiceBinding(
+  description: string | undefined
+): { offer_id: string; resolution_id?: string } | undefined;
 
 export function fiberSendPaymentParams(invoice: string, options?: FiberSendPaymentOptions): FiberSendPaymentParams;
 export function toFiberHexQuantity(value: IntegerLike): string;
@@ -731,11 +890,23 @@ export function normalizeFiberPaymentFailure(
 ): FiberPaymentFailure | undefined;
 export function fiberNodeError(error: unknown): FiberNodeError;
 
+/** `getOffer` lets the flow fetch and verify the signed offer when given only an ID. */
+export type PaymentFlowResolver = Pick<FiberOffersClient, "checkPayment" | "requestInvoice"> &
+  Partial<Pick<FiberOffersClient, "getOffer" | "resolverUrl">>;
+/** `parseInvoice` is required to verify an invoice, and so to execute a payment. */
+export type PaymentFlowPayer = Partial<
+  Pick<FiberPaymentClient, "checkPaymentRoute" | "sendPayment" | "parseInvoice" | "getPayment">
+>;
+
 export interface FiberPaymentFlowClientOptions {
-  resolverClient?: Pick<FiberOffersClient, "checkPayment" | "requestInvoice">;
-  resolver?: Pick<FiberOffersClient, "checkPayment" | "requestInvoice">;
-  paymentClient?: Pick<FiberPaymentClient, "checkPaymentRoute" | "sendPayment">;
-  payerPaymentClient?: Pick<FiberPaymentClient, "checkPaymentRoute" | "sendPayment">;
+  resolverClient?: PaymentFlowResolver;
+  resolver?: PaymentFlowResolver;
+  paymentClient?: PaymentFlowPayer;
+  payerPaymentClient?: PaymentFlowPayer;
+  /** Accept a resolver other than the `resolver_url` signed into the offer. For tests and local setups. */
+  allowResolverMismatch?: boolean;
+  /** Accept an invoice whose description names no offer (a resolver older than 0.2). Unsafe. */
+  allowUnboundInvoices?: boolean;
 }
 
 export interface FiberPaymentFlowOptions extends FiberSendPaymentOptions {
@@ -744,21 +915,54 @@ export interface FiberPaymentFlowOptions extends FiberSendPaymentOptions {
   skipInitialReadiness?: boolean;
   requireInitialReadiness?: boolean;
   forceLocalDryRun?: boolean;
+  /** Per-call form of the constructor option. */
+  allowResolverMismatch?: boolean;
+  /** Per-call form of the constructor option. */
+  allowUnboundInvoices?: boolean;
+  /** Pay an invoice that was not checked against the signed offer. Unsafe outside tests. */
+  skipInvoiceVerification?: boolean;
+  /** After sending, wait for the node to report the payment settled. */
+  confirm?: boolean;
+  /** How long `confirm` waits. Default 60000. */
+  confirmTimeoutMs?: number;
+  confirmPollIntervalMs?: number;
+}
+
+export interface PaymentFlowInvoiceVerification {
+  /** False when there was no signed offer or no payer node to verify with. */
+  attempted: boolean;
+  verified: boolean;
+  code?: string;
+  summary?: string;
+  checks?: InvoiceVerificationCheck[];
+  invoice?: VerifiedInvoiceSummary;
+  failure?: FiberPaymentFailure | ReadinessIssue;
 }
 
 export interface PaymentFlowResult {
   ok: boolean;
   status:
+    | "resolver_mismatch"
     | "blocked_before_invoice"
     | "invoice_unavailable"
+    | "invoice_rejected"
     | "ready_to_send"
     | "blocked_after_invoice"
     | "payment_client_required"
+    | "invoice_unverified"
+    /** Accepted by the payer node; not yet known to have settled. */
     | "payment_sent"
+    /** Confirmed settled by the payer node. */
+    | "payment_succeeded"
+    /** Sent, and not settled when the confirmation deadline passed. */
+    | "payment_pending"
+    /** The payer node has no record of the payment. */
+    | "payment_unknown"
     | "payment_failed"
     | string;
   request?: PaymentRequest;
   invoice?: InvoiceResolutionResponse;
+  invoice_verification?: PaymentFlowInvoiceVerification;
   readiness?: PaymentReadiness;
   route_check?: FiberRouteCheckResult;
   payment?: FiberPaymentResult;
@@ -769,12 +973,21 @@ export interface PaymentFlowResult {
   failure?: FiberPaymentFailure | ReadinessIssue;
 }
 
+/** An offer ID, an encoded `fbroffer1…` string, a signed offer, or a resolver response containing one. */
+export type PayableOffer = OfferOrId | SignedFiberOffer | { offer: SignedFiberOffer };
+
 export class FiberPaymentFlowClient {
-  resolver: Pick<FiberOffersClient, "checkPayment" | "requestInvoice">;
-  paymentClient?: Pick<FiberPaymentClient, "checkPaymentRoute" | "sendPayment">;
+  resolver: PaymentFlowResolver;
+  paymentClient?: PaymentFlowPayer;
+  allowResolverMismatch: boolean;
+  allowUnboundInvoices: boolean;
   constructor(options: FiberPaymentFlowClientOptions);
-  preparePayment(offerOrId: OfferOrId, request: PaymentRequest, options?: FiberPaymentFlowOptions): Promise<PaymentFlowResult>;
-  payOffer(offerOrId: OfferOrId, request: PaymentRequest, options?: FiberPaymentFlowOptions): Promise<PaymentFlowResult>;
+  preparePayment(offer: PayableOffer, request: PaymentRequest, options?: FiberPaymentFlowOptions): Promise<PaymentFlowResult>;
+  payOffer(offer: PayableOffer, request: PaymentRequest, options?: FiberPaymentFlowOptions): Promise<PaymentFlowResult>;
+  /** The sending half of `payOffer`, for a result from `preparePayment`. */
+  executePrepared(prepared: PaymentFlowResult, options?: FiberPaymentFlowOptions): Promise<PaymentFlowResult>;
+  /** Looks up a sent payment: `payment_succeeded`, `payment_failed`, `payment_pending` or `payment_unknown`. */
+  confirmPayment(paymentHash: string, options?: FiberPaymentFlowOptions): Promise<PaymentFlowResult>;
 }
 
 export interface RecurrenceStatus {
@@ -800,12 +1013,35 @@ export interface RecurringApproval {
   approved_at: string;
   revoked_at?: string;
   next_due_at: string;
+  /** Fixed start of the schedule; every due date is computed from it. */
+  schedule_anchor?: string;
+  /** Cycles the payer node has confirmed as paid. */
   cycles_paid: number;
   spending_total: string;
-  attempts: JsonObject[];
+  /** The most recent attempts (at most 20), newest last. */
+  attempts: RecurringAttempt[];
+  /** A payment that was sent and whose outcome is not yet known. */
+  in_flight?: {
+    cycle: number;
+    scheduled_for: string;
+    payment_hash?: string;
+    idempotency_key?: string;
+    started_at?: string;
+  };
+  /** Raised each time a cycle's invoice expires, so the next attempt asks for a new one. */
+  invoice_attempt?: number;
   last_error?: JsonObject;
   consecutive_failures?: number;
   next_retry_at?: string;
+}
+
+export interface RecurringAttempt {
+  cycle: number;
+  scheduled_for: string;
+  attempted_at: string;
+  status: string;
+  payment_hash?: string;
+  failure_code?: string;
 }
 
 export interface RecurringApprovalStore {
@@ -838,7 +1074,8 @@ export interface RecurringSchedulerStatus {
 
 export class FiberRecurringPaymentScheduler {
   constructor(options: {
-    paymentFlow: FiberPaymentFlowClient;
+    paymentFlow: Pick<FiberPaymentFlowClient, "payOffer"> &
+      Partial<Pick<FiberPaymentFlowClient, "preparePayment" | "executePrepared" | "confirmPayment">>;
     resolverClient?: Pick<FiberOffersClient, "getOffer">;
     resolver?: Pick<FiberOffersClient, "getOffer">;
     store?: RecurringApprovalStore;
@@ -848,6 +1085,14 @@ export class FiberRecurringPaymentScheduler {
     intervalMs?: number;
     retryDelayMs?: number;
     maxConsecutiveFailures?: number;
+    /**
+     * Default true: a cycle counts as paid only once the payer node reports the
+     * payment settled. `false` counts "payment sent" as paid, for a payment
+     * flow that cannot report status.
+     */
+    confirm?: boolean;
+    /** How long each run waits for a sent payment to settle. Default 60000. */
+    confirmTimeoutMs?: number;
     autoStart?: boolean;
     runOnStart?: boolean;
     onEvent?: (event: JsonObject) => void;

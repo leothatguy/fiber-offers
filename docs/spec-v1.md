@@ -54,6 +54,40 @@ The Ed25519 `public_key` is the portable offer lifecycle key. It signs the offer
 
 In live mode, the resolver calls Fiber `node_info` and requires the returned compressed public key to equal `offer.node_id` before registration and again before invoice minting. Each reference resolver maps to one server-controlled merchant Fiber RPC profile. Arbitrary RPC URLs are never accepted from offers or invoice requests.
 
+The signed `network` decides the currency code of every invoice minted for the offer, for every asset:
+
+| `network` | Fiber invoice currency |
+| --- | --- |
+| `mainnet` | `Fibb` |
+| `testnet` | `Fibt` |
+| `dev` | `Fibd` |
+
+A token invoice uses the same currency code and names the token in the node's `udt_type_script` parameter. An offer carries only the token's `type_script_hash` (the CKB script hash: BLAKE2b-256 with the `ckb-default-hash` personalization over the molecule-encoded script), so the resolver maps that hash to a full script it has verified by recomputing the hash. A token it has no script for is refused with `422 ASSET_SCRIPT_NOT_CONFIGURED`, at registration and at invoice time.
+
+The resolver also checks `network` against its node at registration and before each invoice. It learns the node's network from `node_info.chain_hash` (the CKB mainnet or testnet genesis hash) or from an explicit `FIBER_NETWORK` setting. An offer signed for a different network is refused with `422 OFFER_NETWORK_MISMATCH`. A node on any other chain reports no known network; set `FIBER_NETWORK=dev` there to enforce the check.
+
+### What the payer must verify
+
+A resolver is an untrusted intermediary. It can return any offer and any invoice string, so a payer must check both itself:
+
+1. The offer is validly signed and its `offer_id` is the hash of its contents. An offer fetched by ID must have that ID.
+2. The resolver contacted is the `resolver_url` signed into the offer.
+3. The invoice, as read by the payer's own node, pays `offer.node_id`, for the requested amount, in the currency of `offer.network`, in the requested asset (no token script for CKB; for a token, a type script whose hash is the offer's `type_script_hash`), and has not expired.
+
+4. The invoice names this offer. The resolver sets the invoice description to the offer's description followed by a commitment, and the node signs it as part of the invoice:
+
+   ```text
+   <description> (fiberoffer:<offer_id>:<resolution_id>)
+   ```
+
+   The commitment is the last thing in the description; text earlier in it does not count. The payer checks that `offer_id` is the offer it holds and that `resolution_id` is the resolution the resolver reported. Without this, a resolver could hand over a genuine invoice from the right node and for the right amount that belongs to a different order.
+
+A payer that skips steps 3 and 4 can be made to pay anyone, or to pay for someone else's order. The reference SDK refuses to send a payment for an invoice it could not verify.
+
+### Proof of payment
+
+Proof that an offer was paid is the node-signed invoice, whose description names the offer and resolution, together with the payment preimage for its payment hash. Both are verifiable by anyone without trusting the resolver. `GET /offers/:offer_id/resolutions/:resolution_id/receipt.json` is the resolver's own record of the same payment. It is convenient for bookkeeping and is not signed, so on its own it proves only what the resolver asserts.
+
 ## Revocation
 
 `DELETE /offers/:offer_id` accepts a `fiberoffer-revocation-v1` proof containing the offer ID, node ID, timestamp, optional reason, and Ed25519 signature from the offer lifecycle key. Revoked offers return `410 OFFER_REVOKED` and cannot create more invoices.
@@ -62,7 +96,7 @@ In live mode, the resolver calls Fiber `node_info` and requires the returned com
 
 Recurring invoice attempts carry `recurrence_cycle`, `approval_id`, and `scheduled_for`. The resolver enforces sequential cycles, the signed per-cycle amount, `cap_cycles`, and `spending_cap_total`.
 
-`FiberRecurringPaymentScheduler` runs in the payer environment, where payment authority belongs. It stores explicit approvals, triggers due cycles from its internal timer, retries failures without advancing the schedule, accounts for spending, and supports immediate revocation. Browser wallets can use `WebStorageRecurringApprovalStore`; Node wallet services can use the private atomic `JsonFileRecurringApprovalStore` export from `@fiber-offers/sdk/node`. Status is available from `GET /offers/:offer_id/recurrence-status`.
+`FiberRecurringPaymentScheduler` runs in the payer environment, where payment authority belongs. It stores explicit approvals, triggers due cycles from its internal timer, retries failures without advancing the schedule, accounts for spending, and supports immediate revocation. A cycle counts as paid only once the payer's node reports the payment settled; the scheduler records each payment before sending it, so after a restart it asks the node what happened instead of paying again. Due dates are computed from the approval's fixed start, so a monthly plan begun on the 31st falls on the last day of shorter months. Browser wallets can use `WebStorageRecurringApprovalStore`; Node wallet services can use the private atomic `JsonFileRecurringApprovalStore` export from `@fiber-offers/sdk/node`. Status is available from `GET /offers/:offer_id/recurrence-status`.
 
 ## Availability Boundary
 
@@ -71,6 +105,21 @@ offline, but invoice creation does not. The resolver returns
 `503 RECIPIENT_UNAVAILABLE` when its configured merchant FNN cannot mint a fresh
 invoice. V1 does not queue an invoice request that lacks a current FNN-generated
 invoice.
+
+An invoice request that fails at the merchant node tells the payer whether a
+retry can help. `error.details.retryable` is always present on these responses:
+
+| Status | Code | `retryable` | Meaning |
+| --- | --- | --- | --- |
+| `503` | `RECIPIENT_UNAVAILABLE` | `true` | The node could not be reached, timed out, or its endpoint returned a server error. |
+| `502` | `FIBER_INVOICE_REJECTED` | `false` | The node answered and refused this invoice request. |
+| `502` | `FIBER_RPC_UNAUTHORIZED` | `false` | The resolver's credentials for its node were refused. |
+| `502` | `FIBER_RPC_REJECTED` | `false` | The node endpoint refused the request with a client error. |
+| `502` | `FIBER_RPC_INVALID_RESPONSE` | `false` | The node's reply did not contain a usable invoice. |
+
+`error.details.cause_code` carries the underlying cause, such as the node's
+JSON-RPC error code. The node's error message is written to the resolver log and
+is not returned to the payer. A failed request leaves no resolution behind.
 
 ## Resolution Flow
 
@@ -259,6 +308,8 @@ Response:
 ```
 
 Terminal statuses cannot be changed to a different terminal status. Read views also report an unpaid invoice as `invoice_expired` after its expiry time.
+
+Every invoice has an expiry. The resolver asks the node for an invoice that lasts `FIBER_INVOICE_TTL_SECONDS` (default 900), shortened so it never outlives the offer's own `expiry`, and returns the moment it lapses as `expires_at`. The node enforces the expiry: it stops accepting payment and reports the invoice as `Expired`, which sync records as `invoice_expired`.
 
 ## Receipts And Reconciliation
 

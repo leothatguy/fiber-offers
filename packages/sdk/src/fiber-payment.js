@@ -1,52 +1,7 @@
 import { normalizeFiberPaymentFailure } from "./failures.js";
+import { FiberRpcClient } from "./fiber-rpc.js";
 
-export class FiberRpcClient {
-  constructor(options = {}) {
-    if (!options.url) throw new Error("FiberRpcClient requires a url");
-
-    this.url = trimTrailingSlash(options.url);
-    this.username = options.username;
-    this.password = options.password;
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
-
-    if (typeof this.fetchImpl !== "function") {
-      throw new Error("FiberRpcClient requires a fetch implementation");
-    }
-  }
-
-  async call(method, params = []) {
-    const response = await this.fetchImpl(this.url, {
-      method: "POST",
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json",
-        ...authHeaders(this.username, this.password)
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: requestId(),
-        method,
-        params
-      })
-    });
-    const text = await response.text();
-    const body = text ? JSON.parse(text) : undefined;
-
-    if (!response.ok || body?.error) {
-      const error = new Error(body?.error?.message ?? `Fiber RPC ${method} failed with HTTP ${response.status}`);
-      error.code = body?.error?.code ?? "FIBER_RPC_ERROR";
-      error.status = 502;
-      error.details = {
-        method,
-        url: this.url,
-        error: body?.error ?? body
-      };
-      throw error;
-    }
-
-    return body?.result;
-  }
-}
+export { FiberRpcClient };
 
 export class FiberPaymentClient {
   constructor(options = {}) {
@@ -97,10 +52,71 @@ export class FiberPaymentClient {
     }
   }
 
+  // The payer node's own reading of an invoice. Used to verify an invoice
+  // against a signed offer before paying it.
+  async parseInvoice(invoice) {
+    if (typeof invoice !== "string" || invoice.length === 0) throw new Error("invoice is required");
+    return this.rpc.call("parse_invoice", [{ invoice }]);
+  }
+
   async getPayment(paymentHash) {
     if (!paymentHash) throw new Error("payment_hash is required");
     return this.rpc.call("get_payment", [{ payment_hash: paymentHash }]);
   }
+
+  // Polls get_payment until the payment is Success or Failed, or the deadline
+  // passes. See waitForFiberPayment.
+  async waitForPayment(paymentHash, options = {}) {
+    return waitForFiberPayment((hash) => this.getPayment(hash), paymentHash, options);
+  }
+}
+
+// `send_payment` returning only means the node accepted the request: the
+// payment is then Created or Inflight and may still fail. This polls until it
+// is settled either way.
+//
+// Returns { settled: true, status: "Success" | "Failed", payment } or, when the
+// deadline passes first, { settled: false, status, payment }. A transport
+// failure while polling is retried until the deadline; an answer from the node
+// that it does not know the payment is thrown.
+export async function waitForFiberPayment(getPayment, paymentHash, options = {}) {
+  if (!paymentHash) throw new Error("payment_hash is required");
+  const timeoutMs = options.timeoutMs ?? 60000;
+  const pollIntervalMs = options.pollIntervalMs ?? 1000;
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const deadline = now() + timeoutMs;
+  let payment;
+  let lastError;
+
+  for (;;) {
+    try {
+      payment = await getPayment(paymentHash);
+      lastError = undefined;
+      const status = fiberPaymentStatus(payment);
+      if (status === "Success" || status === "Failed") return { settled: true, status, payment };
+    } catch (error) {
+      if (error?.retryable !== true) throw error;
+      lastError = error;
+    }
+    if (now() + pollIntervalMs > deadline) {
+      return {
+        settled: false,
+        status: fiberPaymentStatus(payment) ?? "Unknown",
+        payment,
+        ...(lastError ? { error: lastError } : {})
+      };
+    }
+    await sleep(pollIntervalMs);
+  }
+}
+
+// "Created" | "Inflight" | "Success" | "Failed", or undefined.
+export function fiberPaymentStatus(payment) {
+  const status = payment?.status;
+  if (typeof status !== "string") return undefined;
+  const normalized = status.trim().toLowerCase();
+  return { created: "Created", inflight: "Inflight", success: "Success", failed: "Failed" }[normalized];
 }
 
 export function fiberSendPaymentParams(invoice, options = {}) {
@@ -151,25 +167,4 @@ function arrayOption(options, snakeKey, camelKey) {
 
 function cleanUndefined(value) {
   return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined));
-}
-
-function authHeaders(username, password) {
-  if (!username && !password) return {};
-  return {
-    authorization: `Basic ${base64Encode(`${username ?? ""}:${password ?? ""}`)}`
-  };
-}
-
-function trimTrailingSlash(value) {
-  return String(value).replace(/\/+$/, "");
-}
-
-function requestId() {
-  return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
-function base64Encode(value) {
-  if (typeof globalThis.btoa === "function") return globalThis.btoa(value);
-  if (typeof globalThis.Buffer?.from === "function") return globalThis.Buffer.from(value).toString("base64");
-  throw new Error("base64 encoding is not available in this runtime");
 }

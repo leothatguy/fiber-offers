@@ -11,24 +11,34 @@ import {
   FiberRecurringPaymentScheduler,
   FiberRpcClient,
   FiberTopologyClient,
+  InMemoryRecurringApprovalStore,
   WebStorageRecurringApprovalStore,
   analyzeFiberTopology,
   analyzePaymentReadiness,
   createOffer,
+  fiberCurrencyForNetwork,
   fiberSendPaymentParams,
+  formatInvoiceDescription,
+  networkForChainHash,
+  networkForFiberCurrency,
   normalizeFiberPaymentFailure,
   offerQrUrl,
   parseFiberAddress,
+  parseInvoiceBinding,
   planDirectChannelFixture,
   summarizeFiberChannels,
   toFiberDecimalQuantity,
-  toFiberHexQuantity
+  toFiberHexQuantity,
+  verifyInvoiceForOffer,
+  waitForFiberPayment
 } from "../src/index.js";
 import { JsonFileRecurringApprovalStore } from "../src/node.js";
 import {
+  ckbScriptHash,
   createSignedOffer,
   encodeOffer,
-  generateOfferKeyPair
+  generateOfferKeyPair,
+  serializeCkbScript
 } from "../../protocol/src/index.js";
 
 test("packages advertise TypeScript declarations for SDK adopters", async () => {
@@ -73,6 +83,267 @@ test("creates an offer from the configured Fiber node identity", async () => {
   assert.equal(created.offer.node_id, nodeId);
   assert.match(created.encoded_offer, /^fbroffer1/);
   assert.match(created.offer_private_key_pem, /PRIVATE KEY/);
+});
+
+test("signs an offer for the network its Fiber node is on", async () => {
+  const mainnetGenesis = "0x92b197aa1fba0f63633922c61c92375c9c074a93e85963554f5499fe1450d0e5";
+  const nodeInfo = { pubkey: "02" + "a".repeat(64), chain_hash: mainnetGenesis };
+  const input = {
+    resolver_url: "https://resolver.example",
+    assets: [{ asset_type: "ckb", symbol: "CKB" }]
+  };
+  const rpcClient = { call: async () => nodeInfo };
+
+  const derived = await createOffer(input, { rpcClient });
+  const matching = await createOffer({ ...input, network: "mainnet" }, { rpcClient });
+  const privateChain = await createOffer(
+    { ...input, network: "dev" },
+    { rpcClient: { call: async () => ({ ...nodeInfo, chain_hash: "0x" + "7".repeat(64) }) } }
+  );
+
+  assert.equal(derived.offer.network, "mainnet");
+  assert.deepEqual(
+    [derived.node_identity.network, derived.node_identity.network_source],
+    ["mainnet", "chain_hash"]
+  );
+  assert.equal(matching.offer.network, "mainnet");
+  assert.equal(privateChain.offer.network, "dev");
+  await assert.rejects(
+    () => createOffer({ ...input, network: "testnet" }, { rpcClient }),
+    (error) => error.code === "OFFER_NETWORK_MISMATCH" && error.details.node_network === "mainnet"
+  );
+});
+
+test("maps offer networks to Fiber currencies and chain hashes", () => {
+  assert.deepEqual(
+    ["mainnet", "testnet", "dev"].map(fiberCurrencyForNetwork),
+    ["Fibb", "Fibt", "Fibd"]
+  );
+  assert.throws(() => fiberCurrencyForNetwork("signet"), (error) => error.code === "UNSUPPORTED_NETWORK");
+  assert.equal(networkForFiberCurrency("Fibd"), "dev");
+  assert.equal(networkForFiberCurrency("0x" + "1".repeat(64)), undefined);
+  assert.equal(
+    networkForChainHash("10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606"),
+    "testnet"
+  );
+  assert.equal(networkForChainHash("0x" + "7".repeat(64)), undefined);
+  assert.equal(networkForChainHash(undefined), undefined);
+});
+
+test("rejects an offer the resolver tampered with or swapped", async () => {
+  const keys = generateOfferKeyPair();
+  const make = (description) =>
+    createSignedOffer(
+      {
+        node_id: "03" + "b".repeat(64),
+        public_key: keys.publicKeyPem,
+        resolver_url: "https://resolver.example",
+        description,
+        assets: [{ asset_type: "ckb", symbol: "CKB" }]
+      },
+      keys.privateKeyPem
+    );
+  const offer = make("Genuine offer");
+  const other = make("Another validly signed offer");
+  const clientReturning = (body) =>
+    new FiberOffersClient({
+      resolverUrl: "https://resolver.example",
+      fetchImpl: async () => new Response(JSON.stringify(body), { status: 200 })
+    });
+  const failureOf = async (body, call = (client) => client.getOffer(offer.offer_id)) => {
+    try {
+      await call(clientReturning(body));
+    } catch (error) {
+      return error.code;
+    }
+    return "accepted";
+  };
+
+  assert.equal(await failureOf({ offer_id: offer.offer_id, offer, encoded_offer: encodeOffer(offer) }), "accepted");
+  // Fields changed after signing.
+  assert.equal(
+    await failureOf({ offer_id: offer.offer_id, offer: { ...offer, node_id: "02" + "c".repeat(64) } }),
+    "OFFER_ID_MISMATCH"
+  );
+  // A different, validly signed offer in place of the one requested.
+  assert.equal(await failureOf({ offer_id: other.offer_id, offer: other }), "RESOLVED_OFFER_MISMATCH");
+  assert.equal(await failureOf({ offer_id: offer.offer_id, offer: other }), "RESOLVED_OFFER_MISMATCH");
+  // The right offer with someone else's encoded payload attached.
+  assert.equal(
+    await failureOf({ offer_id: offer.offer_id, offer, encoded_offer: encodeOffer(other) }),
+    "RESOLVED_OFFER_MISMATCH"
+  );
+  assert.equal(await failureOf({ offer_id: offer.offer_id }), "INVALID_OFFER");
+  // The scanned-payload path goes through the same checks.
+  assert.equal(
+    await failureOf({ offer_id: other.offer_id, offer: other }, (client) => client.resolveOffer(encodeOffer(offer))),
+    "RESOLVED_OFFER_MISMATCH"
+  );
+});
+
+test("resolves a Fiber Address at its own domain and verifies the answer", async () => {
+  const keys = generateOfferKeyPair();
+  const offer = createSignedOffer(
+    {
+      node_id: "02" + "d".repeat(64),
+      public_key: keys.publicKeyPem,
+      resolver_url: "https://shop.example",
+      assets: [{ asset_type: "ckb", symbol: "CKB" }]
+    },
+    keys.privateKeyPem
+  );
+  const calls = [];
+  let answer = { username: "alice", offer_id: offer.offer_id, offer };
+  const client = new FiberOffersClient({
+    resolverUrl: "https://my-resolver.example",
+    apiKey: "operator-secret",
+    fetchImpl: async (url, init) => {
+      calls.push({ url, authorization: init.headers.authorization });
+      return new Response(JSON.stringify(answer), { status: 200 });
+    }
+  });
+
+  const foreign = await client.resolveFiberAddress("Alice@Shop.Example");
+  await client.resolveFiberAddress("alice@my-resolver.example");
+  await client.getOffer(offer.offer_id).catch(() => {});
+
+  // An address on another domain is looked up there, without the API key.
+  assert.equal(foreign.offer.offer_id, offer.offer_id);
+  assert.deepEqual(calls[0], { url: "https://shop.example/.well-known/fiberoffer/alice", authorization: undefined });
+  // The configured resolver serves its own addresses.
+  assert.equal(calls[1].url, "https://my-resolver.example/.well-known/fiberoffer/alice");
+  assert.equal(calls[2].authorization, "Bearer operator-secret");
+
+  answer = { username: "mallory", offer_id: offer.offer_id, offer };
+  await assert.rejects(
+    () => client.resolveFiberAddress("alice@shop.example"),
+    (error) => error.code === "FIBER_ADDRESS_MISMATCH"
+  );
+  answer = { username: "alice", offer_id: offer.offer_id, offer: { ...offer, description: "edited" } };
+  await assert.rejects(
+    () => client.resolveFiberAddress("alice@shop.example"),
+    (error) => error.code === "OFFER_ID_MISMATCH"
+  );
+});
+
+test("reads invoices in every attribute form a Fiber node may use", async () => {
+  const keys = generateOfferKeyPair();
+  const script = { code_hash: "0x" + "aa".repeat(32), hash_type: "type", args: "0x" + "01".repeat(32) };
+  const tokenAsset = { asset_type: "udt", symbol: "USDI", type_script_hash: ckbScriptHash(script) };
+  const nodeId = "02" + "e".repeat(64);
+  const offer = createSignedOffer(
+    {
+      node_id: nodeId,
+      network: "mainnet",
+      public_key: keys.publicKeyPem,
+      resolver_url: "https://resolver.example",
+      assets: [{ asset_type: "ckb", symbol: "CKB" }, tokenAsset]
+    },
+    keys.privateKeyPem
+  );
+  const now = Date.parse("2026-01-01T00:00:00.000Z");
+  const invoice = (attrs, extra = {}) => ({
+    currency: "Fibb",
+    amount: "0x3e8",
+    data: { timestamp: `0x${now.toString(16)}`, payment_hash: "0x" + "1".repeat(64), attrs },
+    ...extra
+  });
+  // This test is about attribute shapes; binding is covered separately below.
+  const verify = (parsed, request = { amount: "1000" }) =>
+    verifyInvoiceForOffer({ offer, request, parsed, requireBinding: false, now: now + 1000 });
+
+  const snakeCase = verify({ invoice: invoice([{ payee_public_key: nodeId }, { expiry_time: { secs: 600, nanos: 0 } }]) });
+  const camelCase = verify(invoice([{ PayeePublicKey: `0x${nodeId.toUpperCase()}` }, { ExpiryTime: "0x258" }]));
+  const moleculeScript = `0x${Buffer.from(serializeCkbScript(script)).toString("hex")}`;
+  const tokenAsHex = verify(invoice([{ payee_public_key: nodeId }, { udt_script: moleculeScript }]), {
+    amount: "1000",
+    asset: tokenAsset
+  });
+  const tokenAsObject = verify(invoice([{ payee_public_key: nodeId }, { udt_script: script }]), {
+    amount: "1000",
+    asset: tokenAsset
+  });
+  const expired = verify(invoice([{ payee_public_key: nodeId }, { expiry_time: 0 }]));
+  const noAmount = verify(invoice([{ payee_public_key: nodeId }], { amount: undefined }));
+  const garbage = verify({ unexpected: true });
+
+  assert.equal(snakeCase.ok, true);
+  assert.equal(snakeCase.invoice.expires_at, new Date(now + 600_000).toISOString());
+  assert.equal(camelCase.ok, true);
+  assert.equal(camelCase.invoice.payee_public_key, nodeId);
+  assert.equal(tokenAsHex.ok, true);
+  assert.equal(tokenAsObject.ok, true);
+  assert.equal(expired.failure.code, "INVOICE_EXPIRED");
+  assert.equal(noAmount.failure.code, "INVOICE_AMOUNT_MISSING");
+  assert.equal(garbage.failure.code, "INVOICE_UNPARSEABLE");
+});
+
+test("an invoice must name the offer it was issued for", () => {
+  const keys = generateOfferKeyPair();
+  const nodeId = "02" + "f".repeat(64);
+  const offer = createSignedOffer(
+    {
+      node_id: nodeId,
+      public_key: keys.publicKeyPem,
+      resolver_url: "https://resolver.example",
+      // An offer's own text may try to look like a commitment; only the end counts.
+      description: `Sneaky (fiberoffer:0x${"1".repeat(64)}:res_fake) checkout`,
+      assets: [{ asset_type: "ckb", symbol: "CKB" }]
+    },
+    keys.privateKeyPem
+  );
+  const withDescription = (description) => ({
+    currency: "Fibt",
+    amount: "0x3e8",
+    data: { payment_hash: "0x" + "1".repeat(64), attrs: [{ payee_public_key: nodeId }, { description }] }
+  });
+  const verify = (description, extra = {}) =>
+    verifyInvoiceForOffer({ offer, request: { amount: "1000" }, parsed: withDescription(description), ...extra });
+  const bound = formatInvoiceDescription(offer, "res_abc-123");
+
+  assert.equal(bound.endsWith(`(fiberoffer:${offer.offer_id}:res_abc-123)`), true);
+  assert.deepEqual(parseInvoiceBinding(bound), { offer_id: offer.offer_id, resolution_id: "res_abc-123" });
+  assert.deepEqual(parseInvoiceBinding(formatInvoiceDescription({ offer_id: offer.offer_id })), {
+    offer_id: offer.offer_id
+  });
+  assert.equal(parseInvoiceBinding("Coffee checkout"), undefined);
+  assert.equal(parseInvoiceBinding(undefined), undefined);
+  // A very long description is shortened, never the commitment.
+  assert.equal(
+    parseInvoiceBinding(formatInvoiceDescription({ offer_id: offer.offer_id, description: "x".repeat(5000) }, "res_1"))
+      .offer_id,
+    offer.offer_id
+  );
+
+  assert.equal(verify(bound, { expectedResolutionId: "res_abc-123" }).ok, true);
+  assert.equal(verify(bound, { expectedResolutionId: "res_other" }).failure.code, "INVOICE_RESOLUTION_MISMATCH");
+  assert.equal(verify(offer.description).failure.code, "INVOICE_BINDING_MISSING");
+  assert.equal(verify(offer.description, { requireBinding: false }).ok, true);
+  assert.equal(
+    verify(`Order (fiberoffer:0x${"2".repeat(64)}:res_abc-123)`).failure.code,
+    "INVOICE_OFFER_MISMATCH"
+  );
+  // Even with binding optional, a commitment to another offer is a rejection.
+  assert.equal(
+    verify(`Order (fiberoffer:0x${"2".repeat(64)})`, { requireBinding: false }).failure.code,
+    "INVOICE_OFFER_MISMATCH"
+  );
+});
+
+test("FiberPaymentClient reads an invoice through the payer node", async () => {
+  const calls = [];
+  const client = new FiberPaymentClient({
+    rpc: {
+      async call(method, params) {
+        calls.push({ method, params });
+        return { invoice: { currency: "Fibt" } };
+      }
+    }
+  });
+
+  assert.deepEqual(await client.parseInvoice("fibt1example"), { invoice: { currency: "Fibt" } });
+  assert.deepEqual(calls, [{ method: "parse_invoice", params: [{ invoice: "fibt1example" }] }]);
+  await assert.rejects(() => client.parseInvoice(""), /invoice is required/);
 });
 
 test("resolves a scanned encoded offer before requesting an invoice", async () => {
@@ -122,7 +393,7 @@ test("runs capped recurring payments and supports one-tap revocation", async () 
     paymentFlow: {
       async payOffer(offerId, request, options) {
         calls.push({ offerId, request, options });
-        return { ok: true, status: "payment_sent", payment_hash: `hash-${request.recurrence_cycle}` };
+        return { ok: true, status: "payment_succeeded", payment_hash: `hash-${request.recurrence_cycle}` };
       }
     },
     now: () => current
@@ -164,7 +435,7 @@ test("automatically runs due recurring payments and persists approvals privately
     paymentFlow: {
       async payOffer() {
         calls += 1;
-        return { ok: true, status: "payment_sent", payment_hash: `hash-${calls}` };
+        return { ok: true, status: "payment_succeeded", payment_hash: `hash-${calls}` };
       }
     },
     store: new JsonFileRecurringApprovalStore(path),
@@ -180,7 +451,7 @@ test("automatically runs due recurring payments and persists approvals privately
 
     assert.equal(restored.cycles_paid, 1);
     assert.equal(scheduler.status().running, true);
-    assert.ok(events.some((event) => event.type === "cycle.payment_sent"));
+    assert.ok(events.some((event) => event.type === "cycle.paid"));
     assert.equal((await stat(path)).mode & 0o777, 0o600);
   } finally {
     scheduler.stop();
@@ -213,7 +484,7 @@ test("persists browser approvals and retries failed recurring attempts", async (
         calls += 1;
         return calls === 1
           ? { ok: false, status: "payment_failed", failure: { code: "NO_ROUTE", summary: "route unavailable" } }
-          : { ok: true, status: "payment_sent", payment_hash: "hash-retry" };
+          : { ok: true, status: "payment_succeeded", payment_hash: "hash-retry" };
       }
     },
     store: new WebStorageRecurringApprovalStore({ storage }),
@@ -232,6 +503,256 @@ test("persists browser approvals and retries failed recurring attempts", async (
   assert.equal(afterRetry.cycles_paid, 1);
   assert.equal(afterRetry.next_retry_at, undefined);
   assert.equal(calls, 2);
+});
+
+function recurringOffer(recurrence) {
+  const keys = generateOfferKeyPair();
+  return createSignedOffer(
+    {
+      node_id: "02" + "c".repeat(64),
+      public_key: keys.publicKeyPem,
+      resolver_url: "https://resolver.example",
+      assets: [{ asset_type: "ckb", symbol: "CKB" }],
+      recurrence
+    },
+    keys.privateKeyPem
+  );
+}
+
+test("a recurring cycle counts as paid only once the node confirms it", async () => {
+  const offer = recurringOffer({ interval: "daily", amount: "1000", cap_cycles: 5 });
+  let current = new Date("2026-01-01T00:00:00.000Z");
+  let sends = 0;
+  let executeResult = { ok: true, status: "payment_pending", payment_hash: "0xhash1" };
+  let confirmResult = { ok: true, status: "payment_pending", payment_hash: "0xhash1" };
+  const events = [];
+  const store = new InMemoryRecurringApprovalStore();
+  const scheduler = new FiberRecurringPaymentScheduler({
+    paymentFlow: {
+      async preparePayment() {
+        return { ok: true, status: "ready_to_send", invoice: { payment_hash: "0xhash1" } };
+      },
+      async executePrepared() {
+        sends += 1;
+        return executeResult;
+      },
+      async confirmPayment() {
+        return confirmResult;
+      }
+    },
+    store,
+    retryDelayMs: 1000,
+    now: () => current,
+    onEvent: (event) => events.push(event.type)
+  });
+  const approval = await scheduler.approve(offer);
+
+  // Sent but not settled: not paid, not a failure, and remembered.
+  await scheduler.runDue();
+  const afterSend = await store.get(approval.id);
+  assert.equal(afterSend.cycles_paid, 0);
+  assert.equal(afterSend.consecutive_failures ?? 0, 0);
+  assert.equal(afterSend.in_flight.payment_hash, "0xhash1");
+
+  // Still in flight on the next run: nothing is sent again.
+  await scheduler.runDue();
+  assert.equal(sends, 1);
+  assert.equal((await store.get(approval.id)).cycles_paid, 0);
+
+  // The node reports success: now the cycle is paid and the schedule advances.
+  confirmResult = { ok: true, status: "payment_succeeded", payment_hash: "0xhash1" };
+  await scheduler.runDue();
+  const afterSuccess = await store.get(approval.id);
+  assert.equal(sends, 1);
+  assert.equal(afterSuccess.cycles_paid, 1);
+  assert.equal(afterSuccess.in_flight, undefined);
+  assert.equal(afterSuccess.next_due_at, "2026-01-02T00:00:00.000Z");
+
+  // A payment that fails after being sent does not advance the cycle.
+  current = new Date("2026-01-02T00:00:00.000Z");
+  executeResult = { ok: false, status: "payment_failed", failure: { code: "PAYMENT_FAILED" } };
+  await scheduler.runDue();
+  const afterFailure = await store.get(approval.id);
+  assert.equal(afterFailure.cycles_paid, 1);
+  assert.equal(afterFailure.consecutive_failures, 1);
+  assert.equal(afterFailure.in_flight, undefined);
+  assert.deepEqual(events.filter((type) => type.startsWith("cycle.")), [
+    "cycle.payment_pending",
+    "cycle.payment_pending",
+    "cycle.paid",
+    "cycle.retry_scheduled"
+  ]);
+});
+
+test("a scheduler restarted mid-payment asks the node instead of paying again", async () => {
+  const offer = recurringOffer({ interval: "daily", amount: "1000", cap_cycles: 5 });
+  const current = new Date("2026-01-01T00:00:00.000Z");
+  const store = new InMemoryRecurringApprovalStore();
+  const keys = [];
+  let sends = 0;
+  const flow = (behaviour) => ({
+    async preparePayment(_offer, _request, options) {
+      keys.push(options.idempotencyKey);
+      return { ok: true, status: "ready_to_send", invoice: { payment_hash: "0xcrash" } };
+    },
+    async executePrepared() {
+      sends += 1;
+      return behaviour.execute();
+    },
+    async confirmPayment(hash) {
+      return behaviour.confirm(hash);
+    }
+  });
+
+  // The process dies after the payment hash was recorded, during the send.
+  const crashing = new FiberRecurringPaymentScheduler({
+    paymentFlow: flow({
+      execute: () => {
+        throw new Error("process killed");
+      }
+    }),
+    store,
+    now: () => current
+  });
+  const approval = await crashing.approve(offer);
+  await assert.rejects(() => crashing.runDue(), /process killed/);
+  assert.equal((await store.get(approval.id)).in_flight.payment_hash, "0xcrash");
+
+  // Restart. The node says the payment went through: no second send.
+  const confirmed = [];
+  const restarted = new FiberRecurringPaymentScheduler({
+    paymentFlow: flow({
+      execute: () => assert.fail("must not send again"),
+      confirm: (hash) => {
+        confirmed.push(hash);
+        return { ok: true, status: "payment_succeeded", payment_hash: hash };
+      }
+    }),
+    store,
+    now: () => current
+  });
+  await restarted.runDue();
+  const settled = await store.get(approval.id);
+  assert.deepEqual(confirmed, ["0xcrash"]);
+  assert.equal(sends, 1);
+  assert.equal(settled.cycles_paid, 1);
+
+  // Had the node never seen it, the same invoice is requested and sent again.
+  const second = await restarted.approve(offer, { id: "approval_never_sent" });
+  await store.put({ ...second, in_flight: { cycle: 1, scheduled_for: second.next_due_at, payment_hash: "0xlost" } });
+  const retried = new FiberRecurringPaymentScheduler({
+    paymentFlow: flow({
+      execute: () => ({ ok: true, status: "payment_succeeded", payment_hash: "0xlost" }),
+      confirm: () => ({ ok: false, status: "payment_unknown" })
+    }),
+    store,
+    now: () => current
+  });
+  await retried.runDue();
+  assert.equal((await store.get("approval_never_sent")).cycles_paid, 1);
+  assert.equal(keys.at(-1), "approval_never_sent:1");
+});
+
+test("the scheduler asks for a new invoice after one expires, keeps month-end dates, and bounds its history", async () => {
+  const offer = recurringOffer({ interval: "monthly", amount: "1000", cap_cycles: 40 });
+  let current = new Date("2026-01-31T00:00:00.000Z");
+  const keys = [];
+  let outcome = { ok: false, status: "invoice_rejected", failure: { code: "INVOICE_EXPIRED" } };
+  const store = new InMemoryRecurringApprovalStore();
+  const scheduler = new FiberRecurringPaymentScheduler({
+    paymentFlow: {
+      async payOffer(_offer, _request, options) {
+        keys.push(options.idempotencyKey);
+        return outcome;
+      }
+    },
+    store,
+    retryDelayMs: 1000,
+    maxConsecutiveFailures: 100,
+    now: () => current
+  });
+  const approval = await scheduler.approve(offer, { id: "plan", startAt: current });
+
+  await scheduler.runDue();
+  current = new Date(current.getTime() + 1000);
+  outcome = { ok: true, status: "payment_succeeded", payment_hash: "0x1" };
+  await scheduler.runDue();
+  // The first key replayed an expired invoice; the second asks for a fresh one.
+  assert.deepEqual(keys, ["plan:1", "plan:1:1"]);
+  assert.equal((await store.get(approval.id)).next_due_at, "2026-02-28T00:00:00.000Z");
+
+  current = new Date("2026-02-28T00:00:00.000Z");
+  await scheduler.runDue();
+  // Anchored to the 31st, so March is the 31st again, not the 28th.
+  assert.equal((await store.get(approval.id)).next_due_at, "2026-03-31T00:00:00.000Z");
+  assert.equal(keys.at(-1), "plan:2");
+
+  for (let month = 3; month <= 30; month += 1) {
+    current = new Date((await store.get(approval.id)).next_due_at);
+    await scheduler.runDue();
+  }
+  const final = await store.get(approval.id);
+  assert.equal(final.cycles_paid, 30);
+  assert.equal(final.attempts.length, 20);
+  assert.equal(final.attempts.at(-1).cycle, 30);
+});
+
+test("a payment flow that cannot report status needs confirm: false to count sent as paid", async () => {
+  const offer = recurringOffer({ interval: "daily", amount: "1000", cap_cycles: 2 });
+  const current = new Date("2026-01-01T00:00:00.000Z");
+  const sendOnly = { payOffer: async () => ({ ok: true, status: "payment_sent", payment_hash: "0xsent" }) };
+
+  const strictStore = new InMemoryRecurringApprovalStore();
+  const strict = new FiberRecurringPaymentScheduler({ paymentFlow: sendOnly, store: strictStore, now: () => current });
+  const strictApproval = await strict.approve(offer);
+  await strict.runDue();
+
+  const legacyStore = new InMemoryRecurringApprovalStore();
+  const legacy = new FiberRecurringPaymentScheduler({
+    paymentFlow: sendOnly,
+    store: legacyStore,
+    confirm: false,
+    now: () => current
+  });
+  const legacyApproval = await legacy.approve(offer);
+  await legacy.runDue();
+
+  assert.equal((await strictStore.get(strictApproval.id)).cycles_paid, 0);
+  assert.equal((await legacyStore.get(legacyApproval.id)).cycles_paid, 1);
+});
+
+test("waits for a Fiber payment to settle and reports the outcome", async () => {
+  const statuses = ["Created", "Inflight", "Success"];
+  const slept = [];
+  const settles = await waitForFiberPayment(
+    async () => ({ status: statuses.shift(), fee: "0x1" }),
+    "0xhash",
+    { pollIntervalMs: 250, sleep: async (ms) => slept.push(ms) }
+  );
+
+  // A dropped connection while polling is retried; the deadline still applies.
+  let clock = 0;
+  let attempts = 0;
+  const neverSettles = await waitForFiberPayment(
+    async () => {
+      attempts += 1;
+      if (attempts === 1) throw Object.assign(new Error("fetch failed"), { retryable: true });
+      return { status: "Inflight" };
+    },
+    "0xhash",
+    { timeoutMs: 1000, pollIntervalMs: 400, now: () => clock, sleep: async (ms) => { clock += ms; } }
+  );
+  const failed = await waitForFiberPayment(async () => ({ status: "Failed", failed_error: "no route" }), "0xhash");
+
+  assert.deepEqual([settles.settled, settles.status], [true, "Success"]);
+  assert.deepEqual(slept, [250, 250]);
+  assert.deepEqual([neverSettles.settled, neverSettles.status, attempts], [false, "Inflight", 3]);
+  assert.deepEqual([failed.settled, failed.status], [true, "Failed"]);
+  // The node saying it has no such payment is an answer, not something to retry.
+  await assert.rejects(
+    () => waitForFiberPayment(async () => { throw Object.assign(new Error("payment not found"), { retryable: false }); }, "0xhash"),
+    /payment not found/
+  );
 });
 
 test("registers an encoded offer through the configured resolver", async () => {
@@ -331,8 +852,10 @@ test("sends invoice idempotency keys through the resolver client", async () => {
 
 test("passes an idempotency key through the payment-flow client", async () => {
   const invoiceOptions = [];
+  const checkOptions = [];
   const resolver = {
-    async checkPayment(_id, request) {
+    async checkPayment(_id, request, options) {
+      checkOptions.push(options);
       return request.invoice
         ? { ready: true, payable: true, route_check: { ok: true, payable: true } }
         : { ready: true, payable: true };
@@ -352,6 +875,11 @@ test("passes an idempotency key through the payment-flow client", async () => {
 
   assert.equal(result.status, "ready_to_send");
   assert.deepEqual(invoiceOptions, [{ idempotencyKey: "wallet-attempt-42" }]);
+  // Both readiness checks carry the key so the resolver can recognise a retry.
+  assert.deepEqual(checkOptions, [
+    { idempotencyKey: "wallet-attempt-42" },
+    { idempotencyKey: "wallet-attempt-42" }
+  ]);
 });
 
 test("fetches resolver diagnostics", async () => {
@@ -672,6 +1200,92 @@ test("FiberRpcClient sends JSON-RPC requests with auth", async () => {
   assert.equal(JSON.parse(calls[0].init.body).method, "node_info");
 });
 
+test("FiberRpcClient classifies failures so callers know whether to retry", async () => {
+  const failureOf = async (fetchImpl, extra = {}) => {
+    const rpc = new FiberRpcClient({ url: "http://fiber.test", fetchImpl, ...extra });
+    try {
+      await rpc.call("new_invoice", [{}]);
+    } catch (error) {
+      return error;
+    }
+    assert.fail("expected the RPC call to throw");
+  };
+  const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
+
+  const unreachable = await failureOf(async () => {
+    throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+  });
+  const rejected = await failureOf(async () =>
+    json({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "Invalid params" } })
+  );
+  const unauthorized = await failureOf(async () => new Response("Unauthorized", { status: 401 }));
+  const badGateway = await failureOf(async () => new Response("<html>502</html>", { status: 502 }));
+  const loginPage = await failureOf(async () => new Response("<html>Sign in</html>", { status: 200 }));
+  const noResult = await failureOf(async () => json({ jsonrpc: "2.0", id: 1 }));
+  // A fetch that never settles and ignores the abort signal must still time out.
+  const hung = await failureOf(() => new Promise(() => {}), { timeoutMs: 20 });
+
+  assert.deepEqual(
+    [unreachable.kind, unreachable.code, unreachable.retryable, unreachable.details.cause_code],
+    ["transport", "FIBER_RPC_UNREACHABLE", true, "ECONNREFUSED"]
+  );
+  assert.deepEqual([rejected.kind, rejected.code, rejected.retryable], ["rpc", -32602, false]);
+  assert.equal(rejected.details.error.message, "Invalid params");
+  assert.equal(rejected.details.method, "new_invoice");
+  assert.deepEqual(
+    [unauthorized.kind, unauthorized.http_status, unauthorized.retryable],
+    ["http", 401, false]
+  );
+  assert.deepEqual([badGateway.kind, badGateway.http_status, badGateway.retryable], ["http", 502, true]);
+  assert.deepEqual([loginPage.kind, loginPage.retryable], ["invalid_response", false]);
+  assert.equal(noResult.kind, "invalid_response");
+  assert.deepEqual([hung.kind, hung.code, hung.retryable], ["timeout", "FIBER_RPC_TIMEOUT", true]);
+  assert.match(hung.message, /timed out after 20ms/);
+});
+
+test("FiberRpcClient accepts a null JSON-RPC result", async () => {
+  const rpc = new FiberRpcClient({
+    url: "http://fiber.test",
+    fetchImpl: async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: null }), { status: 200 })
+  });
+
+  assert.equal(await rpc.call("connect_peer", [{}]), null);
+});
+
+test("FiberOffersClient reports an unresponsive or broken resolver as retryable", async () => {
+  const offerId = "0x" + "1".repeat(64);
+  const failureOf = async (options) => {
+    try {
+      await new FiberOffersClient({ resolverUrl: "http://resolver.test", ...options }).getOffer(offerId);
+    } catch (error) {
+      return error;
+    }
+    assert.fail("expected the resolver request to throw");
+  };
+
+  const hung = await failureOf({ timeoutMs: 20, fetchImpl: () => new Promise(() => {}) });
+  const unreachable = await failureOf({
+    fetchImpl: async () => {
+      throw new TypeError("fetch failed");
+    }
+  });
+  const proxyPage = await failureOf({ fetchImpl: async () => new Response("<html>502</html>", { status: 502 }) });
+  const rejected = await failureOf({
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          error: { code: "FIBER_INVOICE_REJECTED", message: "rejected", details: { retryable: false } }
+        }),
+        { status: 502 }
+      )
+  });
+
+  assert.deepEqual([hung.code, hung.retryable], ["RESOLVER_TIMEOUT", true]);
+  assert.deepEqual([unreachable.code, unreachable.retryable], ["RESOLVER_UNREACHABLE", true]);
+  assert.deepEqual([proxyPage.code, proxyPage.status, proxyPage.retryable], ["RESOLVER_INVALID_RESPONSE", 502, true]);
+  assert.deepEqual([rejected.code, rejected.status, rejected.retryable], ["FIBER_INVOICE_REJECTED", 502, false]);
+});
+
 test("FiberPaymentClient checks payable route with dry-run send_payment", async () => {
   const calls = [];
   const client = new FiberPaymentClient({
@@ -892,13 +1506,27 @@ test("FiberPaymentFlowClient requires explicit execute before sending payment", 
     amount: "1200",
     asset: { asset_type: "ckb", symbol: "CKB" }
   });
-  const sent = await flow.payOffer(
+  // This resolver stub cannot return the signed offer, so there is nothing to
+  // verify the invoice against: executing is refused unless that is overridden.
+  const unverified = await flow.payOffer(
     "0x" + "a".repeat(64),
     {
       amount: "1200",
       asset: { asset_type: "ckb", symbol: "CKB" }
     },
     { execute: true }
+  );
+  assert.equal(unverified.status, "invoice_unverified");
+  assert.equal(unverified.failure.code, "INVOICE_NOT_VERIFIED");
+  assert.equal(sendCount, 0);
+
+  const sent = await flow.payOffer(
+    "0x" + "a".repeat(64),
+    {
+      amount: "1200",
+      asset: { asset_type: "ckb", symbol: "CKB" }
+    },
+    { execute: true, skipInvoiceVerification: true }
   );
 
   assert.equal(preparedOnly.ok, true);

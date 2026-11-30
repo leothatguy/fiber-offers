@@ -16,9 +16,11 @@ import {
   verifyOfferRevocation
 } from "../../../packages/protocol/src/index.js";
 import { createInvoiceAdapter } from "./invoice-adapter.js";
+import { classifyInvoiceFailure } from "./invoice-errors.js";
 import { PostgresOfferStore } from "./postgres-store.js";
 import { renderOfferQrSvg } from "./qr.js";
 import { RedisRateLimiter } from "./redis-rate-limiter.js";
+import { consumingResolutions, resolutionUnderCheck } from "./resolution-rules.js";
 import { InMemoryOfferStore, JsonOfferStore, normalizeUsername } from "./store.js";
 import { deliverWebhookEvent } from "./webhook-delivery.js";
 
@@ -267,6 +269,7 @@ async function handleRequest(request, response, context) {
     }
 
     const ownership = await verifyOfferNodeOwnership(offer, context);
+    await assertOfferAssetsSupported(offer, context);
 
     const entry = await context.store.upsertOffer(offer, encodedOffer, {
       username: body.username,
@@ -548,7 +551,8 @@ async function handleRequest(request, response, context) {
     if (request.method === "POST" && action === "check") {
       await enforceRateLimit(request, context, "offer-check");
       const body = await readJsonBody(request);
-      const result = await checkOfferReadiness(entry, body, context, requestOrigin(request));
+      const idempotencyKey = invoiceRequestIdempotencyKey(request, body);
+      const result = await checkOfferReadiness(entry, body, context, requestOrigin(request), { idempotencyKey });
       sendJson(response, 200, result);
       return;
     }
@@ -578,7 +582,7 @@ async function createDemoOffer(body, origin, context) {
       public_key: keys.publicKeyPem,
       resolver_url: body.resolver_url ?? origin,
       description: body.description ?? "Demo merchant offer",
-      network: body.network ?? "testnet",
+      network: body.network ?? nodeIdentity?.network ?? "testnet",
       assets,
       amount_min: pricing.amount_min,
       amount_max: pricing.amount_max,
@@ -595,6 +599,7 @@ async function createDemoOffer(body, origin, context) {
   );
   const encodedOffer = encodeOffer(offer);
   const ownership = await verifyOfferNodeOwnership(offer, context);
+  await assertOfferAssetsSupported(offer, context);
   const entry = await context.store.upsertOffer(offer, encodedOffer, { username, ownership });
 
   return {
@@ -670,20 +675,29 @@ async function resolveInvoice(entry, body, context, origin, options = {}) {
         offer: entry.offer,
         amount: request.amount,
         asset: request.asset,
+        resolutionId: reservation.record.id,
         request: body
       });
     } catch (error) {
       await context.store.abandonInvoiceReservation(entry.offer.offer_id, reservation.record.id).catch(() => {});
+      const failure = classifyInvoiceFailure(error);
       logResolution(context.logger, {
         outcome: "failed",
         offer_id: entry.offer.offer_id,
         amount: request.amount,
         asset: request.asset,
-        code: error.code ?? "FIBER_RPC_UNAVAILABLE",
+        code: failure.cause_code ?? failure.code,
+        error_code: failure.code,
+        error_kind: error.kind,
+        error_message: error.message,
+        retryable: failure.retryable,
         duration_ms: Date.now() - startedAt
       });
-      throw httpError(503, "RECIPIENT_UNAVAILABLE", "recipient temporarily unavailable, try again", {
-        cause_code: error.code ?? "FIBER_RPC_UNAVAILABLE"
+      if (failure.unclassified) context.logger.error?.(error);
+      throw httpError(failure.status, failure.code, failure.message, {
+        ...(failure.details ?? {}),
+        retryable: failure.retryable,
+        ...(failure.cause_code !== undefined ? { cause_code: failure.cause_code } : {})
       });
     }
 
@@ -934,7 +948,7 @@ async function syncOfferResolutions(context, offerId, origin, options = {}) {
   };
 }
 
-async function checkOfferReadiness(entry, body, context, origin) {
+async function checkOfferReadiness(entry, body, context, origin, options = {}) {
   const checks = [];
   const verification = safeVerifyOffer(entry.offer);
 
@@ -955,6 +969,8 @@ async function checkOfferReadiness(entry, body, context, origin) {
     try {
       request = validateResolutionRequest(entry.offer, body);
       checks.push(passCheck("request", "Amount and asset are accepted by this offer"));
+      const assetIssue = await assetSupportIssue(request.asset, context);
+      if (assetIssue) checks.push(failCheck("asset_source", assetIssue.message, assetIssue.code));
     } catch (error) {
       checks.push(failCheck("request", error.message, error.code ?? "INVALID_REQUEST"));
     }
@@ -963,15 +979,66 @@ async function checkOfferReadiness(entry, body, context, origin) {
   }
 
   const priorResolutions = await context.store.getResolutions(entry.offer.offer_id);
-  if (entry.offer.single_use && priorResolutions.length > 0) {
+  const suppliedInvoice = invoiceFromReadinessBody(body);
+  // The check may be about an invoice this offer already issued (the post-invoice
+  // check) or an idempotent retry of an earlier request. Neither is a new use of
+  // the offer, so that resolution must not be counted against itself.
+  const underCheck = resolutionUnderCheck(priorResolutions, {
+    invoice: suppliedInvoice,
+    idempotencyKey: options.idempotencyKey
+  });
+  const current = underCheck?.resolution;
+
+  if (suppliedInvoice) {
+    checks.push(
+      underCheck?.matched_by === "invoice"
+        ? passCheck("invoice_match", "Invoice was issued by this resolver for this offer")
+        : warnCheck(
+            "invoice_match",
+            "Invoice was not issued by this resolver for this offer",
+            "INVOICE_NOT_ISSUED_FOR_OFFER"
+          )
+    );
+  }
+
+  let replayAllowed = Boolean(current);
+  if (underCheck?.matched_by === "idempotency_key" && request) {
+    const fingerprint = invoiceRequestFingerprint({
+      ...request,
+      recurrence_cycle: body?.recurrence_cycle,
+      scheduled_for: body?.scheduled_for,
+      approval_id: body?.approval_id
+    });
+    if (current.idempotency_fingerprint !== fingerprint) {
+      replayAllowed = false;
+      checks.push(
+        failCheck(
+          "idempotency",
+          "Idempotency key was already used for a different invoice request",
+          "IDEMPOTENCY_KEY_REUSED"
+        )
+      );
+    } else {
+      checks.push(passCheck("idempotency", "Request replays an invoice this offer already issued"));
+    }
+  }
+
+  const otherUses = consumingResolutions(priorResolutions, { excludeId: replayAllowed ? current.id : undefined });
+  if (entry.offer.single_use && otherUses.length > 0) {
     checks.push(failCheck("single_use", "Single-use offer has already produced an invoice", "OFFER_ALREADY_USED"));
+  } else if (entry.offer.single_use && replayAllowed) {
+    checks.push(passCheck("single_use", "This is the invoice issued for this single-use offer"));
   } else {
     checks.push(passCheck("single_use", "Offer can produce another invoice"));
   }
 
   if (entry.offer.recurrence) {
     try {
-      if (!invoiceFromReadinessBody(body)) validateRecurrenceCycle(entry.offer, body, priorResolutions);
+      if (replayAllowed && current.recurrence) {
+        assertReplayedRecurrenceCycle(current, body);
+      } else if (!suppliedInvoice) {
+        validateRecurrenceCycle(entry.offer, body, priorResolutions);
+      }
       checks.push(passCheck("recurrence", "Recurring cycle is within the approved caps"));
     } catch (error) {
       checks.push(failCheck("recurrence", error.message, error.code ?? "RECURRENCE_BLOCKED"));
@@ -1786,12 +1853,14 @@ function createTopologyClientFromEnv(env, fetchImpl) {
       url: merchantUrl,
       username: env.MERCHANT_FIBER_RPC_USERNAME ?? env.FIBER_RPC_USERNAME,
       password: env.MERCHANT_FIBER_RPC_PASSWORD ?? env.FIBER_RPC_PASSWORD,
+      timeoutMs: env.FIBER_RPC_TIMEOUT_MS,
       fetchImpl
     },
     payer: {
       url: payerUrl,
       username: env.PAYER_FIBER_RPC_USERNAME ?? env.FIBER_RPC_USERNAME,
       password: env.PAYER_FIBER_RPC_PASSWORD ?? env.FIBER_RPC_PASSWORD,
+      timeoutMs: env.FIBER_RPC_TIMEOUT_MS,
       fetchImpl
     }
   });
@@ -1960,13 +2029,67 @@ async function verifyOfferNodeOwnership(offer, context) {
       configured_node_id: identity.node_id
     });
   }
+  // The node's network is known when it was configured or the node follows a
+  // public chain. An offer signed for another network could never be paid here:
+  // the node would refuse to mint an invoice in that network's currency.
+  if (identity.network && identity.network !== offer.network) {
+    throw httpError(422, "OFFER_NETWORK_MISMATCH", "offer network does not match the resolver's Fiber node", {
+      offer_network: offer.network,
+      node_network: identity.network,
+      node_network_source: identity.network_source
+    });
+  }
   return {
     status: "verified",
     method: "resolver-node-info",
     node_id: identity.node_id,
     source: identity.source,
+    ...(identity.network ? { network: identity.network, network_source: identity.network_source } : {}),
     verified_at: new Date().toISOString()
   };
+}
+
+// An offer that lists a token the resolver cannot mint invoices for would
+// advertise a payment option that always fails, so it is refused at
+// registration rather than at the payer's first attempt.
+async function assertOfferAssetsSupported(offer, context) {
+  const unsupported = await unsupportedOfferAssets(offer.assets, context);
+  if (unsupported.length > 0) {
+    throw httpError(
+      422,
+      "ASSET_SCRIPT_NOT_CONFIGURED",
+      "this resolver has no type script configured for one or more of the offer's assets",
+      { assets: unsupported, retryable: false }
+    );
+  }
+}
+
+async function assetSupportIssue(asset, context) {
+  try {
+    const unsupported = await unsupportedOfferAssets([asset], context);
+    if (unsupported.length === 0) return undefined;
+    return {
+      code: "ASSET_SCRIPT_NOT_CONFIGURED",
+      message: "This resolver has no type script configured for the requested asset"
+    };
+  } catch (error) {
+    return { code: error.code ?? "RECIPIENT_UNAVAILABLE", message: error.message };
+  }
+}
+
+async function unsupportedOfferAssets(assets, context) {
+  if (typeof context.invoiceAdapter.unsupportedAssets !== "function") return [];
+  try {
+    return await context.invoiceAdapter.unsupportedAssets(assets);
+  } catch (error) {
+    // The registry may need the node to answer; report its failure the same way
+    // an invoice request would.
+    const failure = classifyInvoiceFailure(error);
+    throw httpError(failure.status, failure.code, failure.message, {
+      retryable: failure.retryable,
+      ...(failure.cause_code !== undefined ? { cause_code: failure.cause_code } : {})
+    });
+  }
 }
 
 function assertOfferActive(entry) {
@@ -2014,6 +2137,18 @@ function validateRecurrenceCycle(offer, body, priorResolutions) {
     scheduled_for: body?.scheduled_for,
     approval_id: body?.approval_id
   };
+}
+
+// A replayed recurring request must name the cycle its resolution was issued for.
+function assertReplayedRecurrenceCycle(resolution, body) {
+  if (body?.recurrence_cycle === undefined) return;
+  if (Number(body.recurrence_cycle) !== resolution.recurrence.cycle) {
+    throw httpError(
+      409,
+      "INVALID_RECURRENCE_CYCLE",
+      `this invoice was issued for recurrence cycle ${resolution.recurrence.cycle}`
+    );
+  }
 }
 
 async function recurrenceStatus(entry, store) {
@@ -2185,11 +2320,14 @@ function sendError(response, error, logger) {
 
   if (status >= 500) logger.error(error);
 
+  // Details of an unexpected server error stay out of the response. Errors the
+  // resolver raised on purpose (expose) keep theirs, so a payer can read
+  // `retryable` on a 502/503.
   sendJson(response, status, {
     error: {
       code,
       message,
-      details: status >= 500 ? undefined : error.details
+      details: status >= 500 && !error.expose ? undefined : error.details
     }
   });
 }

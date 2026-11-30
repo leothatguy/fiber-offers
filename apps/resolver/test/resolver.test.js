@@ -8,6 +8,7 @@ import { createServer, InMemoryOfferStore, JsonOfferStore } from "../src/server.
 import { FiberRpcInvoiceAdapter, MockInvoiceAdapter } from "../src/invoice-adapter.js";
 import { deliverWebhookEvent, signWebhookPayload } from "../src/webhook-delivery.js";
 import {
+  ckbScriptHash,
   createOfferRevocation,
   createSignedOffer,
   encodeOffer,
@@ -101,19 +102,34 @@ test("creates fixed pricing from one amount and rejects non-exact invoice reques
   });
 });
 
-test("selects a supported UDT from a multi-asset offer and mints the matching Fiber invoice", async () => {
+test("mints token invoices with the token's type script and refuses unconfigured tokens", async () => {
   const nodeId = "02" + "f".repeat(64);
-  const typeScriptHash = "0x" + "1".repeat(64);
+  // One token configured by the operator, one listed by the node itself.
+  const usdiScript = { code_hash: "0x" + "aa".repeat(32), hash_type: "type", args: "0x" + "01".repeat(32) };
+  const rusdScript = { code_hash: "0x" + "bb".repeat(32), hash_type: "data1", args: "0x" + "02".repeat(20) };
+  const usdi = { asset_type: "udt", symbol: "USDI", type_script_hash: ckbScriptHash(usdiScript) };
+  const rusd = { asset_type: "udt", symbol: "RUSD", type_script_hash: ckbScriptHash(rusdScript) };
+  const unknown = { asset_type: "udt", symbol: "NOPE", type_script_hash: "0x" + "1".repeat(64) };
   const calls = [];
   const invoiceAdapter = new FiberRpcInvoiceAdapter({
+    udtScripts: [{ name: "USDI", ...usdiScript }],
     client: {
       async call(method, params) {
         calls.push({ method, params });
-        if (method === "node_info") return { pubkey: nodeId };
+        if (method === "node_info") {
+          return {
+            pubkey: nodeId,
+            udt_cfg_infos: [
+              { name: "RUSD", script: rusdScript },
+              // A whitelist pattern covers many tokens and cannot be hashed.
+              { name: "ANY", script: { ...rusdScript, args: "0x.*" } }
+            ]
+          };
+        }
         if (method === "new_invoice") {
           return {
-            invoice_address: "fibt1udtinvoice",
-            invoice: { data: { payment_hash: "0x" + "2".repeat(64) } }
+            invoice_address: `fibt1invoice${calls.length}`,
+            invoice: { data: { payment_hash: "0x" + String(calls.length).padStart(64, "0") } }
           };
         }
         throw new Error(`unexpected Fiber method: ${method}`);
@@ -125,20 +141,148 @@ test("selects a supported UDT from a multi-asset offer and mints the matching Fi
     async (baseUrl) => {
       const created = await postJson(`${baseUrl}/demo/offers`, {
         amount: "1000",
-        assets: [
-          { asset_type: "ckb", symbol: "CKB" },
-          { asset_type: "udt", symbol: "USDI", type_script_hash: typeScriptHash }
-        ]
+        assets: [{ asset_type: "ckb", symbol: "CKB" }, usdi, rusd]
       });
-      const invoice = await postJson(`${baseUrl}/offers/${created.body.offer_id}/invoice`, {
-        amount: "1000",
-        asset: { asset_type: "udt", symbol: "USDI", type_script_hash: typeScriptHash }
-      });
+      const invoiceUrl = `${baseUrl}/offers/${created.body.offer_id}/invoice`;
+      const usdiInvoice = await postJson(invoiceUrl, { amount: "1000", asset: usdi });
+      const rusdInvoice = await postJson(invoiceUrl, { amount: "1000", asset: rusd });
+      const ckbInvoice = await postJson(invoiceUrl, { amount: "1000", asset: { asset_type: "ckb", symbol: "CKB" } });
+      const minted = calls.filter((call) => call.method === "new_invoice").map((call) => call.params[0]);
 
       assert.equal(created.status, 201);
+      assert.deepEqual([usdiInvoice.status, rusdInvoice.status, ckbInvoice.status], [201, 201, 201]);
+      // Every asset uses the network currency; a token is named by its script.
+      assert.deepEqual(minted.map((params) => params.currency), ["Fibt", "Fibt", "Fibt"]);
+      assert.deepEqual(minted[0].udt_type_script, usdiScript);
+      assert.deepEqual(minted[1].udt_type_script, rusdScript);
+      assert.equal("udt_type_script" in minted[2], false);
+
+      // An offer listing a token the resolver cannot mint is refused up front.
+      const refused = await postJson(`${baseUrl}/demo/offers`, {
+        amount: "1000",
+        assets: [{ asset_type: "ckb", symbol: "CKB" }, unknown]
+      });
+      assert.equal(refused.status, 422);
+      assert.equal(refused.body.error.code, "ASSET_SCRIPT_NOT_CONFIGURED");
+      assert.deepEqual(refused.body.error.details.assets, [unknown]);
+
+      // If the operator later removes a token, payers are told before and at
+      // invoice time, and told that retrying will not help.
+      invoiceAdapter.udtScripts.clear();
+      const readiness = await postJson(`${baseUrl}/offers/${created.body.offer_id}/check`, {
+        amount: "1000",
+        asset: usdi
+      });
+      const removed = await postJson(invoiceUrl, { amount: "1000", asset: usdi });
+      assert.equal(readiness.body.ready, false);
+      assert.equal(
+        readiness.body.checks.find((check) => check.id === "asset_source").code,
+        "ASSET_SCRIPT_NOT_CONFIGURED"
+      );
+      assert.equal(removed.status, 422);
+      assert.equal(removed.body.error.code, "ASSET_SCRIPT_NOT_CONFIGURED");
+      assert.equal(removed.body.error.details.retryable, false);
+      assert.equal(calls.filter((call) => call.method === "new_invoice").length, 3);
+    },
+    { invoiceAdapter }
+  );
+});
+
+test("live invoices carry an expiry and read as expired once it has passed", async () => {
+  const nodeId = "02" + "8".repeat(64);
+  const requests = [];
+  let clock = () => Date.now();
+  const invoiceAdapter = new FiberRpcInvoiceAdapter({
+    invoiceTtlSeconds: 60,
+    now: () => clock(),
+    client: {
+      async call(method, params) {
+        if (method === "node_info") return { pubkey: nodeId };
+        requests.push(params[0]);
+        return {
+          invoice_address: `fibt1expiring${requests.length}`,
+          invoice: { data: { payment_hash: "0x" + String(requests.length).padStart(64, "0") } }
+        };
+      }
+    }
+  });
+
+  await withServer(
+    async (baseUrl) => {
+      const created = await postJson(`${baseUrl}/demo/offers`, { amount: "1000" });
+      const invoiceUrl = `${baseUrl}/offers/${created.body.offer_id}/invoice`;
+      const request = { amount: "1000", asset: { asset_type: "ckb", symbol: "CKB" } };
+
+      const fresh = await postJson(invoiceUrl, request);
+      // Issue a second invoice as if an hour ago, so its minute has run out.
+      clock = () => Date.now() - 3600_000;
+      const stale = await postJson(invoiceUrl, request);
+      const resolutionUrl = (invoice) => `${baseUrl}/offers/${created.body.offer_id}/resolutions/${invoice.body.resolution_id}`;
+      const freshRead = await getJson(resolutionUrl(fresh));
+      const staleRead = await getJson(resolutionUrl(stale));
+
+      assert.deepEqual(requests.map((params) => params.expiry), ["0x3c", "0x3c"]);
+      assert.ok(Date.parse(fresh.body.expires_at) > Date.now());
+      assert.ok(Date.parse(fresh.body.expires_at) <= Date.now() + 60_000);
+      assert.equal(freshRead.body.status, "invoice_created");
+      assert.ok(Date.parse(stale.body.expires_at) < Date.now());
+      assert.equal(staleRead.body.status, "invoice_expired");
+      assert.equal(staleRead.body.expired_at, stale.body.expires_at);
+    },
+    { invoiceAdapter }
+  );
+});
+
+test("mints invoices in the currency of the node's network and refuses offers for another", async () => {
+  const nodeId = "02" + "9".repeat(64);
+  const mainnetGenesis = "0x92b197aa1fba0f63633922c61c92375c9c074a93e85963554f5499fe1450d0e5";
+  const calls = [];
+  const invoiceAdapter = new FiberRpcInvoiceAdapter({
+    client: {
+      async call(method, params) {
+        calls.push({ method, params });
+        if (method === "node_info") return { pubkey: nodeId, chain_hash: mainnetGenesis };
+        if (method === "new_invoice") {
+          return { invoice_address: "fibb1mainnetinvoice", invoice: { data: { payment_hash: "0x" + "4".repeat(64) } } };
+        }
+        throw new Error(`unexpected Fiber method: ${method}`);
+      }
+    }
+  });
+
+  await withServer(
+    async (baseUrl) => {
+      // A demo offer takes the node's network when none is given.
+      const created = await postJson(`${baseUrl}/demo/offers`, { amount: "1000" });
+      const invoice = await postJson(`${baseUrl}/offers/${created.body.offer_id}/invoice`, {
+        amount: "1000",
+        asset: { asset_type: "ckb", symbol: "CKB" }
+      });
+
+      const keys = generateOfferKeyPair();
+      const testnetOffer = createSignedOffer(
+        {
+          node_id: nodeId,
+          network: "testnet",
+          public_key: keys.publicKeyPem,
+          resolver_url: baseUrl,
+          assets: [{ asset_type: "ckb", symbol: "CKB" }]
+        },
+        keys.privateKeyPem
+      );
+      const rejected = await postJson(`${baseUrl}/offers`, { encoded_offer: encodeOffer(testnetOffer) });
+
+      assert.equal(created.body.offer.network, "mainnet");
+      assert.equal(created.body.ownership.network, "mainnet");
       assert.equal(invoice.status, 201);
-      assert.equal(invoice.body.invoice, "fibt1udtinvoice");
-      assert.equal(calls.find((call) => call.method === "new_invoice").params[0].currency, typeScriptHash);
+      assert.equal(calls.find((call) => call.method === "new_invoice").params[0].currency, "Fibb");
+      assert.equal(rejected.status, 422);
+      assert.equal(rejected.body.error.code, "OFFER_NETWORK_MISMATCH");
+      assert.deepEqual(rejected.body.error.details, {
+        offer_network: "testnet",
+        node_network: "mainnet",
+        node_network_source: "chain_hash"
+      });
     },
     { invoiceAdapter }
   );
@@ -202,6 +346,83 @@ test("serializes concurrent single-use invoice requests", async () => {
     assert.equal(rejections.length, 1);
     assert.equal(rejections[0].body.error.code, "OFFER_ALREADY_USED");
     assert.equal(resolutions.body.resolutions.length, 1);
+  });
+});
+
+test("post-invoice readiness check does not count the checked invoice against a single-use offer", async () => {
+  await withServer(async (baseUrl) => {
+    const created = await postJson(`${baseUrl}/demo/offers`, { single_use: true, amount: "1000" });
+    const offerId = created.body.offer_id;
+    const request = { amount: "1000", asset: { asset_type: "ckb", symbol: "CKB" } };
+
+    const before = await postJson(`${baseUrl}/offers/${offerId}/check`, request);
+    const invoice = await postJson(`${baseUrl}/offers/${offerId}/invoice`, request);
+    const sameInvoice = await postJson(`${baseUrl}/offers/${offerId}/check`, {
+      ...request,
+      invoice: invoice.body.invoice
+    });
+    const newRequest = await postJson(`${baseUrl}/offers/${offerId}/check`, request);
+    const foreignInvoice = await postJson(`${baseUrl}/offers/${offerId}/check`, {
+      ...request,
+      invoice: "fibt1issuedelsewhere"
+    });
+    const checkOf = (result, id) => result.body.checks.find((check) => check.id === id);
+
+    assert.equal(before.body.ready, true);
+    assert.equal(invoice.status, 201);
+    assert.equal(sameInvoice.body.ready, true);
+    assert.equal(checkOf(sameInvoice, "single_use").status, "pass");
+    assert.equal(checkOf(sameInvoice, "invoice_match").status, "pass");
+    assert.equal(newRequest.body.ready, false);
+    assert.equal(checkOf(newRequest, "single_use").code, "OFFER_ALREADY_USED");
+    assert.equal(foreignInvoice.body.ready, false);
+    assert.equal(checkOf(foreignInvoice, "single_use").code, "OFFER_ALREADY_USED");
+    assert.equal(checkOf(foreignInvoice, "invoice_match").code, "INVOICE_NOT_ISSUED_FOR_OFFER");
+  });
+});
+
+test("readiness treats an idempotent retry as a replay instead of a new use", async () => {
+  await withServer(async (baseUrl) => {
+    const asset = { asset_type: "ckb", symbol: "CKB" };
+    const checkOf = (result, id) => result.body.checks.find((check) => check.id === id);
+
+    const single = await postJson(`${baseUrl}/demo/offers`, {
+      single_use: true,
+      amount_min: "1000",
+      amount_max: "3000"
+    });
+    const singleUrl = `${baseUrl}/offers/${single.body.offer_id}`;
+    const orderKey = { "idempotency-key": "order-1" };
+    await postJson(`${singleUrl}/invoice`, { amount: "1500", asset }, orderKey);
+    const singleRetry = await postJson(`${singleUrl}/check`, { amount: "1500", asset }, orderKey);
+    const singleNoKey = await postJson(`${singleUrl}/check`, { amount: "1500", asset });
+    const singleOtherRequest = await postJson(`${singleUrl}/check`, { amount: "1600", asset }, orderKey);
+
+    assert.equal(singleRetry.body.ready, true);
+    assert.equal(checkOf(singleRetry, "idempotency").status, "pass");
+    assert.equal(singleNoKey.body.ready, false);
+    assert.equal(checkOf(singleNoKey, "single_use").code, "OFFER_ALREADY_USED");
+    assert.equal(singleOtherRequest.body.ready, false);
+    assert.equal(checkOf(singleOtherRequest, "idempotency").code, "IDEMPOTENCY_KEY_REUSED");
+    assert.equal(checkOf(singleOtherRequest, "single_use").code, "OFFER_ALREADY_USED");
+
+    const recurring = await postJson(`${baseUrl}/demo/offers`, {
+      amount: "1000",
+      recurrence: { interval: "daily", amount: "1000", cap_cycles: 3 }
+    });
+    const recurringUrl = `${baseUrl}/offers/${recurring.body.offer_id}`;
+    const cycleKey = { "idempotency-key": "approval-1:1" };
+    const cycleOne = { amount: "1000", asset, recurrence_cycle: 1, approval_id: "approval-1" };
+    await postJson(`${recurringUrl}/invoice`, cycleOne, cycleKey);
+    const cycleRetry = await postJson(`${recurringUrl}/check`, cycleOne, cycleKey);
+    const cycleNoKey = await postJson(`${recurringUrl}/check`, cycleOne);
+    const nextCycle = await postJson(`${recurringUrl}/check`, { ...cycleOne, recurrence_cycle: 2 });
+
+    assert.equal(cycleRetry.body.ready, true);
+    assert.equal(checkOf(cycleRetry, "recurrence").status, "pass");
+    assert.equal(cycleNoKey.body.ready, false);
+    assert.equal(checkOf(cycleNoKey, "recurrence").code, "INVALID_RECURRENCE_CYCLE");
+    assert.equal(nextCycle.body.ready, true);
   });
 });
 
@@ -1191,6 +1412,101 @@ test("returns a stable unavailable-recipient error when invoice RPC fails", asyn
   }, { invoiceAdapter });
 });
 
+test("tells payers whether an invoice failure is worth retrying", async () => {
+  const nodeId = "02" + "a".repeat(64);
+  let newInvoice;
+  const invoiceAdapter = new FiberRpcInvoiceAdapter({
+    url: "http://fiber.test",
+    timeoutMs: 1000,
+    fetchImpl: async (_url, init) => {
+      const { method } = JSON.parse(init.body);
+      return method === "node_info" ? rpcResult({ pubkey: nodeId }) : newInvoice();
+    }
+  });
+
+  await withServer(async (baseUrl) => {
+    const created = await postJson(`${baseUrl}/demo/offers`, { amount: "1000" });
+    const invoiceUrl = `${baseUrl}/offers/${created.body.offer_id}/invoice`;
+    const request = { amount: "1000", asset: { asset_type: "ckb", symbol: "CKB" } };
+
+    newInvoice = async () => {
+      throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+    };
+    const unreachable = await postJson(invoiceUrl, request);
+
+    newInvoice = async () => rpcFailure(-32602, "Invalid params: unknown currency");
+    const rejected = await postJson(invoiceUrl, request);
+
+    newInvoice = async () => new Response("Unauthorized", { status: 401 });
+    const unauthorized = await postJson(invoiceUrl, request);
+
+    newInvoice = async () => new Response("<html>Bad Gateway</html>", { status: 502 });
+    const proxyDown = await postJson(invoiceUrl, request);
+
+    newInvoice = async () => rpcResult({ unexpected: "shape" });
+    const unusable = await postJson(invoiceUrl, request);
+
+    const resolutions = await getJson(`${baseUrl}/offers/${created.body.offer_id}/resolutions`);
+
+    assert.equal(unreachable.status, 503);
+    assert.equal(unreachable.body.error.code, "RECIPIENT_UNAVAILABLE");
+    assert.equal(unreachable.body.error.details.retryable, true);
+    assert.equal(unreachable.body.error.details.cause_code, "FIBER_RPC_UNREACHABLE");
+
+    assert.equal(rejected.status, 502);
+    assert.equal(rejected.body.error.code, "FIBER_INVOICE_REJECTED");
+    assert.equal(rejected.body.error.details.retryable, false);
+    assert.equal(rejected.body.error.details.cause_code, -32602);
+    // The node's own message stays in the server log, not the public response.
+    assert.doesNotMatch(JSON.stringify(rejected.body), /unknown currency/);
+
+    assert.equal(unauthorized.status, 502);
+    assert.equal(unauthorized.body.error.code, "FIBER_RPC_UNAUTHORIZED");
+    assert.equal(unauthorized.body.error.details.retryable, false);
+
+    assert.equal(proxyDown.status, 503);
+    assert.equal(proxyDown.body.error.code, "RECIPIENT_UNAVAILABLE");
+    assert.equal(proxyDown.body.error.details.retryable, true);
+
+    assert.equal(unusable.status, 502);
+    assert.equal(unusable.body.error.code, "FIBER_RPC_INVALID_RESPONSE");
+    assert.equal(unusable.body.error.details.retryable, false);
+
+    assert.equal(resolutions.body.resolutions.length, 0);
+  }, { invoiceAdapter });
+});
+
+test("a hung Fiber node times out instead of holding the offer's invoice lock", async () => {
+  const nodeId = "02" + "b".repeat(64);
+  let hang = true;
+  const invoiceAdapter = new FiberRpcInvoiceAdapter({
+    url: "http://fiber.test",
+    timeoutMs: 40,
+    fetchImpl: async (_url, init) => {
+      const { method } = JSON.parse(init.body);
+      if (method === "node_info") return rpcResult({ pubkey: nodeId });
+      if (hang) return new Promise(() => {});
+      return rpcResult({ invoice_address: "fibt1afterhang", invoice: { data: { payment_hash: "0x" + "3".repeat(64) } } });
+    }
+  });
+
+  await withServer(async (baseUrl) => {
+    const created = await postJson(`${baseUrl}/demo/offers`, { amount: "1000" });
+    const invoiceUrl = `${baseUrl}/offers/${created.body.offer_id}/invoice`;
+    const request = { amount: "1000", asset: { asset_type: "ckb", symbol: "CKB" } };
+
+    const timedOut = await postJson(invoiceUrl, request);
+    hang = false;
+    const recovered = await postJson(invoiceUrl, request);
+
+    assert.equal(timedOut.status, 503);
+    assert.equal(timedOut.body.error.code, "RECIPIENT_UNAVAILABLE");
+    assert.equal(timedOut.body.error.details.cause_code, "FIBER_RPC_TIMEOUT");
+    assert.equal(recovered.status, 201);
+    assert.equal(recovered.body.invoice, "fibt1afterhang");
+  }, { invoiceAdapter });
+});
+
 test("encrypts webhook signing secrets in JSON persistence", async () => {
   const directory = await mkdtemp(join(tmpdir(), "fiber-offers-store-"));
   try {
@@ -1287,6 +1603,14 @@ function readyDirectTopology() {
     warnings: [],
     next_actions: ["Run a Fiber send_payment dry-run against a fresh invoice before sending funds."]
   };
+}
+
+function rpcResult(result) {
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id: "test", result }), { status: 200 });
+}
+
+function rpcFailure(code, message) {
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id: "test", error: { code, message } }), { status: 200 });
 }
 
 async function withServer(callback, options = {}) {

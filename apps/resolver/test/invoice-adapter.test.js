@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadUdtScriptsFromEnv, parseConfiguredUdtScripts } from "../src/asset-registry.js";
 import { createInvoiceAdapter, FiberRpcInvoiceAdapter, MockInvoiceAdapter } from "../src/invoice-adapter.js";
+import { ckbScriptHash } from "../../../packages/protocol/src/index.js";
 
 test("live Fiber RPC is required unless mock mode is explicitly selected", () => {
   assert.throws(
@@ -181,6 +186,7 @@ test("Fiber RPC adapter creates invoices using Fiber JSON-RPC shape", async () =
   const invoice = await adapter.createInvoice({
     offer: {
       offer_id: "0xoffer",
+      network: "testnet",
       description: "test invoice"
     },
     amount: "100000000",
@@ -193,13 +199,205 @@ test("Fiber RPC adapter creates invoices using Fiber JSON-RPC shape", async () =
       {
         amount: "0x5f5e100",
         currency: "Fibt",
-        description: "test invoice"
+        // The offer's description followed by the commitment naming the offer.
+        description: "test invoice (fiberoffer:0xoffer)",
+        // The default 15-minute invoice lifetime, in seconds.
+        expiry: "0x384"
       }
     ]
   });
   assert.equal(invoice.invoice, "fibt1000000001example");
   assert.equal(invoice.payment_hash, "0xabc123");
   assert.equal(invoice.mocked, false);
+});
+
+test("Fiber RPC adapter asks for an expiring invoice and records when it expires", async () => {
+  const now = Date.parse("2026-01-01T00:00:00.000Z");
+  const requests = [];
+  let nodeTimestamp;
+  const adapter = new FiberRpcInvoiceAdapter({
+    invoiceTtlSeconds: 600,
+    now: () => now,
+    client: {
+      async call(_method, params) {
+        requests.push(params[0]);
+        return {
+          invoice_address: "fibt1example",
+          invoice: { data: { payment_hash: "0xabc", ...(nodeTimestamp ? { timestamp: nodeTimestamp } : {}) } }
+        };
+      }
+    }
+  });
+  const create = (offer = {}) =>
+    adapter.createInvoice({
+      offer: { offer_id: "0xoffer", network: "testnet", ...offer },
+      amount: "1000",
+      asset: { asset_type: "ckb", symbol: "CKB" }
+    });
+  const iso = (ms) => new Date(ms).toISOString();
+
+  const local = await create();
+  // The node stamps the invoice two seconds later; its clock is authoritative.
+  nodeTimestamp = `0x${(now + 2000).toString(16)}`;
+  const stamped = await create();
+  // A node clock an hour off is not trusted for the resolver's own bookkeeping.
+  nodeTimestamp = `0x${(now + 3600_000).toString(16)}`;
+  const skewed = await create();
+  nodeTimestamp = undefined;
+  // An invoice never outlives the offer it was issued for.
+  const clamped = await create({ expiry: now / 1000 + 120 });
+  const longLived = await create({ expiry: now / 1000 + 86400 });
+
+  assert.deepEqual(
+    requests.map((request) => request.expiry),
+    ["0x258", "0x258", "0x258", "0x78", "0x258"]
+  );
+  assert.deepEqual([local.expiry_seconds, local.expires_at], [600, iso(now + 600_000)]);
+  assert.equal(stamped.expires_at, iso(now + 2000 + 600_000));
+  assert.equal(skewed.expires_at, iso(now + 600_000));
+  assert.deepEqual([clamped.expiry_seconds, clamped.expires_at], [120, iso(now + 120_000)]);
+  assert.equal(longLived.expiry_seconds, 600);
+});
+
+test("invoice lifetime is configurable and validated at startup", async () => {
+  const now = Date.parse("2026-01-01T00:00:00.000Z");
+  const live = createInvoiceAdapter({ FIBER_RPC_URL: "http://127.0.0.1:8227", FIBER_INVOICE_TTL_SECONDS: "120" });
+  const byDefault = createInvoiceAdapter({ FIBER_RPC_URL: "http://127.0.0.1:8227" });
+  const mock = createInvoiceAdapter({ FIBER_INVOICE_MODE: "mock", FIBER_INVOICE_TTL_SECONDS: "60" });
+  const mockInvoice = await new MockInvoiceAdapter({ invoiceTtlSeconds: 600, now: () => now }).createInvoice({
+    offer: { offer_id: "0x" + "a".repeat(64), expiry: now / 1000 + 30 },
+    amount: "1000",
+    asset: { asset_type: "ckb", symbol: "CKB" }
+  });
+
+  assert.equal(live.invoiceTtlSeconds, 120);
+  assert.equal(byDefault.invoiceTtlSeconds, 900);
+  assert.equal(mock.invoiceTtlSeconds, 60);
+  assert.equal(mockInvoice.expires_at, new Date(now + 30_000).toISOString());
+  for (const invalid of ["0", "-5", "1.5", "soon"]) {
+    assert.throws(
+      () => createInvoiceAdapter({ FIBER_RPC_URL: "http://127.0.0.1:8227", FIBER_INVOICE_TTL_SECONDS: invalid }),
+      (error) => error.code === "INVALID_INVOICE_TTL" && /FIBER_INVOICE_TTL_SECONDS/.test(error.message)
+    );
+  }
+});
+
+test("Fiber RPC adapter uses the currency of the offer's network", async () => {
+  const currencies = [];
+  const adapter = new FiberRpcInvoiceAdapter({
+    client: {
+      async call(_method, params) {
+        currencies.push(params[0].currency);
+        return { invoice_address: "fib1example", invoice: { data: { payment_hash: "0xabc" } } };
+      }
+    }
+  });
+  const invoiceFor = (network) =>
+    adapter.createInvoice({
+      offer: { offer_id: "0xoffer", network },
+      amount: "1000",
+      asset: { asset_type: "ckb", symbol: "CKB" }
+    });
+
+  await invoiceFor("mainnet");
+  await invoiceFor("testnet");
+  await invoiceFor("dev");
+
+  assert.deepEqual(currencies, ["Fibb", "Fibt", "Fibd"]);
+  await assert.rejects(
+    () => invoiceFor("signet"),
+    (error) => error.code === "UNSUPPORTED_NETWORK" && error.status === 422
+  );
+  assert.equal(currencies.length, 3);
+});
+
+test("Fiber RPC adapter refuses a token invoice it has no type script for", async () => {
+  const calls = [];
+  const adapter = new FiberRpcInvoiceAdapter({
+    client: {
+      async call(method) {
+        calls.push(method);
+        return { invoice_address: "fibt1example", invoice: { data: { payment_hash: "0xabc" } } };
+      }
+    }
+  });
+
+  await assert.rejects(
+    () =>
+      adapter.createInvoice({
+        offer: { offer_id: "0xoffer", network: "testnet" },
+        amount: "1000",
+        asset: { asset_type: "udt", symbol: "USDI", type_script_hash: "0x" + "1".repeat(64) }
+      }),
+    (error) => error.code === "ASSET_SCRIPT_NOT_CONFIGURED" && error.status === 422
+  );
+  // The node may be asked which tokens it lists, but no invoice is requested.
+  assert.equal(calls.includes("new_invoice"), false);
+});
+
+test("token script configuration is verified by hash when it is loaded", async () => {
+  const script = { code_hash: "0x" + "aa".repeat(32), hash_type: "type", args: "0x" + "01".repeat(32) };
+  const hash = ckbScriptHash(script);
+  const directory = await mkdtemp(join(tmpdir(), "fiber-offers-udt-"));
+  const file = join(directory, "udt-scripts.json");
+  await writeFile(file, JSON.stringify([{ name: "FILE", script: { ...script, args: "0x02" } }]));
+
+  try {
+    const fromEnv = loadUdtScriptsFromEnv({
+      FIBER_UDT_SCRIPTS: JSON.stringify([{ name: "USDI", type_script_hash: hash.toUpperCase().replace("0X", "0x"), ...script }]),
+      FIBER_UDT_SCRIPTS_FILE: file
+    });
+    const adapter = createInvoiceAdapter({
+      FIBER_RPC_URL: "http://127.0.0.1:8227",
+      FIBER_UDT_SCRIPTS: JSON.stringify([script])
+    });
+
+    assert.deepEqual(fromEnv.get(hash), { type_script_hash: hash, script, name: "USDI", source: "FIBER_UDT_SCRIPTS" });
+    assert.equal(fromEnv.size, 2);
+    assert.equal([...fromEnv.values()][1].source, "FIBER_UDT_SCRIPTS_FILE");
+    assert.equal(adapter.udtScripts.has(hash), true);
+    assert.equal(parseConfiguredUdtScripts(undefined).size, 0);
+
+    // A hash copied from the wrong token must not be accepted.
+    assert.throws(
+      () => parseConfiguredUdtScripts([{ ...script, type_script_hash: "0x" + "9".repeat(64) }]),
+      (error) => error.code === "UDT_SCRIPT_HASH_MISMATCH"
+    );
+    for (const invalid of ["{not json", { not: "an array" }, [{ ...script, hash_type: "nope" }], [{ ...script, args: "0x.*" }]]) {
+      assert.throws(() => parseConfiguredUdtScripts(invalid), (error) => error.code === "INVALID_UDT_SCRIPTS");
+    }
+    assert.throws(
+      () => loadUdtScriptsFromEnv({ FIBER_UDT_SCRIPTS_FILE: join(directory, "missing.json") }),
+      (error) => error.code === "INVALID_UDT_SCRIPTS"
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Fiber RPC adapter reports which network its node is on", async () => {
+  const mainnetGenesis = "0x92b197aa1fba0f63633922c61c92375c9c074a93e85963554f5499fe1450d0e5";
+  const testnetGenesis = "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606";
+  const pubkey = "02" + "a".repeat(64);
+  const identityFor = (nodeInfo, options = {}) =>
+    new FiberRpcInvoiceAdapter({ ...options, client: { call: async () => ({ pubkey, ...nodeInfo }) } }).getNodeIdentity();
+
+  const mainnet = await identityFor({ chain_hash: mainnetGenesis });
+  const testnet = await identityFor({ chain_hash: testnetGenesis.toUpperCase().replace("0X", "0x") });
+  const privateChain = await identityFor({ chain_hash: "0x" + "7".repeat(64) });
+  const configured = await identityFor({ chain_hash: "0x" + "7".repeat(64) }, { network: "dev" });
+  const noChainHash = await identityFor({});
+
+  assert.deepEqual([mainnet.network, mainnet.network_source], ["mainnet", "chain_hash"]);
+  assert.equal(testnet.network, "testnet");
+  // An unrecognised chain is unknown, not assumed to be "dev".
+  assert.equal(privateChain.network, undefined);
+  assert.deepEqual([configured.network, configured.network_source], ["dev", "config"]);
+  assert.equal(noChainHash.network, undefined);
+  assert.throws(
+    () => new FiberRpcInvoiceAdapter({ network: "signet", client: { call: async () => ({}) } }),
+    (error) => error.code === "INVALID_FIBER_NETWORK"
+  );
 });
 
 test("Fiber RPC adapter syncs invoice status with get_invoice", async () => {

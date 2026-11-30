@@ -9,7 +9,7 @@ backends, payer services, wallets, and operational tooling.
 npm install @fiber-offers/sdk
 ```
 
-The core SDK is ESM and requires Node.js 20 or newer. TypeScript declarations
+The core SDK is ESM and requires Node.js 20.19 or newer. TypeScript declarations
 ship with the package; no separate `@types` package is needed.
 
 ## What the SDK connects
@@ -212,6 +212,51 @@ if (prepared.ok) {
 Real payment is deliberately opt-in. Calling `payOffer` without `execute: true`
 returns `execute_required` instead of sending funds.
 
+`payment_sent` means the payer node accepted the payment, not that it arrived:
+Fiber reports it as `Created` or `Inflight` and it can still fail. Pass
+`confirm: true` to wait for the outcome:
+
+```js
+const paid = await flow.payOffer(offer, request, { execute: true, confirm: true });
+// paid.status: "payment_succeeded" | "payment_failed" | "payment_pending"
+```
+
+`payment_pending` means it had not settled within `confirmTimeoutMs` (default
+60 seconds); call `flow.confirmPayment(paid.payment_hash)` later. A failed
+payment moved no funds and can be retried with the same idempotency key.
+
+### What the flow verifies
+
+The resolver is treated as untrusted. Before any funds move, the flow checks:
+
+1. **The offer.** Pass an offer ID, an encoded `fbroffer1…` string, or a signed
+   offer object. Its signature is verified, and an ID is checked against the
+   contents the resolver returns (the ID is the hash of the contents).
+2. **The resolver.** The resolver being contacted must be the `resolver_url`
+   signed into the offer, otherwise the result is `resolver_mismatch`.
+3. **The request.** Amount and asset are checked against the signed terms before
+   the resolver is asked for anything.
+4. **The invoice.** The payer's own node reads the invoice (`parse_invoice`) and
+   the result is compared with the offer: it must pay `offer.node_id`, for the
+   requested amount, in the offer's network currency and the requested asset
+   (for a token, the invoice's type script must hash to the offer's
+   `type_script_hash`), and it must not have expired. A mismatch gives
+   `invoice_rejected` with a code such as `INVOICE_PAYEE_MISMATCH`.
+5. **The binding.** The invoice's node-signed description must end with a
+   commitment naming this offer and the resolution the resolver reported, so a
+   genuine invoice for a different order cannot be swapped in
+   (`INVOICE_OFFER_MISMATCH`, `INVOICE_RESOLUTION_MISMATCH`,
+   `INVOICE_BINDING_MISSING`).
+
+`payOffer` with `execute: true` refuses to send (`invoice_unverified`) when the
+invoice could not be verified, for example because the payment client has no
+`parseInvoice`. The outcome is on `result.invoice_verification`.
+
+`verifyInvoiceForOffer()` is exported for wallets that run their own flow.
+`allowResolverMismatch` and `skipInvoiceVerification` exist for tests and local
+setups; do not set them in a wallet. `allowUnboundInvoices` accepts invoices from
+a resolver older than 0.2, which did not write the commitment.
+
 ## Fiber Address discovery
 
 ```js
@@ -356,6 +401,29 @@ try {
 The normalized object preserves the raw node error under `fiber_error` while
 adding stable categories for route, liquidity, expiry, timeout, and generic RPC
 failures.
+
+## Timeouts and retryable errors
+
+Every network call has a deadline, so a stalled node or resolver cannot hang a
+wallet. `FiberRpcClient` (and the clients built on it) aborts after `timeoutMs`,
+15 seconds by default. `FiberOffersClient` aborts after its own `timeoutMs`, 30
+seconds by default. Pass `0` to disable either.
+
+Errors carry a `retryable` flag that says whether repeating the same call can
+succeed:
+
+| Thrown by | `code` | `retryable` |
+| --- | --- | --- |
+| `FiberRpcClient` | `FIBER_RPC_UNREACHABLE`, `FIBER_RPC_TIMEOUT` | `true` |
+| `FiberRpcClient` | the node's JSON-RPC error code (`kind: "rpc"`) | `false` |
+| `FiberRpcClient` | `FIBER_RPC_HTTP_ERROR` | `true` for `5xx` and `429`, otherwise `false` |
+| `FiberRpcClient` | `FIBER_RPC_INVALID_RESPONSE` | `false` |
+| `FiberOffersClient` | `RESOLVER_UNREACHABLE`, `RESOLVER_TIMEOUT` | `true` |
+| `FiberOffersClient` | `RESOLVER_INVALID_RESPONSE` | `true` for `5xx`, otherwise `false` |
+| `FiberOffersClient` | a resolver error code such as `RECIPIENT_UNAVAILABLE` | as reported by the resolver |
+
+`FiberRpcClient` errors also expose `kind` (`transport`, `timeout`, `http`,
+`rpc`, `invalid_response`) and `details.method`.
 
 ## Resolver-client method groups
 

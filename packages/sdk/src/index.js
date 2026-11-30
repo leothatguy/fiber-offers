@@ -1,20 +1,35 @@
 import {
+  ckbScriptHash,
   createSignedOffer,
   createOfferRevocation,
   decodeOffer,
   encodeOffer,
   generateOfferKeyPair,
+  normalizeCkbScript,
   offerToPaymentLink,
+  parseCkbScript,
   verifyOffer,
   verifyOfferRevocation
 } from "@fiber-offers/protocol";
 import { FiberNodeDiagnosticsClient, summarizeFiberChannels } from "./fiber-diagnostics.js";
 import {
+  FIBER_CURRENCIES,
+  fiberCurrencyForNetwork,
+  fiberNodeNetwork,
+  networkForChainHash,
+  networkForFiberCurrency
+} from "./fiber-network.js";
+import { fetchText, normalizeTimeoutMs } from "./http.js";
+import { formatInvoiceDescription, parseInvoiceBinding } from "./invoice-binding.js";
+import { normalizeParsedInvoice, verifyInvoiceForOffer } from "./invoice-verification.js";
+import {
   FiberPaymentClient,
   FiberRpcClient,
+  fiberPaymentStatus,
   fiberSendPaymentParams,
   toFiberDecimalQuantity,
-  toFiberHexQuantity
+  toFiberHexQuantity,
+  waitForFiberPayment
 } from "./fiber-payment.js";
 import { analyzeFiberTopology, FiberTopologyClient, planDirectChannelFixture } from "./fiber-topology.js";
 import { fiberNodeError, normalizeFiberPaymentFailure } from "./failures.js";
@@ -27,10 +42,24 @@ import {
 } from "./recurrence.js";
 
 export {
+  ckbScriptHash,
+  normalizeCkbScript,
+  parseCkbScript,
   createSignedOffer,
   createOfferRevocation,
   decodeOffer,
   encodeOffer,
+  FIBER_CURRENCIES,
+  fiberCurrencyForNetwork,
+  fiberNodeNetwork,
+  networkForChainHash,
+  networkForFiberCurrency,
+  normalizeParsedInvoice,
+  verifyInvoiceForOffer,
+  formatInvoiceDescription,
+  parseInvoiceBinding,
+  fiberPaymentStatus,
+  waitForFiberPayment,
   FiberNodeDiagnosticsClient,
   FiberPaymentFlowClient,
   FiberPaymentClient,
@@ -54,11 +83,14 @@ export {
   verifyOfferRevocation
 };
 
+const DEFAULT_RESOLVER_TIMEOUT_MS = 30000;
+
 export async function createOffer(input, options = {}) {
   const rpc = options.rpcClient ?? new FiberRpcClient({
     url: options.fiberRpcUrl,
     username: options.username,
     password: options.password,
+    timeoutMs: options.timeoutMs,
     fetchImpl: options.fetchImpl
   });
   const nodeInfo = await rpc.call(options.nodeInfoMethod ?? "node_info", []);
@@ -68,10 +100,24 @@ export async function createOffer(input, options = {}) {
     error.code = "FIBER_NODE_ID_UNAVAILABLE";
     throw error;
   }
+  // The offer's network is signed into it, so it has to be the node's network.
+  // When the node follows a public chain the network is taken from the node and
+  // a conflicting explicit value is refused, rather than producing an offer no
+  // invoice can ever be minted for.
+  const node = fiberNodeNetwork(nodeInfo);
+  if (node.network && input.network && input.network !== node.network) {
+    const error = new Error(
+      `offer network "${input.network}" does not match the Fiber node, which is on ${node.network}`
+    );
+    error.code = "OFFER_NETWORK_MISMATCH";
+    error.details = { offer_network: input.network, node_network: node.network };
+    throw error;
+  }
   const keys = options.keyPair ?? generateOfferKeyPair();
   const offer = createSignedOffer(
     {
       ...input,
+      network: input.network ?? node.network,
       node_id: nodeId.toLowerCase(),
       public_key: keys.publicKeyPem
     },
@@ -81,7 +127,11 @@ export async function createOffer(input, options = {}) {
     offer,
     encoded_offer: encodeOffer(offer),
     offer_private_key_pem: keys.privateKeyPem,
-    node_identity: { node_id: offer.node_id, source: options.nodeInfoMethod ?? "node_info" }
+    node_identity: {
+      node_id: offer.node_id,
+      source: options.nodeInfoMethod ?? "node_info",
+      ...(node.network ? { network: node.network, network_source: node.source } : {})
+    }
   };
 }
 
@@ -90,6 +140,7 @@ export class FiberOffersClient {
     this.resolverUrl = trimTrailingSlash(options.resolverUrl ?? "");
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.apiKey = options.apiKey;
+    this.timeoutMs = normalizeTimeoutMs(options.timeoutMs, DEFAULT_RESOLVER_TIMEOUT_MS);
 
     if (typeof this.fetchImpl !== "function") {
       throw new Error("FiberOffersClient requires a fetch implementation");
@@ -136,13 +187,9 @@ export class FiberOffersClient {
         throw error;
       }
     }
-    const resolved = await this.getOffer(offerId);
-    if (decoded && typeof decoded === "object" && resolved.offer_id !== decoded.offer_id) {
-      const error = new Error("resolver returned a different offer than the scanned payload");
-      error.code = "RESOLVED_OFFER_MISMATCH";
-      throw error;
-    }
-    return resolved;
+    // getOffer verifies the returned offer and that it is the one asked for.
+    // Its ID is the hash of its contents, so an equal ID is an equal offer.
+    return this.getOffer(offerId);
   }
 
   async resolveAndRequestInvoice(offerOrEncoded, request, options = {}) {
@@ -151,8 +198,12 @@ export class FiberOffersClient {
     return { offer: resolved, invoice };
   }
 
+  // The resolver is not trusted to hand back the right offer. The returned
+  // offer must be validly signed and must be the one that was asked for;
+  // otherwise this throws (code RESOLVED_OFFER_MISMATCH or the verification code).
   async getOffer(offerId) {
-    return this.#request(`/offers/${offerId}`);
+    const resolved = await this.#request(`/offers/${offerId}`);
+    return verifiedOfferResponse(resolved, offerId);
   }
 
   async listOffers() {
@@ -167,13 +218,16 @@ export class FiberOffersClient {
     return offerQrUrl(offerId, this.resolverUrl, payload);
   }
 
-  async checkPayment(offerOrId, request) {
+  async checkPayment(offerOrId, request, options = {}) {
     const offerId = typeof offerOrId === "string" ? offerOrId : offerOrId.offer_id;
     if (!offerId) throw new Error("offer_id is required to check payment readiness");
 
+    // Passing the invoice request's idempotency key lets the resolver recognise
+    // a retry of an earlier request instead of counting it as a new use.
     return this.#request(`/offers/${offerId}/check`, {
       method: "POST",
-      body: request
+      body: request,
+      headers: options.idempotencyKey ? { "idempotency-key": options.idempotencyKey } : undefined
     });
   }
 
@@ -376,12 +430,34 @@ export class FiberOffersClient {
     });
   }
 
-  async resolveFiberAddress(address) {
+  // Looks up `user@domain` at that domain. The configured resolver is used
+  // only when it is that domain (which also lets a local http resolver serve
+  // its own addresses); an address on another domain is never silently looked
+  // up somewhere else. The returned offer is verified like any other.
+  async resolveFiberAddress(address, options = {}) {
     const { username, domain } = parseFiberAddress(address);
-    const baseUrl = this.resolverUrl || `https://${domain}`;
-    return this.#request(`/.well-known/fiberoffer/${encodeURIComponent(username)}`, {
+    const baseUrl = trimTrailingSlash(options.baseUrl ?? this.#fiberAddressBaseUrl(domain));
+    const resolved = await this.#request(`/.well-known/fiberoffer/${encodeURIComponent(username)}`, {
       baseUrl
     });
+    verifiedOfferResponse(resolved);
+    if (resolved.username !== undefined && String(resolved.username).toLowerCase() !== username) {
+      const error = new Error("resolver answered for a different Fiber Address than the one requested");
+      error.code = "FIBER_ADDRESS_MISMATCH";
+      throw error;
+    }
+    return resolved;
+  }
+
+  #fiberAddressBaseUrl(domain) {
+    if (this.resolverUrl) {
+      try {
+        if (new URL(this.resolverUrl).host.toLowerCase() === domain) return this.resolverUrl;
+      } catch {
+        // An unparseable resolverUrl cannot be the address's domain.
+      }
+    }
+    return `https://${domain}`;
   }
 
   async demoCreateOffer(input) {
@@ -395,24 +471,37 @@ export class FiberOffersClient {
     const baseUrl = trimTrailingSlash(options.baseUrl ?? this.resolverUrl);
     if (!baseUrl) throw new Error("resolverUrl is required");
 
-    const response = await this.fetchImpl(`${baseUrl}${path}`, {
+    const { response, text } = await this.#send(`${baseUrl}${path}`, {
       method: options.method ?? "GET",
       headers: {
         accept: "application/json",
-        ...authHeaders(this.apiKey),
+        // The API key belongs to the configured resolver and is never sent to
+        // another host, such as the domain of someone else's Fiber Address.
+        ...(baseUrl === this.resolverUrl ? authHeaders(this.apiKey) : {}),
         ...options.headers,
         ...(options.body ? { "content-type": "application/json" } : {})
       },
       body: options.body ? JSON.stringify(options.body) : undefined
     });
 
-    const text = await response.text();
-    const body = text ? JSON.parse(text) : undefined;
+    let body;
+    try {
+      body = text ? JSON.parse(text) : undefined;
+    } catch {
+      // A proxy error page or a captive portal, not the resolver.
+      const error = new Error(`Fiber Offers resolver returned a non-JSON response (HTTP ${response.status})`);
+      error.status = response.status;
+      error.code = "RESOLVER_INVALID_RESPONSE";
+      error.retryable = response.status >= 500;
+      throw error;
+    }
     if (!response.ok) {
       const error = new Error(body?.error?.message ?? `Fiber Offers request failed with ${response.status}`);
       error.status = response.status;
       error.code = body?.error?.code;
       error.details = body?.error?.details;
+      // The resolver says whether repeating the request can help (502/503).
+      if (typeof body?.error?.details?.retryable === "boolean") error.retryable = body.error.details.retryable;
       throw error;
     }
 
@@ -423,7 +512,7 @@ export class FiberOffersClient {
     const baseUrl = trimTrailingSlash(options.baseUrl ?? this.resolverUrl);
     if (!baseUrl) throw new Error("resolverUrl is required");
 
-    const response = await this.fetchImpl(`${baseUrl}${path}`, {
+    const { response, text } = await this.#send(`${baseUrl}${path}`, {
       method: options.method ?? "GET",
       headers: {
         accept: "text/csv, text/plain",
@@ -431,7 +520,6 @@ export class FiberOffersClient {
       }
     });
 
-    const text = await response.text();
     if (!response.ok) {
       const error = new Error(text || `Fiber Offers request failed with ${response.status}`);
       error.status = response.status;
@@ -440,6 +528,60 @@ export class FiberOffersClient {
 
     return text;
   }
+
+  async #send(url, init) {
+    try {
+      return await fetchText(this.fetchImpl, url, init, this.timeoutMs);
+    } catch (error) {
+      const timedOut = error?.kind === "timeout";
+      const failure = new Error(
+        timedOut
+          ? `Fiber Offers resolver did not respond within ${this.timeoutMs}ms`
+          : `Fiber Offers resolver could not be reached: ${error?.message ?? "request failed"}`
+      );
+      failure.code = timedOut ? "RESOLVER_TIMEOUT" : "RESOLVER_UNREACHABLE";
+      failure.kind = timedOut ? "timeout" : "transport";
+      failure.retryable = true;
+      failure.cause = error;
+      throw failure;
+    }
+  }
+}
+
+// Checks an offer a resolver returned: validly signed, self-consistent, and,
+// when `expectedOfferId` is given, the one that was asked for.
+function verifiedOfferResponse(resolved, expectedOfferId = undefined) {
+  const offer = resolved?.offer;
+  let verification;
+  try {
+    verification = verifyOffer(offer);
+  } catch (error) {
+    verification = { ok: false, code: error.code ?? "INVALID_OFFER", message: error.message };
+  }
+  if (!verification.ok) {
+    const error = new Error(`resolver returned an offer that failed verification: ${verification.message}`);
+    error.code = verification.code;
+    throw error;
+  }
+
+  let encodedOfferId;
+  if (typeof resolved.encoded_offer === "string") {
+    try {
+      encodedOfferId = decodeOffer(resolved.encoded_offer).offer_id;
+    } catch {
+      encodedOfferId = null;
+    }
+  }
+  if (
+    (expectedOfferId !== undefined && offer.offer_id !== expectedOfferId) ||
+    (resolved.offer_id !== undefined && resolved.offer_id !== offer.offer_id) ||
+    (encodedOfferId !== undefined && encodedOfferId !== offer.offer_id)
+  ) {
+    const error = new Error("resolver returned a different offer than the one requested");
+    error.code = "RESOLVED_OFFER_MISMATCH";
+    throw error;
+  }
+  return resolved;
 }
 
 export function parseFiberAddress(address) {
