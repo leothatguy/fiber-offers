@@ -46,6 +46,8 @@ export class InMemoryOfferStore {
       // proof of when and by whom it was revoked.
       ...(previous?.revoked_at !== undefined ? { revoked_at: previous.revoked_at } : {}),
       ...(previous?.revocation !== undefined ? { revocation: previous.revocation } : {}),
+      // Nor does it lift an operator's switch-off.
+      ...(previous?.operator_disabled !== undefined ? { operator_disabled: previous.operator_disabled } : {}),
       ownership: options.ownership ?? previous?.ownership
     };
 
@@ -126,11 +128,49 @@ export class InMemoryOfferStore {
     await this.load();
     const entry = this.state.offers[offerId];
     if (!entry) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
-    if (entry.disabled) throw storeError("offer is already revoked", "OFFER_REVOKED", 409);
+    // An offer the operator switched off can still be revoked by its key.
+    if (entry.revoked_at) throw storeError("offer is already revoked", "OFFER_REVOKED", 409);
 
     entry.disabled = true;
     entry.revoked_at = new Date(revocation.revoked_at * 1000).toISOString();
     entry.revocation = revocation;
+    entry.updated_at = new Date().toISOString();
+    await this.save();
+    return clone(entry);
+  }
+
+  // The operator's switch: the offer takes no more invoice requests until it
+  // is switched on again. `record` says who did it and why ({key_id,
+  // key_name, reason}). Switching off an offer that is already off keeps the
+  // first record.
+  async disableOffer(offerId, record = {}) {
+    await this.load();
+    const entry = this.state.offers[offerId];
+    if (!entry) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
+    if (entry.revoked_at) throw storeError("offer is revoked and cannot be paid already", "OFFER_REVOKED", 409);
+    if (entry.operator_disabled) return clone(entry);
+    const now = new Date().toISOString();
+    entry.disabled = true;
+    entry.operator_disabled = withoutUndefined({
+      disabled_at: now,
+      key_id: record.key_id,
+      key_name: record.key_name,
+      reason: record.reason
+    });
+    entry.updated_at = now;
+    await this.save();
+    return clone(entry);
+  }
+
+  // Lifts the operator's switch. A signed revocation cannot be lifted.
+  async enableOffer(offerId) {
+    await this.load();
+    const entry = this.state.offers[offerId];
+    if (!entry) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
+    if (entry.revoked_at) throw storeError("offer is revoked; a signed revocation cannot be undone", "OFFER_REVOKED", 409);
+    if (!entry.operator_disabled) return clone(entry);
+    delete entry.operator_disabled;
+    entry.disabled = false;
     entry.updated_at = new Date().toISOString();
     await this.save();
     return clone(entry);
@@ -156,7 +196,7 @@ export class InMemoryOfferStore {
     await this.load();
     const entry = this.state.offers[offerId];
     if (!entry) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
-    if (entry.disabled) throw storeError("offer has been revoked", "OFFER_REVOKED", 410);
+    assertOfferPayable(entry);
 
     const now = Date.now();
     this.state.resolutions[offerId] ??= [];
@@ -983,6 +1023,21 @@ function pageOf(items, keyOf, options = {}) {
     items: clone(page.map(({ item }) => item)),
     ...(rest.length > limit ? { next_cursor: encodeCursor(page[page.length - 1].key) } : {})
   };
+}
+
+// Why an offer takes no invoice requests, or undefined when it does. A signed
+// revocation is permanent; an operator's switch-off can be lifted.
+export function offerUnavailable(entry) {
+  if (!entry?.disabled) return undefined;
+  if (entry.revoked_at || !entry.operator_disabled) {
+    return { code: "OFFER_REVOKED", message: "offer has been revoked" };
+  }
+  return { code: "OFFER_DISABLED", message: "offer has been switched off by its merchant" };
+}
+
+export function assertOfferPayable(entry) {
+  const unavailable = offerUnavailable(entry);
+  if (unavailable) throw storeError(unavailable.message, unavailable.code, 410);
 }
 
 export function normalizeUsername(username) {

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { assertInvoiceCapacity } from "./resolution-rules.js";
 import { SecretCipher } from "./secret-cipher.js";
-import { decodeCursor, encodeCursor, normalizeUsername } from "./store.js";
+import { assertOfferPayable, decodeCursor, encodeCursor, normalizeUsername } from "./store.js";
 
 export class PostgresOfferStore {
   constructor(options = {}) {
@@ -169,13 +169,14 @@ export class PostgresOfferStore {
   }
 
   async revokeOffer(offerId, revocation) {
+    // An offer the operator switched off can still be revoked by its key.
     const result = await this.pool.query(
       `UPDATE fiber_offers SET
          disabled = true,
          revocation = $2,
          revoked_at = to_timestamp($3),
          updated_at = now()
-       WHERE offer_id = $1 AND disabled = false
+       WHERE offer_id = $1 AND revoked_at IS NULL
        RETURNING *`,
       [offerId, json(revocation), revocation.revoked_at]
     );
@@ -185,12 +186,51 @@ export class PostgresOfferStore {
     throw storeError("offer is already revoked", "OFFER_REVOKED", 409);
   }
 
+  // The operator's switch: the offer takes no more invoice requests until it
+  // is switched on again. `record` says who did it and why ({key_id,
+  // key_name, reason}). Switching off an offer that is already off keeps the
+  // first record. Each change is one conditional write, so it cannot cross a
+  // signed revocation made at the same moment.
+  async disableOffer(offerId, record = {}) {
+    const result = await this.pool.query(
+      `UPDATE fiber_offers SET
+         disabled = true,
+         operator_disabled = jsonb_strip_nulls(jsonb_build_object(
+           'disabled_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+           'key_id', $2::text, 'key_name', $3::text, 'reason', $4::text)),
+         updated_at = now()
+       WHERE offer_id = $1 AND revoked_at IS NULL AND operator_disabled IS NULL
+       RETURNING *`,
+      [offerId, record.key_id ?? null, record.key_name ?? null, record.reason ?? null]
+    );
+    if (result.rows[0]) return offerRow(result.rows[0]);
+    const existing = await this.getOffer(offerId);
+    if (!existing) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
+    if (existing.revoked_at) throw storeError("offer is revoked and cannot be paid already", "OFFER_REVOKED", 409);
+    return existing;
+  }
+
+  // Lifts the operator's switch. A signed revocation cannot be lifted.
+  async enableOffer(offerId) {
+    const result = await this.pool.query(
+      `UPDATE fiber_offers SET disabled = false, operator_disabled = NULL, updated_at = now()
+       WHERE offer_id = $1 AND revoked_at IS NULL AND operator_disabled IS NOT NULL
+       RETURNING *`,
+      [offerId]
+    );
+    if (result.rows[0]) return offerRow(result.rows[0]);
+    const existing = await this.getOffer(offerId);
+    if (!existing) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
+    if (existing.revoked_at) throw storeError("offer is revoked; a signed revocation cannot be undone", "OFFER_REVOKED", 409);
+    return existing;
+  }
+
   async reserveInvoiceAttempt(offerId, input) {
     return this.#transaction(async (client) => {
       const offerResult = await client.query("SELECT * FROM fiber_offers WHERE offer_id = $1 FOR UPDATE", [offerId]);
       const entry = offerResult.rows[0] ? offerRow(offerResult.rows[0]) : undefined;
       if (!entry) throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
-      if (entry.disabled) throw storeError("offer has been revoked", "OFFER_REVOKED", 410);
+      assertOfferPayable(entry);
 
       await client.query(
         "DELETE FROM fiber_resolutions WHERE offer_id = $1 AND status = 'invoice_pending' AND reservation_expires_at < now()",
@@ -908,6 +948,7 @@ function offerRow(row) {
     offer: row.offer,
     encoded_offer: row.encoded_offer,
     disabled: row.disabled,
+    operator_disabled: row.operator_disabled ?? undefined,
     ownership: row.ownership,
     revocation: row.revocation,
     revoked_at: iso(row.revoked_at),
