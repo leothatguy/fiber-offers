@@ -391,13 +391,48 @@ Phases are ordered by user impact and dependency: fix broken payment/security be
     - **Live:** `npm run fiber:e2e-check` passes 13 of 13 on the new passes, with real payments, PostgreSQL and two replicas (`docs/evidence/live-fiber-run.json`).
   - **Left as it is, deliberately:** the in-memory and file stores scan their arrays (they are for one process and small volumes); an operator's `POST /offers/:id/resolutions/sync` still reads all of that one offer's resolutions, because its answer lists each; `GET /diagnostics` counts rows with full scans; a new webhook event waits for the next delivery pass (up to 30 s by default); an open invoice is asked about at the same rate however old it is.
 
-- [ ] **E5. Operator identity and key management** *(audit #2, `F-027`, depends on `D-9`)*
+- [x] **E5. Operator identity and key management** *(audit #2, `F-027`, depends on `D-9`)* — *done 2026-11-30; merged through a pull request, with an adversarial review before merge and the live run on the final code*
   - **Problem:** One shared `RESOLVER_API_KEY` grants everything; the same key signs operator session cookies, which cannot be revoked. There is no operator-level way to disable an offer whose lifecycle key was lost (`DELETE /offers/:id` needs the offer's own signature). `docs/deployment.md` already lists merchant-scoped identity as missing.
   - **Files:** `apps/resolver/src/server.js`, `apps/resolver/src/postgres-store.js`, `apps/resolver/migrations/`, `docs/deployment.md`
   - **Acceptance criteria:**
     - Multiple named, rotatable API keys with scopes (read / manage / admin), stored hashed; session cookies signed with a separate secret and revocable.
     - Authenticated operator endpoint to disable an offer, distinct from signed revocation and recorded as such.
     - Per `D-9` (decided: single-merchant), the spec and docs state "one resolver, one merchant node" as a design principle: the resolver is part of the merchant's own node stack. Hosting several merchants on one resolver is an explicit non-goal, because it would concentrate RPC access to other merchants' nodes in one operator.
+  - **Outcome:**
+    - **Keys.** `RESOLVER_API_KEY` stays the root key. It has every scope, is never stored, is compared in memory, and is still required in production. Its holder makes named keys:
+      - `POST /operator/keys` takes a name, a scope (`read`, `manage` or `admin`) and an optional expiry.
+      - `GET /operator/keys` lists every key, revoked ones included. `DELETE /operator/keys/:id` revokes one.
+      - The CLI does the same with `fiber-offers keys list|create|revoke`.
+      - A key looks like `fok_<id>_<secret>`. Only its SHA-256 hash is stored, and the key itself is shown once. It is looked up by its ID, after an exact format check, so a malformed value never reaches the store.
+      - A revoked or expired key stops on every replica at the next request: nothing is cached. `last_used_at` (at most once a minute) tells when a replaced key has gone quiet.
+    - **Scopes.**
+      - Every route in the route table now declares `public`, `read`, `manage` or `admin`, and `route-access.test.js` checks every route against every scope, by header and by session.
+      - `read` covers the merchant's records. `manage` changes them. `admin` manages keys and sessions.
+      - A key that may only read gets `403 INSUFFICIENT_SCOPE`, with the scope it needs.
+    - **Sessions.** They are stored by the resolver instead of being HMAC-signed with the API key. A session has its key's scope and lasts only while that key works. Signing out ends it on the resolver, and an admin can end every session at once. Changing `RESOLVER_API_KEY` ends the sessions opened with the old value.
+      - On https the cookie is `__Host-` prefixed.
+      - A change made with the cookie must come from the resolver's own pages (`Sec-Fetch-Site`, or `Origin`), or it gets `403 CROSS_SITE_REQUEST`. `SameSite=Strict` alone does not stop a form posted from a sibling subdomain.
+    - **Switching an offer off.** `POST /offers/:id/disable` and `/enable` (manage scope), and `fiber-offers disable|enable`, stop and restart an offer without its lifecycle key. The switch-off is recorded as `operator_disabled` (when, which key, why), kept apart from the signed revocation:
+      - The offer's key can still revoke a switched-off offer.
+      - A revocation cannot be switched back on. In PostgreSQL each switch is one conditional write, so it cannot cross a revocation in progress; a test holds one open.
+      - Payers get `410 OFFER_DISABLED`, which the specification now defines (section 12.1) as not final and not to be retried automatically. Subscription status reports `revoked` and `disabled` separately.
+      - The browser workspace has a Switch off / Switch on button.
+    - **Paid by hand.** Saying an invoice was received or paid needs `admin`, except for a mock invoice. A `manage` key is what a shop's backend holds, and a "paid" it could set would send a genuine signed webhook for money never received. The record always says `manual`; a source the caller names is kept as `details.reported_source`.
+    - **Audit trail.** Every operator change is logged as one `operator_action` line, with the key that made it, through which way in, and the client.
+    - **The single-merchant principle** is stated in the specification (section 1) and the guides.
+    - **Tests.** 373 of 373, none skipped. The tests for the scope check, the same-origin rule, the race with revocation and the memory of bad and good credentials each fail when the piece they cover is switched off. Live: `npm run fiber:e2e-check` 13 of 13 on the final code, with real payments and PostgreSQL.
+  - **Decided while building, against the plan's wording:**
+    - Sessions are stored, not "signed with a separate secret". A signed cookie can only be revoked by changing the secret, which logs everyone out, or by a deny list. A stored session ends on its own or with its key, on every replica at once, and needs no new secret.
+    - No rotate endpoint. Revoking the old key in the same step as making the new one would cut a backend off until it is redeployed. Rotation is documented as make, deploy, then revoke once `last_used_at` stops moving.
+    - No audit table. The `operator_action` log line records every change, including the session openings and status overrides that a table limited to key events would have missed, at no storage cost.
+    - `RESOLVER_API_KEY` stays required. Running on stored keys alone would need an asynchronous startup check, a rule against revoking the last admin key, and care with the JSON store. It would also leave no credential that works while the database is down.
+  - **Found by the review before merge, and fixed on the branch:**
+    - The limit on failed lookups blocked a whole address, so junk from one client, or one tab polling with an ended session's cookie, locked out a shop backend sharing that address. Bad credentials are now remembered by a hash of their whole value and count once; credentials seen working stay served (and checked); dead cookies are cleared.
+    - An offer flagged off by hand before this change could be made payable again by switching it off and on. It now stays revoked.
+    - Demo visitors could see who switched an offer off in the list and in some answers.
+    - `running-resolver-check` failed against a public-access demo.
+    - The workspace gave a demo visitor refused for scope no way to sign in with a stronger key.
+  - **Left as it is:** a session opened on one replica is refused by another replica while its address is blocked for bad credentials, until it has worked there once or the window ends.
 
 - [ ] **E6. Resolver independence** *(audit #2, `F-039`, per `D-10`)*
   - **Problem:** An offer signs exactly one `resolver_url`. If that host or domain goes away, every offer pointing at it becomes unpayable, and there is no fallback resolver and no way to pay `node_id` without one. That single dependency is the least decentralized part of the design.
@@ -594,7 +629,7 @@ Phases are ordered by user impact and dependency: fix broken payment/security be
 | **F-024** | 2026-11-22 | Spec / Ecosystem | No standards-track submission or independent implementation, which is the substance of Critique 2's "ecosystem infrastructure" point. | Medium | `D6` | Open |
 | **F-025** | 2026-11-22 | Resolver | In-memory/JSON store drops `revoked_at` and the revocation proof when a revoked offer is re-registered. *Reproduced.* | Low | `E3` | Fixed |
 | **F-026** | 2026-11-22 | Resolver | Background passes are O(offers × resolutions) every 3 s; existing partial indexes are unused; no pagination, retention, delivery leasing or backoff. | Medium | `E4` | Fixed |
-| **F-027** | 2026-11-22 | Resolver | One shared API key that also signs unrevocable session cookies; no operator-level way to disable an offer whose lifecycle key is lost. | Medium | `E5`, `D-9` | Open |
+| **F-027** | 2026-11-22 | Resolver | One shared API key that also signs unrevocable session cookies; no operator-level way to disable an offer whose lifecycle key is lost. | Medium | `E5`, `D-9` | Fixed 2026-11-30 (`E5`: named keys with scopes, stored sessions, operator switch) |
 | **F-028** | 2026-11-22 | Live validation | Hosted merchant's only liquidity counterparty is a local payer node (per release notes); production compose uses a floating release-candidate Fiber tag; no version compatibility tracking. | Medium | `F1`, `F6` | Open |
 | **F-029** | 2026-11-22 | Resolver | With an API key set, resolution lists, reconciliation exports, recurrence status, `/diagnostics` (channel balances) and `/topology` answer anonymously. Documented as intentional in `docs/deployment.md`. *Reproduced.* | High | `G1`, `D-6` | Fixed |
 | **F-030** | 2026-11-22 | Resolver | Demo routes ship enabled: unauthenticated, unbounded, world-readable webhook inbox; server-generated private keys; public operator cookie mode. *Reproduced.* | Medium | `G2`, `D-8` | Fixed |
@@ -680,3 +715,5 @@ Phases are ordered by user impact and dependency: fix broken payment/security be
 | 2026-11-23 | `E4` passes | `feat(store): hand the background passes a bounded batch of what is due`, `feat(resolver): bound the background passes and back off failed webhooks` | Branch `feat/phase-e-bounded-background-passes-and-paginated-lists`. Migration 006. Claims with `SKIP LOCKED`, backoff, dead-letter state, leases, retention. Suite: 301 of 301. |
 | 2026-11-23 | `E4` lists and request paths | `feat(resolver): page the list routes and stop reading whole histories` | Migration 007. Keyset pagination on four list routes and in the SDK; readiness and subscription status read by index. Suite: 325 of 325. |
 | 2026-11-23 | `E4` done | `feat(resolver): reuse the node's identity and limit public reads`, `test(resolver): hold the passes and lookups to a large history` | Fixes `F-026` and `F-048`. Load test: a pass over 2,000 open invoices among 100,000 resolutions in 868 ms. Suite: 332 of 332. Live: 13 of 13. |
+| 2026-11-30 | Earlier branches merged | PRs #3 to #15 | The stack of thirteen branches went into `main` through one pull request each, merged with merge commits, so every commit is kept. Branches were renamed first to say what each does, without plan labels. `main` then had the same tree as the newest branch. |
+| 2026-11-30 | `E5` done | `feat(store): keep hashed operator keys and stored sign-in sessions`, `feat(store): keep an operator switch-off apart from signed revocation`, `feat(resolver): authorize operator routes by the scope of named keys`, `feat(sdk): manage resolver keys and switch offers from the SDK and CLI`, `feat(demo): switch offers off and explain a missing key scope`, and the docs and review fixes after them | Branch `feat/named-scoped-operator-keys-and-offer-disable`. Fixes `F-027`. Migration 008. Suite: 373 of 373. Live: 13 of 13. |
