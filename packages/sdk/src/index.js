@@ -278,6 +278,57 @@ export class FiberOffersClient {
     return this.#request(`/offers/${offerId}`, { method: "DELETE", body: { revocation } });
   }
 
+  // Switches an offer off on this resolver: it takes no invoice requests until
+  // enableOffer. Unlike revokeOffer it needs no signature from the offer's key
+  // (for an offer whose key is lost) and can be undone. The resolver records
+  // which key did it and `reason`. Needs a key with the manage scope.
+  async disableOffer(offerOrId, options = {}) {
+    const offerId = typeof offerOrId === "string" ? offerOrId : offerOrId.offer_id;
+    if (!offerId) throw new Error("offer_id is required to disable an offer");
+    return this.#request(`/offers/${offerId}/disable`, {
+      method: "POST",
+      body: options.reason === undefined ? {} : { reason: options.reason }
+    });
+  }
+
+  // Lifts disableOffer. A revoked offer stays revoked (OFFER_REVOKED).
+  async enableOffer(offerOrId) {
+    const offerId = typeof offerOrId === "string" ? offerOrId : offerOrId.offer_id;
+    if (!offerId) throw new Error("offer_id is required to enable an offer");
+    return this.#request(`/offers/${offerId}/enable`, { method: "POST", body: {} });
+  }
+
+  // Who the configured key is to the resolver: { authenticated, scope, key }.
+  async getOperatorSession() {
+    return this.#request("/operator/session");
+  }
+
+  // Named operator keys. These need a key with the admin scope.
+  // { keys }: RESOLVER_API_KEY first, then every named key, revoked ones too.
+  async listApiKeys() {
+    return this.#request("/operator/keys");
+  }
+
+  // { key, token }. The token is in this answer only; the resolver keeps a
+  // hash of it. `scope` is "read", "manage" or "admin"; `expires_at` optional.
+  async createApiKey(input) {
+    return this.#request("/operator/keys", {
+      method: "POST",
+      body: { name: input?.name, scope: input?.scope, expires_at: input?.expires_at }
+    });
+  }
+
+  // Stops the key and the sessions opened with it, on every replica at once.
+  async revokeApiKey(keyId) {
+    if (!keyId) throw new Error("key_id is required to revoke a key");
+    return this.#request(`/operator/keys/${encodeURIComponent(keyId)}`, { method: "DELETE" });
+  }
+
+  // Ends every browser session still open. { ended }
+  async endOperatorSessions() {
+    return this.#request("/operator/sessions", { method: "DELETE" });
+  }
+
   async getResolution(offerOrId, resolutionId) {
     const offerId = typeof offerOrId === "string" ? offerOrId : offerOrId.offer_id;
     if (!offerId) throw new Error("offer_id is required to get a resolution");

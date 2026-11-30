@@ -20,17 +20,20 @@ const optionDefinitions = {
   description: { type: "string" },
   "env-file": { type: "string", default: ".env" },
   expiry: { type: "string" },
+  "expires-at": { type: "string" },
   force: { type: "boolean", default: false },
   "fiber-rpc-url": { type: "string" },
   help: { type: "boolean", short: "h", default: false },
   "keys-dir": { type: "string" },
   "local-only": { type: "boolean", default: false },
+  name: { type: "string" },
   // No default: the SDK reads the network from the Fiber node when it can.
   network: { type: "string" },
   reason: { type: "string" },
   "recurrence-amount": { type: "string" },
   "recurrence-interval": { type: "string" },
   "resolver-url": { type: "string" },
+  scope: { type: "string" },
   "single-use": { type: "boolean", default: false },
   "spending-cap-total": { type: "string" },
   symbol: { type: "string" },
@@ -44,7 +47,7 @@ export async function main(argv = process.argv.slice(2), runtime = {}) {
   const stdout = runtime.stdout ?? process.stdout;
   const fetchImpl = runtime.fetchImpl ?? globalThis.fetch;
   const parsed = parseArgs({ args: argv, options: optionDefinitions, allowPositionals: true, strict: true });
-  const [command, id] = parsed.positionals;
+  const [command, id, subject] = parsed.positionals;
   const options = parsed.values;
 
   if (!command || options.help || command === "help") {
@@ -62,6 +65,9 @@ export async function main(argv = process.argv.slice(2), runtime = {}) {
   if (command === "register") return registerCommand(requiredId(id), config, { stdout, fetchImpl });
   if (command === "list") return listCommand(config, { stdout, fetchImpl });
   if (command === "revoke") return revokeCommand(requiredId(id), options, config, { stdout, fetchImpl });
+  if (command === "disable") return disableCommand(requiredId(id), options, config, { stdout, fetchImpl });
+  if (command === "enable") return enableCommand(requiredId(id), config, { stdout, fetchImpl });
+  if (command === "keys") return keysCommand(id, subject, options, config, { stdout, fetchImpl });
 
   throw cliError(`unknown command: ${command}`, "UNKNOWN_COMMAND");
 }
@@ -223,6 +229,47 @@ async function revokeCommand(offerId, options, config, context) {
   const revocation = createOfferRevocation(record.offer, record.offer_private_key_pem, { reason: options.reason });
   const result = await resolverClient(config, context.fetchImpl).revokeOffer(offerId, revocation);
   print(context.stdout, { ok: true, ...result });
+}
+
+// Switching an offer off needs no lifecycle key: it is the way to stop an
+// offer whose key is lost. It can be undone with enable.
+async function disableCommand(offerId, options, config, context) {
+  const result = await resolverClient(config, context.fetchImpl).disableOffer(offerId, { reason: options.reason });
+  print(context.stdout, { ok: true, offer_id: result.offer_id, disabled: result.disabled, operator_disabled: result.operator_disabled });
+}
+
+async function enableCommand(offerId, config, context) {
+  const result = await resolverClient(config, context.fetchImpl).enableOffer(offerId);
+  print(context.stdout, { ok: true, offer_id: result.offer_id, disabled: result.disabled });
+}
+
+// Named resolver keys. Each needs an admin key, such as RESOLVER_API_KEY.
+async function keysCommand(action, keyId, options, config, context) {
+  const client = resolverClient(config, context.fetchImpl);
+  if (action === "list") {
+    const result = await client.listApiKeys();
+    print(context.stdout, { ok: true, keys: result.keys });
+    return;
+  }
+  if (action === "create") {
+    if (!options.name) throw cliError("--name is required", "MISSING_KEY_NAME");
+    if (!options.scope) throw cliError("--scope is required: read, manage or admin", "MISSING_KEY_SCOPE");
+    const result = await client.createApiKey({ name: options.name, scope: options.scope, expires_at: options["expires-at"] });
+    print(context.stdout, {
+      ok: true,
+      key: result.key,
+      token: result.token,
+      note: "store this key now: the resolver keeps only its hash and cannot show it again"
+    });
+    return;
+  }
+  if (action === "revoke") {
+    if (!keyId) throw cliError("key_id is required", "MISSING_KEY_ID");
+    const result = await client.revokeApiKey(keyId);
+    print(context.stdout, { ok: true, key: result.key });
+    return;
+  }
+  throw cliError(`unknown keys action: ${action ?? "(none)"}; use list, create or revoke`, "UNKNOWN_COMMAND");
 }
 
 function configuration(options, cwd) {
@@ -462,12 +509,21 @@ Usage:
   fiber-offers register OFFER_ID
   fiber-offers list
   fiber-offers revoke OFFER_ID [--reason TEXT]
+  fiber-offers disable OFFER_ID [--reason TEXT]
+  fiber-offers enable OFFER_ID
+  fiber-offers keys list
+  fiber-offers keys create --name NAME --scope read|manage|admin [--expires-at ISO_TIME]
+  fiber-offers keys revoke KEY_ID
+
+  revoke   is signed with the offer's own key and is permanent.
+  disable  needs only a resolver key with the manage scope, and enable undoes it.
+  keys     manages named resolver keys; it needs an admin key.
 
 Common options:
   --env-file PATH       Environment file to load (default: .env)
   --resolver-url URL    Public resolver URL
   --fiber-rpc-url URL   Host-reachable merchant FNN RPC URL
-  --api-key KEY         Resolver management key (prefer RESOLVER_API_KEY)
+  --api-key KEY         Resolver key (prefer RESOLVER_API_KEY)
   --keys-dir PATH       Lifecycle key directory (default: .fiber-offers/keys)
   -h, --help            Show this help
 

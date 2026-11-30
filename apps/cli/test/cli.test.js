@@ -5,7 +5,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import { ckbScriptHash, decodeOffer, verifyOfferRevocation } from "../../../packages/protocol/src/index.js";
+import {
+  ckbScriptHash,
+  createSignedOffer,
+  decodeOffer,
+  encodeOffer,
+  generateOfferKeyPair,
+  verifyOfferRevocation
+} from "../../../packages/protocol/src/index.js";
+import { MockInvoiceAdapter } from "../../resolver/src/invoice-adapter.js";
+import { createServer, InMemoryOfferStore } from "../../resolver/src/server.js";
 import { main } from "../src/index.js";
 
 const execFileAsync = promisify(execFile);
@@ -256,6 +265,68 @@ test("CLI creates token and recurring offers from flags", async () => {
     ["--description", "No amount", "--amount-min", "100", "--recurrence-interval", "daily", "--cap-cycles", "3"],
     "MISSING_RECURRENCE_AMOUNT"
   );
+});
+
+test("CLI manages named resolver keys and switches an offer off and on", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "fiber-offers-cli-keys-"));
+  const store = new InMemoryOfferStore();
+  const server = createServer({
+    store,
+    invoiceAdapter: new MockInvoiceAdapter(),
+    apiKey: "cli-root-key",
+    topologyClient: false,
+    enforceNodeOwnership: false,
+    workers: false,
+    logger: { error() {}, warn() {}, info() {} }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const resolverUrl = `http://127.0.0.1:${server.address().port}`;
+  const run = async (args, apiKey = "cli-root-key") => {
+    const output = captureOutput();
+    await main([...args, "--resolver-url", resolverUrl, "--api-key", apiKey, "--env-file", join(cwd, "none.env")], { cwd, stdout: output });
+    return JSON.parse(output.value);
+  };
+  try {
+    const keys = generateOfferKeyPair();
+    const offer = createSignedOffer(
+      {
+        node_id: `02${"e".repeat(64)}`,
+        public_key: keys.publicKeyPem,
+        resolver_url: resolverUrl,
+        network: "testnet",
+        assets: [{ asset_type: "ckb", symbol: "CKB" }],
+        amount_min: "1000"
+      },
+      keys.privateKeyPem
+    );
+    await store.upsertOffer(offer, encodeOffer(offer));
+
+    const created = await run(["keys", "create", "--name", "shop backend", "--scope", "manage"]);
+    assert.equal(created.ok, true);
+    assert.match(created.token, /^fok_/);
+    assert.match(created.note, /cannot show it again/);
+    const listed = await run(["keys", "list"]);
+    assert.deepEqual(listed.keys.map((key) => key.name), ["RESOLVER_API_KEY", "shop backend"]);
+
+    // The new key switches the offer off without the offer's lifecycle key.
+    const off = await run(["disable", offer.offer_id, "--reason", "lifecycle key lost"], created.token);
+    assert.equal(off.disabled, true);
+    assert.equal(off.operator_disabled.key_name, "shop backend");
+    assert.equal(off.operator_disabled.reason, "lifecycle key lost");
+    assert.equal((await run(["enable", offer.offer_id], created.token)).disabled, false);
+    // It cannot manage keys.
+    await assert.rejects(() => run(["keys", "list"], created.token), { code: "INSUFFICIENT_SCOPE" });
+
+    const revoked = await run(["keys", "revoke", created.key.id]);
+    assert.ok(revoked.key.revoked_at);
+    await assert.rejects(() => run(["disable", offer.offer_id], created.token), { code: "UNAUTHORIZED" });
+
+    await assert.rejects(() => run(["keys", "create", "--scope", "read"]), { code: "MISSING_KEY_NAME" });
+    await assert.rejects(() => run(["keys", "rotate"]), { code: "UNKNOWN_COMMAND" });
+    await assert.rejects(() => run(["disable"]), { code: "MISSING_OFFER_ID" });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 function captureOutput() {
