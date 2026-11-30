@@ -610,13 +610,16 @@
       <form id="operatorLoginForm" class="operator-login-box">
         <p class="eyebrow">Merchant access</p>
         <h2 id="operatorLoginTitle">Unlock operator workspace</h2>
-        <p>Enter this deployment's resolver API key. It is exchanged for a private session cookie and is not stored by the browser.</p>
+        <p id="operatorLoginIntro">Enter this deployment's resolver API key, or a named key made with it. It is exchanged for a private session cookie and is not stored by the browser.</p>
         <label>
           <span>Resolver API key</span>
           <input id="operatorApiKeyInput" name="api_key" type="password" autocomplete="current-password" required />
         </label>
         <p id="operatorLoginError" class="operator-login-error" role="alert" hidden></p>
-        <button class="primary" type="submit">Unlock workspace</button>
+        <div class="panel-actions">
+          <button class="primary" type="submit">Unlock workspace</button>
+          <button id="operatorLoginCancelButton" class="secondary" type="button" hidden>Cancel</button>
+        </div>
       </form>
     </dialog>
     <div id="toast" popover="manual" role="status" aria-live="polite"></div>
