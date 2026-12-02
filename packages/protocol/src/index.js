@@ -31,6 +31,9 @@ export const OFFER_LIMITS = Object.freeze({
   encoded_length: OFFER_PREFIX.length + Math.ceil((4096 * 8) / 5) + 6,
   description_bytes: 512,
   resolver_url_length: 512,
+  // Resolvers listed in `extensions.fallback_resolvers`, besides resolver_url.
+  // A payer may wait out a timeout at each one, so the list is short.
+  fallback_resolvers: 4,
   assets: 16,
   symbol_length: 16,
   // Canonical JSON of `metadata`, and of all extension fields together.
@@ -372,14 +375,15 @@ function normalizeOfferContent(input) {
     throw new FiberOfferError("single_use must be a boolean", "INVALID_SINGLE_USE");
   }
 
+  const resolverUrl = normalizeResolverUrl(input.resolver_url, network);
   const content = dropUndefined({
-    ...extensionFields(input),
+    ...extensionFields(input, network, resolverUrl),
     scheme: OFFER_SCHEME,
     version: 1,
     network,
     node_id: normalizeNodeId(input.node_id),
     public_key: normalizePublicKey(input.public_key),
-    resolver_url: normalizeResolverUrl(input.resolver_url, network),
+    resolver_url: resolverUrl,
     description: normalizeDescription(input.description),
     assets: normalizeAssets(input.assets),
     amount_min: optionalAmount(input.amount_min, "amount_min"),
@@ -663,6 +667,15 @@ function normalizePublicKey(value) {
   return ed25519PublicKey(value, "public_key").export({ type: "spki", format: "pem" }).trim();
 }
 
+// Every resolver the offer names, in the order a payer tries them:
+// resolver_url, then each of `extensions.fallback_resolvers`. Each is run by
+// the offer's merchant against the same node and the same records, so any of
+// them can serve any request for the offer.
+export function offerResolverUrls(offer) {
+  assertValidOffer(offer, { requireSignature: false });
+  return [offer.resolver_url, ...(offer.extensions?.fallback_resolvers ?? [])];
+}
+
 export function offerToPaymentLink(offer, baseUrl = offer.resolver_url) {
   assertValidOffer(offer, { requireSignature: true });
   return `${baseUrl.replace(/\/$/, "")}/pay/${offer.offer_id}`;
@@ -679,16 +692,52 @@ function isExtensionField(key) {
 }
 
 // Fields a reader may ignore: `extensions` and anything named `x_...`. They
-// are signed like everything else.
-function extensionFields(input) {
+// are signed like everything else. The one member this format defines inside
+// `extensions`, `fallback_resolvers`, is brought to its canonical form here, and
+// the size limit applies to that form.
+function extensionFields(input, network, resolverUrl) {
   const fields = Object.fromEntries(
     Object.entries(input).filter(([key, value]) => isExtensionField(key) && value !== undefined && value !== null)
   );
   if (fields.extensions !== undefined && !isPlainObject(fields.extensions)) {
     throw new FiberOfferError("extensions must be an object", "INVALID_EXTENSIONS");
   }
+  if (fields.extensions !== undefined && Object.hasOwn(fields.extensions, "fallback_resolvers")) {
+    const { fallback_resolvers: fallbacks, ...rest } = fields.extensions;
+    fields.extensions =
+      fallbacks === undefined
+        ? rest
+        : { ...rest, fallback_resolvers: normalizeFallbackResolvers(fallbacks, network, resolverUrl) };
+  }
   assertSignableJson(fields, "extensions", OFFER_LIMITS.extensions_bytes, { eachField: true });
   return fields;
+}
+
+// `extensions.fallback_resolvers`: 1 to 4 resolver URLs, each written as
+// resolver_url must be, none of them resolver_url itself and none listed twice.
+// A reader that does not know this member ignores it and uses resolver_url.
+function normalizeFallbackResolvers(value, network, resolverUrl) {
+  const field = "extensions.fallback_resolvers";
+  const refuse = (message, reason, details = {}) =>
+    new FiberOfferError(`${field} ${message}`, "INVALID_FALLBACK_RESOLVERS", { field, reason, ...details });
+  if (!Array.isArray(value)) throw refuse("must be a list of resolver URLs", "not_a_list");
+  if (value.length === 0) throw refuse("is left out when there are no fallback resolvers, not empty", "empty");
+  if (value.length > OFFER_LIMITS.fallback_resolvers) {
+    throw refuse(`lists at most ${OFFER_LIMITS.fallback_resolvers} resolvers`, "too_many", {
+      limit: OFFER_LIMITS.fallback_resolvers
+    });
+  }
+  const urls = value.map((url, index) => {
+    if (typeof url !== "string") {
+      throw new FiberOfferError(`${field}[${index}] must be a URL string`, "INVALID_URL", { field: `${field}[${index}]` });
+    }
+    return normalizeResolverUrl(url, network, `${field}[${index}]`);
+  });
+  for (const [index, url] of urls.entries()) {
+    if (url === resolverUrl) throw refuse("must not list resolver_url again", "same_as_resolver_url", { index });
+    if (urls.indexOf(url) !== index) throw refuse("lists a resolver twice", "duplicate", { index });
+  }
+  return urls;
 }
 
 function normalizeNodeId(value) {
@@ -713,10 +762,10 @@ function normalizeUnixTimestamp(value, field) {
 //
 // Plain http is accepted only where it cannot expose a payer: on the `dev`
 // network, or for a resolver on the same machine.
-function normalizeResolverUrl(value, network) {
-  const text = requiredString(value, "resolver_url");
+function normalizeResolverUrl(value, network, field = "resolver_url") {
+  const text = requiredString(value, field);
   const refuse = (cause) =>
-    new FiberOfferError("resolver_url must be a valid HTTP(S) URL", "INVALID_URL", { field: "resolver_url", cause });
+    new FiberOfferError(`${field} must be a valid HTTP(S) URL`, "INVALID_URL", { field, cause });
 
   let parsed;
   try {
@@ -731,9 +780,9 @@ function normalizeResolverUrl(value, network) {
   }
   if (parsed.protocol === "http:" && network !== "dev" && !isLoopbackHost(parsed.hostname)) {
     throw new FiberOfferError(
-      `resolver_url must use https on ${network}; http is accepted only on the dev network or for a local address`,
+      `${field} must use https on ${network}; http is accepted only on the dev network or for a local address`,
       "INSECURE_RESOLVER_URL",
-      { field: "resolver_url" }
+      { field }
     );
   }
   const normalized = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;

@@ -14,6 +14,7 @@
     "encoded_length": 6569,
     "description_bytes": 512,
     "resolver_url_length": 512,
+    "fallback_resolvers": 4,
     "assets": 16,
     "symbol_length": 16,
     "metadata_bytes": 2048,

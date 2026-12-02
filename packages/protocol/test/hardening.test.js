@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import test from "node:test";
 import {
+  assertValidOffer,
   base64UrlDecode,
   base64UrlEncode,
   buildUnsignedOffer,
@@ -16,6 +17,7 @@ import {
   generateOfferKeyPair,
   isEncodedOffer,
   OFFER_LIMITS,
+  offerResolverUrls,
   signOffer,
   signRecurrenceRequest,
   verifyOffer,
@@ -321,6 +323,84 @@ test("a resolver address is https, without credentials, query or fragment", () =
     assert.equal(build("http://[::1]:8787", network), "accepted", network);
   }
   assert.equal(build("http://offers.merchant.example", "dev"), "accepted");
+});
+
+test("fallback resolvers are signed, written like resolver_url, and listed in order", () => {
+  const keys = generateOfferKeyPair();
+  const withFallbacks = (fallback_resolvers, overrides = {}) =>
+    input(keys, { resolver_url: "https://offers.merchant.example", extensions: { fallback_resolvers }, ...overrides });
+  const build = (fallbacks, overrides) => codeOf(() => buildUnsignedOffer(withFallbacks(fallbacks, overrides)));
+
+  // Loose input is brought to canonical form, and the order is kept.
+  const offer = createSignedOffer(
+    withFallbacks(["https://Backup-2.Merchant.example/", "https://backup-1.merchant.example:8443/offers/"]),
+    keys.privateKeyPem
+  );
+  assert.deepEqual(offer.extensions.fallback_resolvers, [
+    "https://backup-2.merchant.example",
+    "https://backup-1.merchant.example:8443/offers"
+  ]);
+  assert.deepEqual(offerResolverUrls(offer), [
+    "https://offers.merchant.example",
+    "https://backup-2.merchant.example",
+    "https://backup-1.merchant.example:8443/offers"
+  ]);
+  assert.equal(verifyOffer(offer).ok, true);
+  assert.deepEqual(decodeOffer(encodeOffer(offer)), offer);
+  assert.deepEqual(offerResolverUrls(createSignedOffer(input(keys), keys.privateKeyPem)), ["https://resolver.example"]);
+
+  // The list is signed: reordered, shortened or extended, the offer no longer verifies.
+  for (const edit of [
+    (copy) => copy.extensions.fallback_resolvers.reverse(),
+    (copy) => copy.extensions.fallback_resolvers.pop(),
+    (copy) => copy.extensions.fallback_resolvers.push("https://attacker.example"),
+    (copy) => delete copy.extensions
+  ]) {
+    const tampered = structuredClone(offer);
+    edit(tampered);
+    assert.equal(verifyOffer(tampered).ok, false);
+  }
+
+  // Each entry obeys the rules of resolver_url, on the offer's network.
+  assert.equal(build(["https://user:secret@backup.merchant.example"]), "INVALID_URL");
+  assert.equal(build(["https://backup.merchant.example/?tenant=1"]), "INVALID_URL");
+  assert.equal(build([42]), "INVALID_URL");
+  assert.equal(build([""]), "MISSING_FIELD");
+  assert.equal(build(["http://backup.merchant.example"]), "INSECURE_RESOLVER_URL");
+  assert.equal(build(["http://backup.merchant.example"], { network: "dev" }), "accepted");
+  assert.equal(build(["http://127.0.0.1:8788"]), "accepted");
+  assert.equal(build([`https://backup.merchant.example/${"a".repeat(OFFER_LIMITS.resolver_url_length)}`]), "INVALID_URL");
+
+  // The list itself: present only when it lists something, short, no repeats.
+  const reason = (fallbacks) => {
+    try {
+      buildUnsignedOffer(withFallbacks(fallbacks));
+    } catch (error) {
+      assert.equal(error.code, "INVALID_FALLBACK_RESOLVERS");
+      return error.details.reason;
+    }
+    return "accepted";
+  };
+  assert.equal(reason([]), "empty");
+  assert.equal(reason("https://backup.merchant.example"), "not_a_list");
+  assert.equal(reason(null), "not_a_list");
+  assert.equal(reason({ 0: "https://backup.merchant.example" }), "not_a_list");
+  assert.equal(reason(["https://offers.merchant.example/"]), "same_as_resolver_url");
+  assert.equal(reason(["https://b.merchant.example", "https://B.merchant.example/"]), "duplicate");
+  const many = Array.from({ length: OFFER_LIMITS.fallback_resolvers + 1 }, (_, index) => `https://b${index}.merchant.example`);
+  assert.equal(reason(many.slice(0, -1)), "accepted");
+  assert.equal(reason(many), "too_many");
+  // The same host on another path is another resolver.
+  assert.equal(reason(["https://offers.merchant.example/backup"]), "accepted");
+
+  // Left out, it is simply absent; other members of extensions are untouched.
+  const plain = buildUnsignedOffer(input(keys, { extensions: { fallback_resolvers: undefined, note: "kept" } }));
+  assert.deepEqual(plain.extensions, { note: "kept" });
+
+  // An inbound offer must carry the list in canonical form already.
+  const loose = structuredClone(offer);
+  loose.extensions.fallback_resolvers[0] += "/";
+  assert.equal(codeOf(() => assertValidOffer(loose, { requireSignature: true })), "NON_CANONICAL_OFFER");
 });
 
 test("an offer's size is bounded by the format", () => {

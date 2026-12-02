@@ -64,7 +64,7 @@ Each field has exactly one valid spelling, its *canonical form*. A verifier MUST
 | `expiry` | no | A JSON integer of unix seconds, from 1 to 2^53 − 1. Invoice requests are refused once the current time is greater than it |
 | `single_use` | yes | A JSON boolean. See section 10 |
 | `metadata` | no | A JSON object of free-form content (2.5) |
-| `extensions`, `x_…` | no | Extension fields (2.5) |
+| `extensions`, `x_…` | no | Extension fields (2.5). `extensions.fallback_resolvers` is defined in 2.8 |
 | `offer_id` | yes | See 4.1 |
 | `signature` | yes | See 4.2 |
 
@@ -130,6 +130,18 @@ The canonical JSON of a signed offer is at most 4,096 bytes.
 ### 2.7 Versions
 
 A reader of this document MUST refuse an offer whose `scheme` is not `fiberoffer-v1` or whose `version` is not `1`. A later revision that only adds content a reader may ignore will define it inside `extensions`. A revision that changes or adds meaning will use a new `scheme` and `version`.
+
+### 2.8 Fallback resolvers
+
+`extensions.fallback_resolvers` is the one member of `extensions` this document defines. It names more resolvers for the offer, for a payer to use when `resolver_url` cannot be reached.
+
+- When present, it is a JSON array of 1 to 4 strings. Each is written as `resolver_url` must be (2.2), with the same rule for `http` on the offer's `network`.
+- No entry is the offer's `resolver_url`, and no entry appears twice. Entries are compared as strings, which is exact because each has one spelling.
+- The order is the merchant's order of preference.
+
+A reader that implements this section MUST refuse an offer whose `fallback_resolvers` breaks these rules, as it refuses a malformed `resolver_url`. A reader that does not implement it ignores the member like any other content of `extensions`, and uses `resolver_url` alone. The offer is valid for both.
+
+Listing a resolver is the merchant's claim that it is equivalent to `resolver_url`. Section 7.6 states what that requires of the resolvers, and section 9 how a payer uses the list.
 
 ## 3. Canonical JSON
 
@@ -476,6 +488,7 @@ A resolver reports the first matching failure. Statuses are those of the referen
 | `INVALID_AMOUNT`, `INVALID_INTEGER`, `INTEGER_TOO_LARGE`, `INVALID_AMOUNT_BOUNDS` | An amount or integer |
 | `INVALID_RECURRENCE`, `INVALID_RECURRENCE_INTERVAL`, `RECURRENCE_CAP_REQUIRED`, `RECURRENCE_AMOUNT_OUT_OF_BOUNDS`, `SINGLE_USE_RECURRENCE_CONFLICT` | The recurrence terms |
 | `INVALID_METADATA`, `INVALID_EXTENSIONS`, `INVALID_SIGNED_JSON`, `INVALID_CANONICAL_VALUE` | Free-form content, or text that is not well-formed Unicode |
+| `INVALID_FALLBACK_RESOLVERS` | `extensions.fallback_resolvers` is not a list of 1 to 4 resolvers, lists one twice, or lists `resolver_url` (2.8). `details.reason`: `not_a_list`, `empty`, `too_many`, `duplicate`, `same_as_resolver_url`. A malformed entry is reported as `INVALID_URL` or `INSECURE_RESOLVER_URL`, with `details.field` naming it, such as `extensions.fallback_resolvers[0]` |
 | `DESCRIPTION_TOO_LONG`, `OFFER_FIELD_TOO_LARGE`, `OFFER_TOO_LARGE` | A size limit |
 | `OFFER_ID_MISMATCH`, `INVALID_SIGNATURE`, `SIGNATURE_VERIFICATION_FAILED` | The ID or signature does not check out, or the signature could not be checked at all |
 | `OFFER_EXPIRY_IN_PAST`, `INVALID_PRIVATE_KEY` | A producer was asked for an offer that has already expired, or given a key it cannot sign with |
