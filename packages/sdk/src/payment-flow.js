@@ -49,7 +49,16 @@ export class FiberPaymentFlowClient {
       resolvers.canFailOver && !givenOptions.idempotencyKey
         ? { ...givenOptions, idempotencyKey: newIdempotencyKey() }
         : givenOptions;
-    const contact = (call) => resolvers.run(call);
+    // An error thrown on the way carries the key, so the caller can repeat
+    // the same request later.
+    const contact = async (call) => {
+      try {
+        return await resolvers.run(call);
+      } catch (error) {
+        if (options.idempotencyKey && error && typeof error === "object") error.idempotency_key ??= options.idempotencyKey;
+        throw error;
+      }
+    };
     const via = () => resolverReport(resolvers, options);
 
     const initialReadiness = options.skipInitialReadiness
@@ -67,7 +76,7 @@ export class FiberPaymentFlowClient {
       });
     }
 
-    const invoice = await contact((resolver) =>
+    const invoice = await requestInvoiceAcross(resolvers, contact, options, (resolver) =>
       resolver.requestInvoice(offerReference, request, invoiceRequestOptions(options))
     );
     const invoiceValue = invoice.invoice?.invoice ?? invoice.invoice;
@@ -319,15 +328,16 @@ export class FiberPaymentFlowClient {
     if (!offer || typeof this.resolver.forResolver !== "function") return new ResolverFailover([configured]);
 
     const urls = offerResolverUrls(offer);
-    let mine = urls.indexOf(configuredUrl);
-    if (mine === -1 && configuredUrl) mine = urls.findIndex((url) => originOf(url) === originOf(configuredUrl));
-    // A resolver the offer does not list, allowed by allowResolverMismatch.
-    if (mine === -1 && configuredUrl) return new ResolverFailover([configured]);
+    const listed = (url) => ({ url, client: this.resolver.forResolver(url) });
+    if (!configuredUrl) return new ResolverFailover(urls.map(listed));
 
-    const entries = urls.map((url, index) =>
-      index === mine ? { url, client: this.resolver } : { url, client: this.resolver.forResolver(url) }
-    );
-    return new ResolverFailover(mine > 0 ? [entries[mine], ...entries.filter((_, index) => index !== mine)] : entries);
+    const mine = urls.indexOf(configuredUrl);
+    if (mine !== -1) return new ResolverFailover([configured, ...urls.filter((_, index) => index !== mine).map(listed)]);
+    // Listed only by its host, under another path, which the origin check
+    // allows: tried first under its own address, then every listed resolver.
+    // Not listed at all, which only allowResolverMismatch allows: alone.
+    const sameOrigin = urls.some((url) => originOf(url) === originOf(configuredUrl));
+    return new ResolverFailover(sameOrigin ? [configured, ...urls.map(listed)] : [configured]);
   }
 
   // Checks that need no network: the resolver being used is one the offer
@@ -474,6 +484,31 @@ function assertVerifiedOffer(offer) {
     throw error;
   }
   return offer;
+}
+
+// The invoice request, through the failover. A resolver that timed out may
+// still be issuing the invoice. The next resolver, reading the same records,
+// then answers 409 INVOICE_REQUEST_IN_PROGRESS for the same key; asked again a
+// little later, it returns the invoice the first one issued. So when this
+// request moved on from a resolver that was down, that answer is waited out a
+// few times instead of being reported.
+async function requestInvoiceAcross(resolvers, contact, options, call) {
+  const delays = options.inProgressRetryDelaysMs ?? [1000, 2000, 4000];
+  const failuresBefore = resolvers.failures.length;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await contact(call);
+    } catch (error) {
+      const movedOn = resolvers.failures.length > failuresBefore;
+      if (error?.code !== "INVOICE_REQUEST_IN_PROGRESS" || !movedOn || attempt >= delays.length) throw error;
+      await wait(delays[attempt], options);
+    }
+  }
+}
+
+function wait(ms, options) {
+  if (typeof options.sleep === "function") return options.sleep(ms);
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // Which resolver the result came from, the idempotency key the requests

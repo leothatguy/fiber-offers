@@ -517,6 +517,49 @@ test("persists browser approvals and retries failed recurring attempts", async (
   assert.equal(calls, 2);
 });
 
+test("a subscription whose resolvers are down is retried later and does not hold up the others", async () => {
+  const down = recurringOffer({ interval: "daily", amount: "1000", cap_cycles: 3 });
+  const healthy = recurringOffer({ interval: "daily", amount: "1000", cap_cycles: 3 });
+  const current = new Date("2026-01-01T00:00:00.000Z");
+  const executed = [];
+  const scheduler = new FiberRecurringPaymentScheduler({
+    paymentFlow: {
+      async preparePayment(offer) {
+        if (offer.offer_id === down.offer_id) {
+          throw Object.assign(new Error("Fiber Offers resolver could not be reached"), {
+            code: "RESOLVER_UNREACHABLE",
+            resolver_failures: [{ resolver_url: "https://resolver.example", code: "RESOLVER_UNREACHABLE" }]
+          });
+        }
+        return { ok: true, status: "ready_to_send", invoice: { payment_hash: "0xhash" } };
+      },
+      async executePrepared(prepared) {
+        executed.push(prepared);
+        return { ok: true, status: "payment_succeeded", payment_hash: "0xhash" };
+      }
+    },
+    store: new InMemoryRecurringApprovalStore(),
+    retryDelayMs: 60_000,
+    now: () => current
+  });
+  const first = await scheduler.approve(down);
+  const second = await scheduler.approve(healthy);
+
+  const results = await scheduler.runDue();
+  const failed = await scheduler.store.get(first.id);
+  const paid = await scheduler.store.get(second.id);
+
+  assert.equal(results.length, 2);
+  assert.equal(executed.length, 1);
+  assert.equal(paid.cycles_paid, 1);
+  assert.equal(failed.cycles_paid, 0);
+  assert.equal(failed.consecutive_failures, 1);
+  assert.equal(failed.next_retry_at, "2026-01-01T00:01:00.000Z");
+  assert.equal(failed.last_error.code, "RESOLVER_UNREACHABLE");
+  assert.deepEqual(failed.last_error.resolver_failures, [{ resolver_url: "https://resolver.example", code: "RESOLVER_UNREACHABLE" }]);
+  assert.equal(failed.attempts.at(-1).status, "prepare_failed");
+});
+
 function recurringOffer(recurrence) {
   const keys = generateOfferKeyPair();
   return createSignedOffer(

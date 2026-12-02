@@ -437,6 +437,66 @@ test("SDK accepts any resolver the offer lists, starts with the one it was given
   });
 });
 
+test("SDK waits for an invoice a timed-out resolver is still issuing, and gets it from the fallback", async () => {
+  // The first resolver takes longer to mint than the payer waits. The fallback
+  // reads the same records and first finds that request still in progress.
+  await withFallbackPair({ slowFirstMintMs: 600 }, async ({ primaryUrl, fallbackUrl, ledger, offer, fetchImpl, client }) => {
+    const payer = fakePayerNode({ ledger });
+    const resolver = new FiberOffersClient({ resolverUrl: primaryUrl, fetchImpl, timeoutMs: 200 });
+    const flow = new FiberPaymentFlowClient({ resolverClient: resolver, paymentClient: payer });
+
+    const paid = await flow.payOffer(offer, { amount: "1000", asset }, { execute: true, inProgressRetryDelaysMs: [300, 300, 300, 300] });
+    const resolutions = await client.getResolutions(offer.offer_id);
+
+    assert.equal(paid.status, "payment_sent", JSON.stringify(paid.failure));
+    assert.equal(paid.resolver_url, fallbackUrl);
+    assert.deepEqual(paid.resolver_failures, [{ resolver_url: primaryUrl, code: "RESOLVER_TIMEOUT" }]);
+    assert.equal(paid.invoice.idempotent_replay, true);
+    assert.equal(resolutions.resolutions.length, 1);
+    assert.deepEqual(payer.sent, [resolutions.resolutions[0].invoice.invoice]);
+  });
+
+  // Not waited out for long enough: the error says what happened and carries
+  // the key the flow made, so the same payment can be picked up later.
+  await withFallbackPair({ slowFirstMintMs: 600 }, async ({ primaryUrl, ledger, offer, fetchImpl }) => {
+    const flow = new FiberPaymentFlowClient({
+      resolverClient: new FiberOffersClient({ resolverUrl: primaryUrl, fetchImpl, timeoutMs: 200 }),
+      paymentClient: fakePayerNode({ ledger })
+    });
+    const failure = await flow
+      .payOffer(offer, { amount: "1000", asset }, { execute: true, inProgressRetryDelaysMs: [] })
+      .catch((error) => error);
+    assert.equal(failure.code, "INVOICE_REQUEST_IN_PROGRESS");
+    assert.equal(failure.status, 409);
+    assert.match(failure.idempotency_key, /^pay-[0-9a-f]{32}$/);
+    assert.deepEqual(failure.resolver_failures, [{ resolver_url: primaryUrl, code: "RESOLVER_TIMEOUT" }]);
+
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    const resumed = await flow.payOffer(offer, { amount: "1000", asset }, { execute: true, idempotencyKey: failure.idempotency_key });
+    assert.equal(resumed.status, "payment_sent");
+    assert.equal(resumed.invoice.idempotent_replay, true);
+  });
+});
+
+test("SDK tries a resolver it was given by host only under its own address, then every listed one", async () => {
+  await withFallbackPair({ outage: "unreachable", primaryPath: "/fiber" }, async ({ primaryUrl, fallbackUrl, ledger, offer, requests, fetchImpl }) => {
+    // The offer names <host>/fiber; the wallet was given <host> alone.
+    const hostOnly = new URL(primaryUrl).origin;
+    const flow = new FiberPaymentFlowClient({
+      resolverClient: new FiberOffersClient({ resolverUrl: hostOnly, fetchImpl }),
+      paymentClient: fakePayerNode({ ledger })
+    });
+    const paid = await flow.payOffer(offer, { amount: "1000", asset }, { execute: true });
+    assert.equal(paid.status, "payment_sent");
+    assert.deepEqual(
+      paid.resolver_failures.map((failure) => failure.resolver_url),
+      [hostOnly, primaryUrl]
+    );
+    assert.equal(paid.resolver_url, fallbackUrl);
+    assert.ok(requests.some((url) => url.startsWith(`${primaryUrl}/offers/`)), "the signed address was tried too");
+  });
+});
+
 // Starts the fallback resolver, and in front of it a first resolver that is
 // down as `outage` says: "unreachable" (nothing listens), "timeout" (accepts
 // and never answers), "503" or "429" (answers every request so), or, with
@@ -472,8 +532,19 @@ async function withFallbackPair(options, callback) {
   let primaryUrl;
   if (options.loseInvoiceAnswer) {
     primaryUrl = await listen(resolverServer());
+  } else if (options.slowFirstMintMs) {
+    // Shares the store; its node is slow, so the payer gives up first.
+    const slow = new LedgerInvoiceAdapter(ledger);
+    const mint = slow.createInvoice.bind(slow);
+    slow.createInvoice = async (input) => {
+      await new Promise((resolve) => setTimeout(resolve, options.slowFirstMintMs));
+      return mint(input);
+    };
+    primaryUrl = await listen(
+      createServer({ store, invoiceAdapter: slow, topologyClient: false, workers: false, logger: { error() {}, info() {}, warn() {} } })
+    );
   } else if (options.outage === "unreachable") {
-    primaryUrl = await closedPort();
+    primaryUrl = `${await closedPort()}${options.primaryPath ?? ""}`;
   } else {
     const http = await import("node:http");
     primaryUrl = await listen(

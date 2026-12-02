@@ -279,8 +279,16 @@ shares the same records and would answer the same way.
 - The result says which resolver answered (`resolver_url`), which were skipped
   and why (`resolver_failures`: `resolver_url`, `code`, `status`), and the key
   used (`idempotency_key`). Keep the key to retry the same payment later.
-- When every resolver is down, the last error is thrown with
-  `error.resolver_failures` listing each one.
+- A resolver that timed out may still be issuing the invoice. The next one,
+  reading the same records, then answers `409 INVOICE_REQUEST_IN_PROGRESS`.
+  The flow waits and asks it again with the same key, by default after 1, 2
+  and 4 seconds (`inProgressRetryDelaysMs`), and gets the invoice the first
+  one issued.
+- When the flow throws, the error carries `idempotency_key`, and once a
+  resolver has been skipped, `resolver_failures` too. When every resolver is
+  down, the last outage is thrown. Repeat the payment later with
+  `idempotencyKey: error.idempotency_key` to pick up an invoice that was issued
+  meanwhile rather than hold a second one.
 
 Each resolver gets the full `timeoutMs` (30 seconds by default) before the flow
 moves on, so a wallet that wants to fail over quickly should set a shorter one.

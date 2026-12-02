@@ -18,7 +18,9 @@ export function isResolverOutage(error) {
 // Runs requests against a list of resolvers, one at a time, until one answers.
 // Each entry is { url, client }. The first request starts at the first entry;
 // later ones start at the resolver that answered last, then go through the
-// others in list order, leaving those that already failed for last.
+// others in list order, leaving those that were down for last. A resolver that
+// answers with a refusal has answered: it is up, and the request goes no
+// further.
 export class ResolverFailover {
   constructor(entries) {
     if (!Array.isArray(entries) || entries.length === 0) throw new Error("ResolverFailover needs at least one resolver");
@@ -39,25 +41,27 @@ export class ResolverFailover {
   }
 
   // Calls `operation(client)` for each resolver in turn. Throws the first error
-  // that is not an outage. When every resolver is down, throws the last outage,
-  // with `resolver_failures` listing them all.
+  // that is not an outage. When every resolver is down, throws the last outage.
+  // Either way, once any resolver has been skipped, the error carries
+  // `resolver_failures` listing each one.
   async run(operation) {
-    const others = this.entries.map((_, index) => index).filter((index) => index !== this.current);
-    const order = [
-      this.current,
-      ...others.filter((index) => !this.failed.has(index)),
-      ...others.filter((index) => this.failed.has(index))
-    ];
+    const rank = (index) => (this.failed.has(index) ? 2 : 0) + (index === this.current ? 0 : 1);
+    const order = this.entries.map((_, index) => index).sort((a, b) => rank(a) - rank(b) || a - b);
     let outage;
     for (const index of order) {
       const entry = this.entries[index];
       try {
         const result = await operation(entry.client);
-        this.current = index;
-        this.failed.delete(index);
+        this.#answered(index);
         return result;
       } catch (error) {
-        if (!this.canFailOver || !isResolverOutage(error)) throw error;
+        if (!this.canFailOver || !isResolverOutage(error)) {
+          if (Number.isInteger(error?.status)) this.#answered(index);
+          if (this.failures.length > 0 && error && typeof error === "object") {
+            error.resolver_failures = [...this.failures];
+          }
+          throw error;
+        }
         this.failed.add(index);
         this.failures.push({
           resolver_url: entry.url,
@@ -69,6 +73,11 @@ export class ResolverFailover {
     }
     outage.resolver_failures = [...this.failures];
     throw outage;
+  }
+
+  #answered(index) {
+    this.current = index;
+    this.failed.delete(index);
   }
 }
 

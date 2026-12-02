@@ -1156,6 +1156,15 @@ export interface FiberPaymentFlowOptions extends FiberSendPaymentOptions {
    * request repeated at another resolver is recognised as the same request.
    */
   idempotencyKey?: string;
+  /**
+   * After moving on from a resolver that was down, how long to wait before
+   * each repeat of an invoice request the next resolver reports as still in
+   * progress (409 INVOICE_REQUEST_IN_PROGRESS): the first resolver may still
+   * be issuing it. Default [1000, 2000, 4000]. [] reports it at once.
+   */
+  inProgressRetryDelaysMs?: number[];
+  /** Waits `ms`; for tests. Used for the waits above and by `confirm`. */
+  sleep?(ms: number): Promise<void>;
   execute?: boolean;
   skipInitialReadiness?: boolean;
   requireInitialReadiness?: boolean;
