@@ -728,8 +728,8 @@ function normalizeFallbackResolvers(value, network, resolverUrl) {
     });
   }
   const urls = value.map((url, index) => {
-    if (typeof url !== "string") {
-      throw new FiberOfferError(`${field}[${index}] must be a URL string`, "INVALID_URL", { field: `${field}[${index}]` });
+    if (typeof url !== "string" || url.trim() === "") {
+      throw new FiberOfferError(`${field}[${index}] must be a URL`, "INVALID_URL", { field: `${field}[${index}]` });
     }
     return normalizeResolverUrl(url, network, `${field}[${index}]`);
   });

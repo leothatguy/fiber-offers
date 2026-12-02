@@ -365,7 +365,8 @@ test("fallback resolvers are signed, written like resolver_url, and listed in or
   assert.equal(build(["https://user:secret@backup.merchant.example"]), "INVALID_URL");
   assert.equal(build(["https://backup.merchant.example/?tenant=1"]), "INVALID_URL");
   assert.equal(build([42]), "INVALID_URL");
-  assert.equal(build([""]), "MISSING_FIELD");
+  assert.equal(build([""]), "INVALID_URL");
+  assert.equal(build(["   "]), "INVALID_URL");
   assert.equal(build(["http://backup.merchant.example"]), "INSECURE_RESOLVER_URL");
   assert.equal(build(["http://backup.merchant.example"], { network: "dev" }), "accepted");
   assert.equal(build(["http://127.0.0.1:8788"]), "accepted");

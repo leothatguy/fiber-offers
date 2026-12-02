@@ -114,7 +114,7 @@ With neither bound, a payer may pay any amount. With `amount_min` equal to `amou
 
 `metadata`, `extensions` and any field whose name begins `x_` carry content this format does not define. They are part of the signed offer.
 
-- A reader MAY ignore them. Nothing in them changes the meaning of the fields above. This is the only place for additions a reader may ignore.
+- Apart from the one member this document defines inside `extensions` (2.8), a reader MAY ignore them, and nothing in them changes the meaning of the fields above. This is the only place for additions a reader may ignore.
 - `metadata` and `extensions` are JSON objects. A field named `x_…` may hold any JSON value except `null`.
 - Numbers in them MUST be integers with absolute value at most 2^53 − 1. Write a decimal as a string.
 - Nothing in them is deeper than depth 8. The value of `metadata`, of `extensions` or of an `x_…` field is at depth 0; a member of an object, or an element of an array, is one deeper than the object or array that holds it. An empty object or array at depth 8 is therefore allowed, and one that holds anything is not.
@@ -136,10 +136,10 @@ A reader of this document MUST refuse an offer whose `scheme` is not `fiberoffer
 `extensions.fallback_resolvers` is the one member of `extensions` this document defines. It names more resolvers for the offer, for a payer to use when `resolver_url` cannot be reached.
 
 - When present, it is a JSON array of 1 to 4 strings. Each is written as `resolver_url` must be (2.2), with the same rule for `http` on the offer's `network`.
-- No entry is the offer's `resolver_url`, and no entry appears twice. Entries are compared as strings, which is exact because each has one spelling.
+- No entry is the offer's `resolver_url`, and no entry appears twice. Entries are compared as strings, which is exact because each has one spelling. An entry that is not in canonical form is refused either way; a verifier may report it as not canonical, or, when its canonical form repeats `resolver_url` or another entry, as `INVALID_FALLBACK_RESOLVERS`.
 - The order is the merchant's order of preference.
 
-A reader that implements this section MUST refuse an offer whose `fallback_resolvers` breaks these rules, as it refuses a malformed `resolver_url`. A reader that does not implement it ignores the member like any other content of `extensions`, and uses `resolver_url` alone. The offer is valid for both.
+A verifier MUST refuse an offer whose `fallback_resolvers` breaks these rules, as it refuses a malformed `resolver_url`: they are rules of this section, which 4.3 applies. A reader written before this member was defined ignores it, like any other content of `extensions`, and uses `resolver_url` alone. It may accept an offer with a malformed list, which a current verifier refuses, and refuses no offer a current verifier accepts. The list adds addresses that may serve the offer; it does not change what `resolver_url` means.
 
 Listing a resolver is the merchant's claim that it is equivalent to `resolver_url`. Section 7.6 states what that requires of the resolvers, and section 9 how a payer uses the list.
 
@@ -355,6 +355,7 @@ A payer holding an offer with fallback resolvers (2.8):
 - MAY send a request to the next resolver when the one it tried could not be reached, did not answer in time, or answered with a `5xx` status.
 - MUST NOT send it to another resolver after a `4xx` answer. Every listed resolver shares the same records (7.6), so another would answer the same way, and moving on would turn a refusal into a second attempt.
 - MUST send the same `Idempotency-Key` with an invoice request at every resolver it tries, and SHOULD send one whenever it may move on. A resolver that issued an invoice before its answer was lost then lets the next one return that invoice, instead of issuing a second one that would hold a single-use offer or a cycle (sections 10 and 11).
+- MAY repeat the request at the same resolver, after a short wait, when it answers `409 INVOICE_REQUEST_IN_PROGRESS` after the payer moved on from one that did not answer in time: the first resolver may still be issuing the invoice, and once it has, the repeat returns it.
 - Applies every check of this section to the offer and invoice whichever resolver it used. A fallback resolver is trusted no more than `resolver_url`.
 
 ## 10. Resolutions and single-use offers
