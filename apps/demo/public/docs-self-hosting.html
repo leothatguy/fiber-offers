@@ -64,7 +64,7 @@ npm run cli -- init \
                 <tr><td><code>POSTGRES_PASSWORD</code></td><td>Protects the merchant database.</td><td>Database and resolver deployment only.</td></tr>
                 <tr><td><code>FIBER_RPC_HOST</code> / <code>FIBER_RPC_PORT</code></td><td>Selects the private merchant node endpoint used by the Docker relay.</td><td>Server environment only.</td></tr>
                 <tr><td><code>RESOLVER_PUBLIC_URL</code></td><td>Sets the public origin embedded in offers and payment links.</td><td>Server environment; must be the final HTTPS origin.</td></tr>
-                <tr><td><code>RESOLVER_FALLBACK_URLS</code></td><td>Your other resolvers, signed into new offers for wallets to use when this one is down. Each must use the same database and Fiber node.</td><td>Server environment, the same list on every resolver. Optional.</td></tr>
+                <tr><td><code>RESOLVER_FALLBACK_URLS</code></td><td>Your other resolvers, signed into new offers for wallets to use when this one is down. Each must use the same database and Fiber node; the bundled Compose stack runs its own database, so run a second resolver with the shared <code>DATABASE_URL</code> instead.</td><td>Server environment, the same list on every resolver. Optional.</td></tr>
               </tbody>
             </table>
             <div class="callout callout-warning"><strong>Development defaults</strong><span>The fallback Docker secrets are for local demonstration. Run <code>cli init</code> or use a secret manager before exposing a deployment publicly. Preserve the encryption key while encrypted records exist.</span></div>

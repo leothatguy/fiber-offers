@@ -495,13 +495,14 @@ in time, or answers with a `5xx`. An offer then no longer depends on one host,
 one domain or one proxy.
 
 A fallback resolver is another copy of this resolver that payers can use in
-place of the first. The specification (7.6) requires it to share everything a
-payment depends on:
+place of the first. The specification (7.6) requires the same node and the
+same records; in this resolver that means these settings:
 
 | Setting | On every resolver of the merchant |
 | --- | --- |
 | `DATABASE_URL` | The same PostgreSQL database. The JSON file store cannot be shared |
-| `FIBER_RPC_URL` and its credentials | The same Fiber node |
+| `FIBER_RPC_URL` and its credentials | The same Fiber node. Never run a second copy of the node itself |
+| `FIBER_UDT_SCRIPTS` or `FIBER_UDT_SCRIPTS_FILE` | The same token scripts. Otherwise a fallback answers `422 ASSET_SCRIPT_NOT_CONFIGURED` for a token offer, and wallets do not move on from a `4xx` |
 | `RESOLVER_SECRET_ENCRYPTION_KEY` | The same key, so each can read the webhook secrets the others stored |
 | `RESOLVER_API_KEY` | The same key, so operator sign-ins work at each |
 | `RESOLVER_PUBLIC_URL` | Its own address, the one listed in offers |
@@ -528,13 +529,28 @@ RESOLVER_PUBLIC_URL=https://offers.merchant-backup.example
 RESOLVER_FALLBACK_URLS=https://offers.merchant.example,https://offers.merchant-backup.example
 ```
 
+The bundled Compose files start their own PostgreSQL container and give the
+resolver its address; they do not read `DATABASE_URL` from `.env`. A second
+stack started with them on another host therefore gets a new, empty database,
+and payers who fail over to it are told the offer does not exist. Run a
+fallback resolver from the image, or with `npm start`, with `DATABASE_URL` set
+to the shared database (the first host's, reachable over a private network or
+a tunnel, or a managed PostgreSQL that both use), and without the
+`fiber-node` service of `docker-compose.production.yml`: the merchant's node
+must run once.
+
 Offers a resolver makes itself list the others from `RESOLVER_FALLBACK_URLS`,
 leaving its own address out, and `fiber-offers create` reads the same variable
 (or `--fallback-resolver`). Register each offer once; the others read it from
-the database. Run the background workers once for the whole set: either one
-resolver with `RESOLVER_WORKERS_ENABLED=true`, or the shared worker of
-[Redis and BullMQ](#redis-and-bullmq). Rate limits are per resolver unless the
-resolvers share `REDIS_URL`.
+the database.
+
+Keep the background workers running on every resolver. Webhooks are delivered
+and invoices settled only by worker passes, so a worker on one host alone would
+leave payments taken through the others unannounced while that host is down.
+Several workers on one PostgreSQL database never claim the same work
+([What a pass does](#what-a-pass-does)). With `REDIS_URL`, run the shared worker
+of [Redis and BullMQ](#redis-and-bullmq) on more than one host for the same
+reason. Rate limits are per resolver unless the resolvers share `REDIS_URL`.
 
 The list is fixed when an offer is signed. A resolver added later appears only
 in offers made after it; to move existing offers to it, make new ones and revoke
