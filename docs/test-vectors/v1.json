@@ -1,7 +1,7 @@
 {
   "title": "Fiber Offers v1 conformance test vectors",
   "format": "fiberoffer-v1",
-  "vectors_version": 2,
+  "vectors_version": 3,
   "notes": [
     "Every value here is fixed. An implementation conforms when it reproduces each output and refuses each invalid case.",
     "Error codes are those of the reference implementation (@fiber-offers/protocol). Another implementation must refuse the same cases; matching the code is recommended, not required.",
@@ -523,6 +523,46 @@
       "canonical_json": "{\"amount_max\":\"100000000\",\"amount_min\":\"100000000\",\"assets\":[{\"asset_type\":\"ckb\",\"symbol\":\"CKB\"}],\"description\":\"Coffee checkout\",\"network\":\"dev\",\"node_id\":\"02abababababababababababababababababababababababababababababababab\",\"offer_id\":\"0xc5a872c20d237863c254a26fdfbc00c408ce3600791ee9a01ef74ed0afe3ef62\",\"public_key\":\"-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAEqKQUROquK7wo6rBTY3pm/813fZIlifJ23yiSVAAaFA=\\n-----END PUBLIC KEY-----\",\"resolver_url\":\"http://resolver.internal:8787\",\"scheme\":\"fiberoffer-v1\",\"signature\":{\"scheme\":\"ed25519\",\"value\":\"d-6iXs78DXXHbsdROOUwtnidttsPntOqd8Pc0BHW1Zv04zdkHa5Por8Q3aE7tXaoWG9B1htR2r96nNwuPaEPCw\"},\"single_use\":false,\"version\":1}",
       "encoded": "fbroffer10v3xzmt0w4h8ghmdv9uzyw3zxycrqvpsxqcrqvpz9s3xzmt0w4h8ghmdd9hzyw3zxycrqvpsxqcrqvpz9s3xzumnv468xg36tdajyctnwdjhghm509cx2g36yf3kkc3z9s38x7tdvfhkcg36yfp5ks3z04wjcgnyv4ekxunfwp6xjmmwygazysm0venx2efqvd5x2cmtda6hgg3vyfhx2arhdaexkg36yfjx2a3z9s3xummyv40kjepz8g3rqvnpvfskyctzv93xzcnpvfskyctzv93xzcnpvfskyctzv93xzcnpvfskyctzv93xzcnpvfskyctzv93xzcnpvfskyctzv93xzcnpvfskyg3vyfhkven9wf0kjepz8g3rq7rrx4snsdejvverqepjxvmnsd3nvver2drpxgmxverxvf3nqvrrxscrscm9xvmrqvph8yck2efevycrzetxxu6x2epsv9nx2vm9vcmryg3vyfc82cnvd93476m90y3r5g3d95kj6t2zg4r5jn3q2p25ynzfgvsyk32e95kj6tfdt3hy6sm0wap9zk2yfve9va6p09z5z3t3fdg425j0w965kdmhdum8ysj5tyehqmf08qcnxej6f9kxjej2xgehj62n2eq5zc2xgy74cm3d95kj6t29fezzq5z4gfxyjseqfdz4jtfd95kj6g3vyfex2um0d3mx2ujlw4excg36yf58gars8ghj7un9wdhkcan9wghxjmn5v4exuctv8gurwwphygkzyumrdpjk6efz8g3xv6tzv4ex7enxv4ez6a33ygkzyumfvahxzar4wfjjywnmyfekx6r9d4jjyw3zv4jrydf4xyujytpzweskcat9ygazyepdxe54sueh8pz9skzgvfekg5j0fa2hwarwd9j8garn2ph8gnm3vsu9qcesgfy9wv26wccrg7nyddyxzd2sdaers5fnv9znwazcv9h4w3eeggcksazjxferjdnwfemh25rpg4gyxaez05kzyumfdenkce2lw4ek2g36veskcum99s38vetjwd5k7m3z8gch6n25qs6",
       "encoded_uppercase": "FBROFFER10V3XZMT0W4H8GHMDV9UZYW3ZXYCRQVPSXQCRQVPZ9S3XZMT0W4H8GHMDD9HZYW3ZXYCRQVPSXQCRQVPZ9S3XZUMNV468XG36TDAJYCTNWDJHGHM509CX2G36YF3KKC3Z9S38X7TDVFHKCG36YFP5KS3Z04WJCGNYV4EKXUNFWP6XJMMWYGAZYSM0VENX2EFQVD5X2CMTDA6HGG3VYFHX2ARHDAEXKG36YFJX2A3Z9S3XUMMYV40KJEPZ8G3RQVNPVFSKYCTZV93XZCNPVFSKYCTZV93XZCNPVFSKYCTZV93XZCNPVFSKYCTZV93XZCNPVFSKYCTZV93XZCNPVFSKYCTZV93XZCNPVFSKYG3VYFHKVEN9WF0KJEPZ8G3RQ7RRX4SNSDEJVVERQEPJXVMNSD3NVVER2DRPXGMXVERXVF3NQVRRXSCRSCM9XVMRQVPH8YCK2EFEVYCRZETXXU6X2EPSV9NX2VM9VCMRYG3VYFC82CNVD93476M90Y3R5G3D95KJ6T2ZG4R5JN3Q2P25YNZFGVSYK32E95KJ6TFDT3HY6SM0WAP9ZK2YFVE9VA6P09Z5Z3T3FDG425J0W965KDMHDUM8YSJ5TYEHQMF08QCNXEJ6F9KXJEJ2XGEHJ62N2EQ5ZC2XGY74CM3D95KJ6T29FEZZQ5Z4GFXYJSEQFDZ4JTFD95KJ6G3VYFEX2UM0D3MX2UJLW4EXCG36YF58GARS8GHJ7UN9WDHKCAN9WGHXJMN5V4EXUCTV8GURWWPHYGKZYUMRDPJK6EFZ8G3XV6TZV4EX7ENXV4EZ6A33YGKZYUMFVAHXZAR4WFJJYWNMYFEKX6R9D4JJYW3ZV4JRYDF4XYUJYTPZWESKCAT9YGAZYEPDXE54SUEH8PZ9SKZGVFEKG5J0FA2HWARWD9J8GARN2PH8GNM3VSU9QCESGFY9WV26WCCRG7NYDDYXZD2SDAERS5FNV9ZNWAZCV9H4W3EEGGCKSAZJXFERJDNWFEMH25RPG4GYXAEZ05KZYUMFDENKCE2LW4EK2G36VESKCUM99S38VETJWD5K7M3Z8GCH6N25QS6"
+    },
+    {
+      "name": "fallback resolvers",
+      "note": "extensions.fallback_resolvers lists more resolvers, in the order a payer tries them after resolver_url. A reader that does not know the member ignores it.",
+      "offer": {
+        "extensions": {
+          "fallback_resolvers": [
+            "https://backup.merchant.example",
+            "https://pay.other-host.example/fiber"
+          ]
+        },
+        "scheme": "fiberoffer-v1",
+        "version": 1,
+        "network": "testnet",
+        "node_id": "02abababababababababababababababababababababababababababababababab",
+        "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAEqKQUROquK7wo6rBTY3pm/813fZIlifJ23yiSVAAaFA=\n-----END PUBLIC KEY-----",
+        "resolver_url": "https://offers.merchant.example",
+        "description": "Coffee checkout",
+        "assets": [
+          {
+            "asset_type": "ckb",
+            "symbol": "CKB"
+          }
+        ],
+        "amount_min": "100000000",
+        "amount_max": "100000000",
+        "single_use": false,
+        "offer_id": "0xf080993f71fa871ac264094ed40fdab96f5e908f46b354aa17fa937bc8cb2b7b",
+        "signature": {
+          "scheme": "ed25519",
+          "value": "v5eeawvH1Lwc3q2KEHAnLt1L4danYPGahhEkQIdK74HjjUryhSUHkVVbz_Yqvl68rn5FnNe2dbxYXPsnslyOAg"
+        }
+      },
+      "id_preimage": "{\"amount_max\":\"100000000\",\"amount_min\":\"100000000\",\"assets\":[{\"asset_type\":\"ckb\",\"symbol\":\"CKB\"}],\"description\":\"Coffee checkout\",\"extensions\":{\"fallback_resolvers\":[\"https://backup.merchant.example\",\"https://pay.other-host.example/fiber\"]},\"network\":\"testnet\",\"node_id\":\"02abababababababababababababababababababababababababababababababab\",\"public_key\":\"-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAEqKQUROquK7wo6rBTY3pm/813fZIlifJ23yiSVAAaFA=\\n-----END PUBLIC KEY-----\",\"resolver_url\":\"https://offers.merchant.example\",\"scheme\":\"fiberoffer-v1\",\"single_use\":false,\"version\":1}",
+      "offer_id": "0xf080993f71fa871ac264094ed40fdab96f5e908f46b354aa17fa937bc8cb2b7b",
+      "signing_payload": "{\"amount_max\":\"100000000\",\"amount_min\":\"100000000\",\"assets\":[{\"asset_type\":\"ckb\",\"symbol\":\"CKB\"}],\"description\":\"Coffee checkout\",\"extensions\":{\"fallback_resolvers\":[\"https://backup.merchant.example\",\"https://pay.other-host.example/fiber\"]},\"network\":\"testnet\",\"node_id\":\"02abababababababababababababababababababababababababababababababab\",\"offer_id\":\"0xf080993f71fa871ac264094ed40fdab96f5e908f46b354aa17fa937bc8cb2b7b\",\"public_key\":\"-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAEqKQUROquK7wo6rBTY3pm/813fZIlifJ23yiSVAAaFA=\\n-----END PUBLIC KEY-----\",\"resolver_url\":\"https://offers.merchant.example\",\"scheme\":\"fiberoffer-v1\",\"single_use\":false,\"version\":1}",
+      "signature": "v5eeawvH1Lwc3q2KEHAnLt1L4danYPGahhEkQIdK74HjjUryhSUHkVVbz_Yqvl68rn5FnNe2dbxYXPsnslyOAg",
+      "canonical_json": "{\"amount_max\":\"100000000\",\"amount_min\":\"100000000\",\"assets\":[{\"asset_type\":\"ckb\",\"symbol\":\"CKB\"}],\"description\":\"Coffee checkout\",\"extensions\":{\"fallback_resolvers\":[\"https://backup.merchant.example\",\"https://pay.other-host.example/fiber\"]},\"network\":\"testnet\",\"node_id\":\"02abababababababababababababababababababababababababababababababab\",\"offer_id\":\"0xf080993f71fa871ac264094ed40fdab96f5e908f46b354aa17fa937bc8cb2b7b\",\"public_key\":\"-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAEqKQUROquK7wo6rBTY3pm/813fZIlifJ23yiSVAAaFA=\\n-----END PUBLIC KEY-----\",\"resolver_url\":\"https://offers.merchant.example\",\"scheme\":\"fiberoffer-v1\",\"signature\":{\"scheme\":\"ed25519\",\"value\":\"v5eeawvH1Lwc3q2KEHAnLt1L4danYPGahhEkQIdK74HjjUryhSUHkVVbz_Yqvl68rn5FnNe2dbxYXPsnslyOAg\"},\"single_use\":false,\"version\":1}",
+      "encoded": "fbroffer10v3xzmt0w4h8ghmdv9uzyw3zxycrqvpsxqcrqvpz9s3xzmt0w4h8ghmdd9hzyw3zxycrqvpsxqcrqvpz9s3xzumnv468xg36tdajyctnwdjhghm509cx2g36yf3kkc3z9s38x7tdvfhkcg36yfp5ks3z04wjcgnyv4ekxunfwp6xjmmwygazysm0venx2efqvd5x2cmtda6hgg3vyfjhsar9deekjmmwwv3r57ezveskcmrzv93kkhmjv4ek7mrkv4e8xg36tv3xsar5wpen5te0vfskx6m4wqhx6etjvd5xzmn59ejhsctdwpkx2g3vyf58garswvaz7tmsv9ujumm5dpjhyttgdaehgtn90psk6urvv5hkv6tzv4ezyhta9s3xuet5wahhy6ez8g38getnw3hx2apz9s3xummyv40kjepz8g3rqvnpvfskyctzv93xzcnpvfskyctzv93xzcnpvfskyctzv93xzcnpvfskyctzv93xzcnpvfskyctzv93xzcnpvfskyctzv93xzcnpvfskyg3vyfhkven9wf0kjepz8g3rq7rxxqurqwfexdnrwvtxvyurwvtpvvervdps8y6x2ep5xpnxgctz8ymxvdt98ycrse35xe3rxdf5v9snzdmxvyunxdmzvvuxxc3jvgmkyg3vyfc82cnvd93476m90y3r5g3d95kj6t2zg4r5jn3q2p25ynzfgvsyk32e95kj6tfdt3hy6sm0wap9zk2yfve9va6p09z5z3t3fdg425j0w965kdmhdum8ysj5tyehqmf08qcnxej6f9kxjej2xgehj62n2eq5zc2xgy74cm3d95kj6t29fezzq5z4gfxyjseqfdz4jtfd95kj6g3vyfex2um0d3mx2ujlw4excg36yf58garswvaz7tm0venx2unn9ekk2unrdpskuapwv4uxzmtsd3jjytpzwd3ksetdv53r5gnxd93x2un0venx2u3dwccjytpzwd5kwmnpw36hyefz8fajyumrdpjk6efz8g3x2epjx56nzwfz9s38vctvw4jjyw3zwc6k2etpwamysv2vwa3nxufjfdz5sstwf36rznp5v3skuk2sgasks6z9ddg5jeztxu6ys6n224e8j6zn24yxk4jkvfa97kt3wekrvwrjdc65vmjwv5exgcnct9v9qumwwdk8jn6pvu386tpzwd5kuemvv40h2um9ygaxvctvwdjjcgnkv4e8x6t0dc3r5vtakkk5a7",
+      "encoded_uppercase": "FBROFFER10V3XZMT0W4H8GHMDV9UZYW3ZXYCRQVPSXQCRQVPZ9S3XZMT0W4H8GHMDD9HZYW3ZXYCRQVPSXQCRQVPZ9S3XZUMNV468XG36TDAJYCTNWDJHGHM509CX2G36YF3KKC3Z9S38X7TDVFHKCG36YFP5KS3Z04WJCGNYV4EKXUNFWP6XJMMWYGAZYSM0VENX2EFQVD5X2CMTDA6HGG3VYFJHSAR9DEEKJMMWWV3R57EZVESKCMRZV93KKHMJV4EK7MRKV4E8XG36TV3XSAR5WPEN5TE0VFSKX6M4WQHX6ETJVD5XZMN59EJHSCTDWPKX2G3VYF58GARSWVAZ7TMSV9UJUMM5DPJHYTTGDAEHGTN90PSK6URVV5HKV6TZV4EZYHTA9S3XUET5WAHHY6EZ8G38GETNW3HX2APZ9S3XUMMYV40KJEPZ8G3RQVNPVFSKYCTZV93XZCNPVFSKYCTZV93XZCNPVFSKYCTZV93XZCNPVFSKYCTZV93XZCNPVFSKYCTZV93XZCNPVFSKYCTZV93XZCNPVFSKYG3VYFHKVEN9WF0KJEPZ8G3RQ7RXXQURQWFEXDNRWVTXVYURWVTPVVERVDPS8Y6X2EP5XPNXGCTZ8YMXVDT98YCRSE35XE3RXDF5V9SNZDMXVYUNXDMZVVUXXC3JVGMKYG3VYFC82CNVD93476M90Y3R5G3D95KJ6T2ZG4R5JN3Q2P25YNZFGVSYK32E95KJ6TFDT3HY6SM0WAP9ZK2YFVE9VA6P09Z5Z3T3FDG425J0W965KDMHDUM8YSJ5TYEHQMF08QCNXEJ6F9KXJEJ2XGEHJ62N2EQ5ZC2XGY74CM3D95KJ6T29FEZZQ5Z4GFXYJSEQFDZ4JTFD95KJ6G3VYFEX2UM0D3MX2UJLW4EXCG36YF58GARSWVAZ7TM0VENX2UNN9EKK2UNRDPSKUAPWV4UXZMTSD3JJYTPZWD3KSETDV53R5GNXD93X2UN0VENX2U3DWCCJYTPZWD5KWMNPW36HYEFZ8FAJYUMRDPJK6EFZ8G3X2EPJX56NZWFZ9S38VCTVW4JJYW3ZWC6K2ETPWAMYSV2VWA3NXUFJFDZ5SSTWF36RZNP5V3SKUK2SGASKS6Z9DDG5JEZTXU6YS6N224E8J6ZN24YXK4JKVFA97KT3WEKRVWRJDC65VMJWV5EXGCNCT9V9QUMWWDK8JN6PVU386TPZWD5KUEMVV40H2UM9YGAXVCTVWDJJCGNKV4E8X6T0DC3R5VTAKKK5A7"
     },
     {
       "name": "non-ASCII description",
@@ -1580,6 +1620,236 @@
         }
       },
       "error": "DESCRIPTION_TOO_LONG"
+    },
+    {
+      "name": "empty fallback_resolvers",
+      "note": "Left out when there are none, never empty.",
+      "offer": {
+        "scheme": "fiberoffer-v1",
+        "version": 1,
+        "network": "testnet",
+        "node_id": "02abababababababababababababababababababababababababababababababab",
+        "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAEqKQUROquK7wo6rBTY3pm/813fZIlifJ23yiSVAAaFA=\n-----END PUBLIC KEY-----",
+        "resolver_url": "https://offers.merchant.example",
+        "description": "Coffee checkout",
+        "assets": [
+          {
+            "asset_type": "ckb",
+            "symbol": "CKB"
+          }
+        ],
+        "amount_min": "100000000",
+        "amount_max": "100000000",
+        "single_use": false,
+        "extensions": {
+          "fallback_resolvers": []
+        },
+        "offer_id": "0xfa248f6fc920c69ff701b9e9a0c5648ef30f832990442db927eaf47b4543b280",
+        "signature": {
+          "scheme": "ed25519",
+          "value": "V6XTqYKhAU1-owUEXqKtpWFEZom_ZCKM31H7X9uNzU-dUUt0q6RAl6RBIfbxVII0yTO1NhdKeCP250_vr-e5AA"
+        }
+      },
+      "error": "INVALID_FALLBACK_RESOLVERS"
+    },
+    {
+      "name": "fallback_resolvers as a string",
+      "note": "A list, even of one.",
+      "offer": {
+        "scheme": "fiberoffer-v1",
+        "version": 1,
+        "network": "testnet",
+        "node_id": "02abababababababababababababababababababababababababababababababab",
+        "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAEqKQUROquK7wo6rBTY3pm/813fZIlifJ23yiSVAAaFA=\n-----END PUBLIC KEY-----",
+        "resolver_url": "https://offers.merchant.example",
+        "description": "Coffee checkout",
+        "assets": [
+          {
+            "asset_type": "ckb",
+            "symbol": "CKB"
+          }
+        ],
+        "amount_min": "100000000",
+        "amount_max": "100000000",
+        "single_use": false,
+        "extensions": {
+          "fallback_resolvers": "https://backup.merchant.example"
+        },
+        "offer_id": "0x5aedb22dec97526286b694690ec6e904410ebac78d9379aebfb3ff4b32363a38",
+        "signature": {
+          "scheme": "ed25519",
+          "value": "93WK-YNqEcyDanYkym_hA2dR-Vw3gOOgpaibTEvBNSSMAHrBCBlV97AdOi20hTdMPKJe1T0Q94LeDAZk8QfbBQ"
+        }
+      },
+      "error": "INVALID_FALLBACK_RESOLVERS"
+    },
+    {
+      "name": "fallback resolver repeating resolver_url",
+      "offer": {
+        "scheme": "fiberoffer-v1",
+        "version": 1,
+        "network": "testnet",
+        "node_id": "02abababababababababababababababababababababababababababababababab",
+        "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAEqKQUROquK7wo6rBTY3pm/813fZIlifJ23yiSVAAaFA=\n-----END PUBLIC KEY-----",
+        "resolver_url": "https://offers.merchant.example",
+        "description": "Coffee checkout",
+        "assets": [
+          {
+            "asset_type": "ckb",
+            "symbol": "CKB"
+          }
+        ],
+        "amount_min": "100000000",
+        "amount_max": "100000000",
+        "single_use": false,
+        "extensions": {
+          "fallback_resolvers": [
+            "https://offers.merchant.example"
+          ]
+        },
+        "offer_id": "0x917f9df761792ac913834e09e9da658f747037e1cc2adc7b433b7e078380ebe6",
+        "signature": {
+          "scheme": "ed25519",
+          "value": "ntJSq5Z6F6Qv6WhhjtuBxrVYaNPdo6YCkA-p_pLzGbIo0C3UR9D7Jgp7ZyuulmFC1lXCgNSR0rSkQpN1ok_0DQ"
+        }
+      },
+      "error": "INVALID_FALLBACK_RESOLVERS"
+    },
+    {
+      "name": "the same fallback resolver twice",
+      "offer": {
+        "scheme": "fiberoffer-v1",
+        "version": 1,
+        "network": "testnet",
+        "node_id": "02abababababababababababababababababababababababababababababababab",
+        "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAEqKQUROquK7wo6rBTY3pm/813fZIlifJ23yiSVAAaFA=\n-----END PUBLIC KEY-----",
+        "resolver_url": "https://offers.merchant.example",
+        "description": "Coffee checkout",
+        "assets": [
+          {
+            "asset_type": "ckb",
+            "symbol": "CKB"
+          }
+        ],
+        "amount_min": "100000000",
+        "amount_max": "100000000",
+        "single_use": false,
+        "extensions": {
+          "fallback_resolvers": [
+            "https://backup.merchant.example",
+            "https://backup.merchant.example"
+          ]
+        },
+        "offer_id": "0x9f9cf869da0ce92f976c537d1b8bb18da7fcf20a5092f4150f9a116292aec789",
+        "signature": {
+          "scheme": "ed25519",
+          "value": "XfvEXbxx2WAuZT4qbk8baDiyKqlBZpRqQ2dZO7TfWmKMkkeJAbpqjjVED5kS1c-wfHTxepbKmGYYvD9lsfk_DQ"
+        }
+      },
+      "error": "INVALID_FALLBACK_RESOLVERS"
+    },
+    {
+      "name": "five fallback resolvers",
+      "note": "At most four.",
+      "offer": {
+        "scheme": "fiberoffer-v1",
+        "version": 1,
+        "network": "testnet",
+        "node_id": "02abababababababababababababababababababababababababababababababab",
+        "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAEqKQUROquK7wo6rBTY3pm/813fZIlifJ23yiSVAAaFA=\n-----END PUBLIC KEY-----",
+        "resolver_url": "https://offers.merchant.example",
+        "description": "Coffee checkout",
+        "assets": [
+          {
+            "asset_type": "ckb",
+            "symbol": "CKB"
+          }
+        ],
+        "amount_min": "100000000",
+        "amount_max": "100000000",
+        "single_use": false,
+        "extensions": {
+          "fallback_resolvers": [
+            "https://backup-1.merchant.example",
+            "https://backup-2.merchant.example",
+            "https://backup-3.merchant.example",
+            "https://backup-4.merchant.example",
+            "https://backup-5.merchant.example"
+          ]
+        },
+        "offer_id": "0xdd230bf295b3052c829c30385025f587a47096ec6f77b82edc80f20783d87b5a",
+        "signature": {
+          "scheme": "ed25519",
+          "value": "pSIOwQJ6eJcFAGxBso5Bqs9sLvB3o6Xi-IuzZpUp4ZrlE8iuMGtDlu8YBOUwSYdOZp5XpgnqAbOvUVPOivcmAw"
+        }
+      },
+      "error": "INVALID_FALLBACK_RESOLVERS"
+    },
+    {
+      "name": "fallback resolver with a trailing slash",
+      "note": "Validly signed, not canonical: each entry is written as resolver_url is.",
+      "offer": {
+        "scheme": "fiberoffer-v1",
+        "version": 1,
+        "network": "testnet",
+        "node_id": "02abababababababababababababababababababababababababababababababab",
+        "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAEqKQUROquK7wo6rBTY3pm/813fZIlifJ23yiSVAAaFA=\n-----END PUBLIC KEY-----",
+        "resolver_url": "https://offers.merchant.example",
+        "description": "Coffee checkout",
+        "assets": [
+          {
+            "asset_type": "ckb",
+            "symbol": "CKB"
+          }
+        ],
+        "amount_min": "100000000",
+        "amount_max": "100000000",
+        "single_use": false,
+        "extensions": {
+          "fallback_resolvers": [
+            "https://backup.merchant.example/"
+          ]
+        },
+        "offer_id": "0x53ac584049e47ed58a082daaed675434bbfc27856268e1c70340c1239f0bf60a",
+        "signature": {
+          "scheme": "ed25519",
+          "value": "wUuAtluVObkdzSroZYGVnrrWEGiAPjsPRf0NiIyumvjUj0hMEL4jjhjQCtt5V4ObXF00DJCYKSM6FsJY_stAAw"
+        }
+      },
+      "error": "NON_CANONICAL_OFFER"
+    },
+    {
+      "name": "plain http fallback resolver on testnet",
+      "note": "The rule for http applies to each entry.",
+      "offer": {
+        "scheme": "fiberoffer-v1",
+        "version": 1,
+        "network": "testnet",
+        "node_id": "02abababababababababababababababababababababababababababababababab",
+        "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAEqKQUROquK7wo6rBTY3pm/813fZIlifJ23yiSVAAaFA=\n-----END PUBLIC KEY-----",
+        "resolver_url": "https://offers.merchant.example",
+        "description": "Coffee checkout",
+        "assets": [
+          {
+            "asset_type": "ckb",
+            "symbol": "CKB"
+          }
+        ],
+        "amount_min": "100000000",
+        "amount_max": "100000000",
+        "single_use": false,
+        "extensions": {
+          "fallback_resolvers": [
+            "http://backup.merchant.example"
+          ]
+        },
+        "offer_id": "0xdc27ce5cdd538dd32248cc31c20ea0d8628d5783f45bd1b85de030bccbaec632",
+        "signature": {
+          "scheme": "ed25519",
+          "value": "oYgQI2TUsFWTms8APr-xuwKcw6EncrC9QXOKzQgwzZnJLaTrPTt1ANFgdF-5LM4X5KLZVERLZ9lcXyafJb-PAQ"
+        }
+      },
+      "error": "INSECURE_RESOLVER_URL"
     },
     {
       "name": "extra member in the signature object",

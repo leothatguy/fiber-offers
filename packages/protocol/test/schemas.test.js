@@ -30,7 +30,8 @@ const INVALID_OFFERS_BEYOND_A_SCHEMA = {
   "content and ID changed, signature kept": "verify the signature",
   "signed by another Ed25519 key": "verify the signature",
   "recurrence amount outside the bounds": "compare recurrence.amount with amount_min and amount_max",
-  "amount_min above amount_max": "compare amount_min with amount_max"
+  "amount_min above amount_max": "compare amount_min with amount_max",
+  "fallback resolver repeating resolver_url": "compare each fallback resolver with resolver_url"
 };
 
 // Request vectors the schema refuses. The first is accepted by the reference
@@ -56,6 +57,7 @@ const RULES_BEYOND_A_SCHEMA = new Set([
   "OFFER_FIELD_TOO_LARGE", // metadata and extensions, in bytes
   "OFFER_TOO_LARGE", // the whole offer, in bytes
   "INVALID_URL", // a default port, a "." segment, an IPv6 literal not in RFC 5952 form
+  "INVALID_FALLBACK_RESOLVERS", // a fallback resolver that is resolver_url itself
   "INVALID_CANONICAL_VALUE", // text that is not well-formed Unicode
   "NON_CANONICAL_OFFER" // the same, where the package can still name the field
 ]);

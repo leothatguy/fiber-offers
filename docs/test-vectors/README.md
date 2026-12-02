@@ -20,7 +20,7 @@ python3 docs/test-vectors/verify.py                  # independent, in Python
 A fixed list of cases can only pin down the cases someone thought of. So the
 two implementations are also compared directly
 (`packages/protocol/test/independent-verifier.test.js`): each valid offer in
-the file is changed in one place, some 14,000 ways in all, and both must give
+the file is changed in one place, some 19,000 ways in all, and both must give
 the same verdict on every result. `verify.py --offers` reads one offer per
 line and answers `accept` or `refuse` for each, judging its form only;
 `--signed-offers` verifies in full. Another implementation can be compared the
@@ -66,7 +66,10 @@ them for a real offer.
 The file is the reference and is frozen: a change to a case in it is a change
 to the format. Cases can be added where the specification was found to leave
 something open; `vectors_version` counts those revisions. Revision 2 added the
-four cases at the nesting-depth limit and changed no earlier case. `scripts/generate-test-vectors.js` documents how it was produced and
+four cases at the nesting-depth limit and changed no earlier case.
+Revision 3 added the fallback resolvers of specification 2.8 (one valid offer,
+seven invalid ones and the `fallback_resolvers` limit) and changed no earlier
+case. `scripts/generate-test-vectors.js` documents how it was produced and
 reproduces it byte for byte. It keeps the one vector that cannot be
 regenerated identically (the P-256 signature, which is randomized) from the
 committed file.
