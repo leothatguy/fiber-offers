@@ -434,7 +434,7 @@ Phases are ordered by user impact and dependency: fix broken payment/security be
     - The workspace gave a demo visitor refused for scope no way to sign in with a stronger key.
   - **Left as it is:** a session opened on one replica is refused by another replica while its address is blocked for bad credentials, until it has worked there once or the window ends.
 
-- [ ] **E6. Resolver independence** *(audit #2, `F-039`, per `D-10`)*
+- [x] **E6. Resolver independence** *(audit #2, `F-039`, per `D-10`)* — *done 2026-12-02; reviewed adversarially before merge, and paid live through a fallback on the final code*
   - **Problem:** An offer signs exactly one `resolver_url`. If that host or domain goes away, every offer pointing at it becomes unpayable, and there is no fallback resolver and no way to pay `node_id` without one. That single dependency is the least decentralized part of the design.
   - **Files:** `packages/protocol/src/index.js`, `packages/protocol/src/index.d.ts`, `packages/sdk/src/index.js`, `packages/sdk/src/payment-flow.js`, `docs/spec-v1.md`, `packages/protocol/test/protocol.test.js`, `packages/sdk/test/sdk.test.js`
   - **Acceptance criteria:**
@@ -443,6 +443,40 @@ Phases are ordered by user impact and dependency: fix broken payment/security be
     - The SDK tries `resolver_url` first, then the fallbacks in order, on network error, timeout or `5xx` only — never on `4xx` — and reuses the same idempotency key across attempts. The payer origin check in `A2` accepts any listed origin.
     - `D1` gains a non-normative "open questions" appendix covering (1) resolver-less payment straight to `node_id` (keysend carrying the offer ID; receiving-node behavior unverified, and it gives up the node-signed invoice as proof of payment) and (2) updatable resolver discovery, such as a record controlled by the lifecycle key.
     - Tests: failover on timeout and `5xx`; no failover on `4xx`; a tampered fallback list fails verification.
+  - **Outcome:**
+    - **The list.** `extensions.fallback_resolvers` holds 1 to 4 resolver URLs (`OFFER_LIMITS.fallback_resolvers`).
+      - Each entry is checked and normalized like `resolver_url`, including the `http` rule for the offer's network.
+      - No entry may repeat `resolver_url` or another entry. The list is signed with the rest of the offer.
+      - A malformed list is refused with `INVALID_FALLBACK_RESOLVERS` and a `details.reason`; a malformed entry with `INVALID_URL` or `INSECURE_RESOLVER_URL`.
+      - `offerResolverUrls(offer)` returns the resolvers in the order to try. Readers older than the member ignore it, as they ignore any content of `extensions`.
+    - **Conformance.** Vectors revision 3 adds one valid offer and seven invalid ones. The Python verifier applies section 2.8 and passes all 193 checks. The offer schema describes the list. The comparison corpus, now about 19,000 offers, changes the list in every way it changes `resolver_url`.
+    - **Specification.** Section 2.8 defines the list. Section 7.6 says what listing a resolver commits the merchant to: the same node and the same records. Section 9.2 says how a payer moves between resolvers. Appendix A records the two open questions: paying `node_id` with no resolver, and changing an offer's resolvers after signing. The payer code in section 13 is corrected to `RESOLVER_URL_MISMATCH`, the code the SDK has always reported.
+    - **SDK.** `FiberPaymentFlowClient` accepts any listed resolver.
+      - It moves to the next one on a transport error, a timeout or a `5xx`, never on a `4xx`.
+      - Every request carries one idempotency key. The flow makes one when none was given and a fallback is possible.
+      - Results report `resolver_url`, `resolver_failures` and `idempotency_key`; thrown errors carry the last two.
+      - `FiberOffersClient.forResolver(url)` builds a client for another resolver and never passes the API key on. `isResolverOutage(error)` is the rule.
+    - **Merchants.** `fiber-offers create --fallback-resolver URL` (repeated), or `RESOLVER_FALLBACK_URLS`, which the resolver also reads for the offers it makes. The deployment guide's "Fallback resolvers" section lists what every resolver must share.
+    - **Evidence.**
+      - Suite: 384 of 384 with PostgreSQL and Redis.
+      - Live: 14 of 14 on testnet, among them a new `fallback-resolver` case. In it, two resolvers share one database, the offer's first resolver is stopped, and a wallet pointed at it pays the encoded offer through the fallback with a real payment. The single-use offer is then used up at both.
+      - Mutation checks: each of the outage rule, the 4xx rule, sticking with the resolver that answered, the generated key, the order of resolvers, the in-progress wait, the key on errors and the scheduler fix fails its test when disabled.
+  - **Decided against the plan's wording, under the standing instruction to take the best approach:**
+    - The flow starts with the resolver the client was configured for when the offer lists it, then the rest in the offer's order. In the usual case that is `resolver_url` first, as written. When a wallet was given a fallback's payment link, starting anywhere else would mean waiting out a timeout at a resolver that may be the one that is down. Section 9.2 allows it.
+    - Failover is in the payment flow, not in every `FiberOffersClient` method. The list is in the signed offer, so it is known only once the offer is in hand; fetching an offer by ID uses the configured resolver.
+    - After moving on, a `409 INVOICE_REQUEST_IN_PROGRESS` is waited out at the same resolver (1, 2 and 4 seconds by default), since the resolver that timed out may still be issuing the invoice. This repeats the request at one resolver; it is not a move on a `4xx`.
+  - **Found by the review before merge, and fixed on the branch:**
+    - A resolver that timed out while issuing made the payment fail with `409 INVOICE_REQUEST_IN_PROGRESS` at the fallback, and the generated key was lost with the error.
+    - A client configured with only an offer resolver's host was reported under the signed address and the signed address itself was never tried.
+    - The recurring scheduler let one subscription's failed preparation end the whole pass. This was older than the branch; failover made it slower.
+    - The deployment guide said to run workers on one resolver only, which would stop webhooks during the outage failover is for. It also left out the token scripts, and did not say that the bundled Compose stack runs its own database.
+    - `RESOLVER_FALLBACK_URLS` accepted lists no offer could carry, and the demo route answered 500 to a list that was not an array.
+    - A blank entry was reported as `MISSING_FIELD`. Section 2.5 said every member of `extensions` may be ignored, against 2.8. The vector README kept the old counts.
+  - **Left as it is:**
+    - Fallback resolvers do not help when the merchant's node or the shared database is down; every resolver needs both.
+    - No Compose file for a fallback host. Docker is not installed here, so a Compose change could not be tested; the guide says how to run one with the shared `DATABASE_URL` instead.
+    - A resolver does not check, when an offer is registered, that it is one of the offer's resolvers. It never checked `resolver_url` either.
+    - Reads other than the payment (`getResolution`, subscription status) use the configured resolver only.
 
 ---
 
@@ -641,7 +675,7 @@ Phases are ordered by user impact and dependency: fix broken payment/security be
 | **F-036** | 2026-11-22 | Release | `0.1.0` packages are on npm with the Phase A/C defects; no release, deprecation or changelog step existed in the plan. | Medium | `H1`, `D-7` | Open |
 | **F-037** | 2026-11-22 | Maintainability | Duplicated logic already diverging: two `FiberRpcClient`s; three recurrence validators (server counts failed cycles, stores do not). | Low | `B3`, `H2` | Fixed |
 | **F-038** | 2026-11-22 | SDK | Scheduler: `monthly` drifts (`Jan 31 → Mar 3`, *reproduced*); `attempts` grows without bound; fixed idempotency key replays an expired invoice forever. | Low | `A7` | Fixed |
-| **F-039** | 2026-11-22 | Spec / Protocol | An offer signs exactly one `resolver_url`. If that host or domain goes away, every offer pointing at it is unpayable; there is no fallback resolver and no way to pay `node_id` without a resolver. | Medium | `E6`, `D1`, `D-10` | Open |
+| **F-039** | 2026-11-22 | Spec / Protocol | An offer signs exactly one `resolver_url`. If that host or domain goes away, every offer pointing at it is unpayable; there is no fallback resolver and no way to pay `node_id` without a resolver. | Medium | `E6`, `D1`, `D-10` | Fixed 2026-12-02 (`E6`: signed fallback resolvers and SDK failover; resolver-less payment recorded as an open question in Appendix A of the specification) |
 | **F-040** | 2026-11-22 | Live validation | The pinned `nervos/fiber:0.9.0-rc1` is a release candidate with no downloadable binary release, and upstream has since shipped `v0.9.0`, `v0.9.1`, `v0.10.0` and `v0.10.1` (2026-11-13). Everything in Phase A was checked against `v0.10.1`; nothing has been checked against the pinned image. | Medium | `F1`, `F6` | Open |
 | **F-041** | 2026-11-22 | Fiber `v0.10.1` | `new_invoice` mints an invoice for a UDT type script that is not on the node's whitelist. The resolver's hash-verified registry (`A4`) is therefore the only thing stopping an invoice for an unsupported token. Informational; no change needed. | Low | `A4` | Noted |
 | **F-042** | 2026-11-22 | Scripts | `scripts/fiber-direct-channel-fixture.js` called `open_channel` straight after `connect_peer`; a live node refuses that until the peers have exchanged Init messages, so the fixture always failed on a fresh pair. Found on first live use. | Low | `F1` | Fixed |
@@ -717,3 +751,4 @@ Phases are ordered by user impact and dependency: fix broken payment/security be
 | 2026-11-23 | `E4` done | `feat(resolver): reuse the node's identity and limit public reads`, `test(resolver): hold the passes and lookups to a large history` | Fixes `F-026` and `F-048`. Load test: a pass over 2,000 open invoices among 100,000 resolutions in 868 ms. Suite: 332 of 332. Live: 13 of 13. |
 | 2026-11-30 | Earlier branches merged | PRs #3 to #15 | The stack of thirteen branches went into `main` through one pull request each, merged with merge commits, so every commit is kept. Branches were renamed first to say what each does, without plan labels. `main` then had the same tree as the newest branch. |
 | 2026-11-30 | `E5` done | `feat(store): keep hashed operator keys and stored sign-in sessions`, `feat(store): keep an operator switch-off apart from signed revocation`, `feat(resolver): authorize operator routes by the scope of named keys`, `feat(sdk): manage resolver keys and switch offers from the SDK and CLI`, `feat(demo): switch offers off and explain a missing key scope`, and the docs and review fixes after them | Branch `feat/named-scoped-operator-keys-and-offer-disable`. Fixes `F-027`. Migration 008. Suite: 373 of 373. Live: 13 of 13. |
+| 2026-12-02 | `E6` done | `feat(protocol): sign an ordered list of fallback resolvers into offers`, `test(conformance): cover fallback resolvers in vectors, schema and Python`, `feat(sdk): fail over to an offer's fallback resolvers during payment`, `feat(cli): let merchants list fallback resolvers when creating offers`, `docs(spec): define how payers fail over between an offer's resolvers`, `test(live): pay through a fallback resolver when the first is down`, and the review fixes after them | Branch `feat/signed-fallback-resolvers-with-sdk-failover`. Fixes `F-039`. Vectors revision 3. Suite: 384 of 384. Live: 14 of 14. |
