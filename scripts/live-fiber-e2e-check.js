@@ -16,7 +16,8 @@
 //   MERCHANT_FIBER_RPC_URL  default http://127.0.0.1:8227
 //   PAYER_FIBER_RPC_URL     default http://127.0.0.1:8229
 //   DATABASE_URL            use PostgreSQL as the resolver's store (also enables
-//                           the two-replica case); in-memory otherwise
+//                           the two-replica and fallback-resolver cases);
+//                           in-memory otherwise
 //   FIBER_E2E_AMOUNT        per-payment amount in shannons, default 100000000 (1 CKB)
 //   FIBER_E2E_INVOICE_TTL   invoice lifetime in seconds, default 10
 //   FIBER_E2E_DRY_RUN_ONLY  true: verify and dry-run every invoice, send nothing
@@ -298,6 +299,57 @@ try {
     return { offer_id: created.offer.offer_id, outcomes };
   });
 
+  await runCase("fallback-resolver", "With the offer's first resolver down, the payment goes through its fallback", async () => {
+    if (!databaseUrl) return skip("needs DATABASE_URL: a fallback resolver shares the first one's records through PostgreSQL");
+    const first = await startResolver();
+    const second = await startResolver();
+    const created = await first.merchant.createAndRegisterOfferFromNode(
+      {
+        description: "E2E fallback resolver offer",
+        resolver_url: first.url,
+        extensions: { fallback_resolvers: [second.url] },
+        amount_min: amount,
+        amount_max: amount,
+        single_use: true,
+        assets: [ckb]
+      },
+      { fiberRpcUrl: merchantRpcUrl }
+    );
+    // The wallet holds the encoded offer, as from a QR code, and was pointed
+    // at the first resolver, which then goes down.
+    await first.close();
+    const wallet = new FiberPaymentFlowClient({
+      resolverClient: new FiberOffersClient({ resolverUrl: first.url }),
+      paymentClient: payer
+    });
+    const paid = await wallet.payOffer(created.encoded_offer, { amount, asset: ckb }, { execute, confirm: true, ...routeOptions });
+    expect(paid.status === done, "the payment completes", paid.failure ?? paid.status);
+    expect(paid.resolver_url === second.url, "through the fallback resolver", paid.resolver_url);
+    expect(
+      paid.resolver_failures?.length === 1 && paid.resolver_failures[0].code === "RESOLVER_UNREACHABLE",
+      "after the first resolver could not be reached",
+      paid.resolver_failures
+    );
+    expect(paid.invoice_verification?.verified, "the fallback's invoice was verified against the signed offer");
+    if (!execute) return { offer_id: created.offer.offer_id, resolver_url: paid.resolver_url, payment: brief(paid) };
+
+    const synced = await second.merchant.syncResolutions(created.offer.offer_id);
+    const statuses = synced.results.map((result) => result.resolution?.status ?? result.status);
+    expect(statuses.length === 1 && statuses[0] === "invoice_paid", "the shared records hold one paid invoice", statuses);
+    const again = await codeOf(second.client.requestInvoice(created.offer.offer_id, { amount, asset: ckb }));
+    expect(again === "OFFER_ALREADY_USED", "the single-use offer is used up for every resolver", again);
+    return {
+      offer_id: created.offer.offer_id,
+      resolvers: [first.url, second.url],
+      resolver_failures: paid.resolver_failures,
+      answered_by: paid.resolver_url,
+      idempotency_key: paid.idempotency_key,
+      payment: await settlementRecord(paid),
+      resolver_statuses: statuses,
+      after_payment: again
+    };
+  });
+
   await runCase("fiber-address", "A Fiber Address resolves to a verified offer", async () => {
     const username = `e2e-${Date.now().toString(36)}`;
     const created = await newOffer({ description: "E2E addressed offer" }, { username });
@@ -465,10 +517,17 @@ async function startResolver() {
   });
   await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
   const url = `http://127.0.0.1:${server.address().port}`;
-  closers.push(() => new Promise((resolveClose) => server.close(resolveClose)));
+  // Closing twice is harmless: the second call reports the server was not running.
+  const close = () =>
+    new Promise((resolveClose) => {
+      server.closeAllConnections?.();
+      server.close(() => resolveClose());
+    });
+  closers.push(close);
   const identity = await invoiceAdapter.getNodeIdentity();
   return {
     url,
+    close,
     client: new FiberOffersClient({ resolverUrl: url }),
     merchant: new FiberOffersClient({ resolverUrl: url, apiKey: resolverApiKey }),
     network: identity.network
