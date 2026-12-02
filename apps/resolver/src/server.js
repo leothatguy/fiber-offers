@@ -126,6 +126,11 @@ export function createServer(options = {}) {
   const topologyClient = options.topologyClient ?? createTopologyClientFromEnv(process.env, fetchImpl);
   const demoWebhookInbox = { entries: [], sizes: [], bytes: 0, sequence: 0 };
   const publicOrigin = normalizePublicOrigin(options.publicOrigin ?? process.env.RESOLVER_PUBLIC_URL);
+  // The merchant's other resolvers, on the same node and store, that offers
+  // made here list as fallbacks (specification 2.8).
+  const fallbackResolverUrls = normalizeFallbackResolverUrls(
+    options.fallbackResolverUrls ?? process.env.RESOLVER_FALLBACK_URLS
+  );
   // How many reverse proxies this resolver sits behind. Forwarding headers are
   // believed only from that many trusted hops; with 0 they are ignored.
   const trustedProxyHops = positiveInteger(
@@ -149,6 +154,7 @@ export function createServer(options = {}) {
     demoWebhookInbox,
     logger,
     publicOrigin,
+    fallbackResolverUrls,
     trustedProxyHops,
     rateLimitFailOpen:
       options.rateLimitFailOpen ??
@@ -986,11 +992,17 @@ async function createDemoOffer(body, origin, context) {
   const assets = body.assets ?? [{ asset_type: body.asset_type ?? "ckb", symbol: body.symbol ?? "CKB" }];
   const pricing = demoOfferPricing(body);
   const nodeIdentity = await configuredNodeIdentity(context, { fresh: true });
+  const resolverUrl = body.resolver_url ?? origin;
+  // The other resolvers configured here, except the one this offer names first.
+  const fallbacks = (body.fallback_resolvers ?? context.fallbackResolverUrls ?? []).filter(
+    (url) => typeof url !== "string" || url.replace(/\/+$/, "") !== String(resolverUrl).replace(/\/+$/, "")
+  );
   const offer = createSignedOffer(
     {
       node_id: nodeIdentity?.node_id ?? body.node_id ?? demoNodeId(),
       public_key: keys.publicKeyPem,
-      resolver_url: body.resolver_url ?? origin,
+      resolver_url: resolverUrl,
+      ...(fallbacks.length > 0 ? { extensions: { fallback_resolvers: fallbacks } } : {}),
       description: body.description ?? "Demo merchant offer",
       network: body.network ?? nodeIdentity?.network ?? "testnet",
       assets,
@@ -3424,6 +3436,27 @@ function normalizePublicOrigin(value) {
     failure.code = "INVALID_PUBLIC_URL";
     throw failure;
   }
+}
+
+// RESOLVER_FALLBACK_URLS: resolver URLs separated by commas or white space.
+// Each is written to its canonical form by the protocol package when an offer
+// is signed; here it only has to be an absolute http(s) URL.
+function normalizeFallbackResolverUrls(value) {
+  const entries = Array.isArray(value) ? value : String(value ?? "").split(/[\s,]+/);
+  return entries
+    .map((entry) => String(entry).trim())
+    .filter(Boolean)
+    .map((entry) => {
+      try {
+        const parsed = new URL(entry);
+        if (!["http:", "https:"].includes(parsed.protocol)) throw new Error("protocol must be http or https");
+        return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+      } catch (error) {
+        const failure = new Error(`RESOLVER_FALLBACK_URLS must list absolute http(s) URLs: ${error.message}`);
+        failure.code = "INVALID_FALLBACK_URL";
+        throw failure;
+      }
+    });
 }
 
 function hostOnly(request) {
