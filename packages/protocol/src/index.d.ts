@@ -12,6 +12,8 @@ export const OFFER_LIMITS: Readonly<{
   encoded_length: number;
   description_bytes: number;
   resolver_url_length: number;
+  /** Entries of `extensions.fallback_resolvers`. */
+  fallback_resolvers: number;
   assets: number;
   symbol_length: number;
   metadata_bytes: number;
@@ -81,6 +83,17 @@ export interface FiberOfferMetadata {
   [key: string]: unknown;
 }
 
+/**
+ * `extensions`: content a reader may ignore. The format defines one member,
+ * `fallback_resolvers`: 1 to 4 more resolvers, run by the merchant against the
+ * same node and records as `resolver_url`, tried in order when it cannot be
+ * reached. Each is written as `resolver_url` must be.
+ */
+export interface FiberOfferExtensions {
+  fallback_resolvers?: string[];
+  [key: string]: unknown;
+}
+
 export interface FiberOfferInput {
   network?: FiberOfferNetwork;
   node_id: string;
@@ -94,7 +107,7 @@ export interface FiberOfferInput {
   expiry?: IntegerLike;
   single_use?: boolean;
   metadata?: FiberOfferMetadata;
-  extensions?: FiberOfferMetadata;
+  extensions?: FiberOfferExtensions;
   [key: `x_${string}`]: unknown;
 }
 
@@ -114,7 +127,7 @@ export interface UnsignedFiberOffer {
   single_use: boolean;
   metadata?: FiberOfferMetadata;
   offer_id: string;
-  extensions?: FiberOfferMetadata;
+  extensions?: FiberOfferExtensions;
   [key: `x_${string}`]: unknown;
 }
 
@@ -247,4 +260,6 @@ export function validateResolutionRequest(
   /** `now` is the unix time, in seconds, the offer's expiry is checked against. */
   options?: { now?: number }
 ): ValidatedResolutionRequest;
+/** `resolver_url`, then each of `extensions.fallback_resolvers`: the order a payer tries them in. */
+export function offerResolverUrls(offer: UnsignedFiberOffer | SignedFiberOffer): string[];
 export function offerToPaymentLink(offer: SignedFiberOffer, baseUrl?: string): string;

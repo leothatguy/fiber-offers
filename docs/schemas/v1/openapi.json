@@ -4,7 +4,7 @@
     "title": "Fiber Offers resolver: the routes every wallet needs",
     "version": "1.0.0-draft",
     "summary": "The HTTP interface a payer's wallet needs from every Fiber Offers v1 resolver.",
-    "description": "Machine-readable form of sections 6, 7, 8 and 11.2 of the Fiber Offers v1 specification (docs/spec-v1.md), which remains the normative text. All paths are relative to the offer's own `resolver_url`.\n\nNo route here takes a credential. A resolver allows cross-origin requests to all of them and never requires cookies. Nothing a resolver returns is trusted by the payer: the offer is verified against its own signature, and the invoice is read by the payer's own node and checked against the signed offer (specification, section 9).\n\nA resolver may return more members than the schemas require, and may offer more routes. The reference resolver's other routes, which are the merchant's, are described in docs/resolver-api.md.",
+    "description": "Machine-readable form of sections 6, 7, 8 and 11.2 of the Fiber Offers v1 specification (docs/spec-v1.md), which remains the normative text. All paths are relative to the offer's own `resolver_url`, or to any of its fallback resolvers (`extensions.fallback_resolvers`, specification 2.8 and 7.6), which serve the same routes.\n\nNo route here takes a credential. A resolver allows cross-origin requests to all of them and never requires cookies. Nothing a resolver returns is trusted by the payer: the offer is verified against its own signature, and the invoice is read by the payer's own node and checked against the signed offer (specification, section 9).\n\nA resolver may return more members than the schemas require, and may offer more routes. The reference resolver's other routes, which are the merchant's, are described in docs/resolver-api.md.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -14,7 +14,7 @@
   "servers": [
     {
       "url": "{resolver_url}",
-      "description": "The resolver_url of the offer being paid.",
+      "description": "The resolver_url of the offer being paid, or one of its fallback resolvers.",
       "variables": {
         "resolver_url": {
           "default": "https://offers.merchant.example"

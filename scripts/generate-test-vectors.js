@@ -240,6 +240,15 @@ const validOffers = [
     sign(baseInput({ network: "dev", resolver_url: "http://resolver.internal:8787" }))
   ),
   describeOffer(
+    "fallback resolvers",
+    "extensions.fallback_resolvers lists more resolvers, in the order a payer tries them after resolver_url. A reader that does not know the member ignores it.",
+    sign(
+      baseInput({
+        extensions: { fallback_resolvers: ["https://backup.merchant.example/", "https://pay.other-host.example/fiber"] }
+      })
+    )
+  ),
+  describeOffer(
     "non-ASCII description",
     "Text is UTF-8; the description limit is counted in bytes.",
     sign(baseInput({ description: "Café ☕ — 咖啡" }))
@@ -329,6 +338,47 @@ const invalidObjects = [
   ["extensions nested nine deep", "The same limit, counted the same way, for an extension field.", signAsWritten(contentOf(fixed, { extensions: nested(9, "leaf") }))],
   ["an x_ field nested nine deep", "", signAsWritten(contentOf(fixed, { x_trail: nested(9, "leaf") }))],
   ["description over the limit", "", signAsWritten(contentOf(fixed, { description: "x".repeat(OFFER_LIMITS.description_bytes + 1) }))],
+  [
+    "empty fallback_resolvers",
+    "Left out when there are none, never empty.",
+    signAsWritten(contentOf(fixed, { extensions: { fallback_resolvers: [] } }))
+  ],
+  [
+    "fallback_resolvers as a string",
+    "A list, even of one.",
+    signAsWritten(contentOf(fixed, { extensions: { fallback_resolvers: "https://backup.merchant.example" } }))
+  ],
+  [
+    "fallback resolver repeating resolver_url",
+    "",
+    signAsWritten(contentOf(fixed, { extensions: { fallback_resolvers: ["https://offers.merchant.example"] } }))
+  ],
+  [
+    "the same fallback resolver twice",
+    "",
+    signAsWritten(
+      contentOf(fixed, { extensions: { fallback_resolvers: ["https://backup.merchant.example", "https://backup.merchant.example"] } })
+    )
+  ],
+  [
+    "five fallback resolvers",
+    "At most four.",
+    signAsWritten(
+      contentOf(fixed, {
+        extensions: { fallback_resolvers: [1, 2, 3, 4, 5].map((index) => `https://backup-${index}.merchant.example`) }
+      })
+    )
+  ],
+  [
+    "fallback resolver with a trailing slash",
+    "Validly signed, not canonical: each entry is written as resolver_url is.",
+    signAsWritten(contentOf(fixed, { extensions: { fallback_resolvers: ["https://backup.merchant.example/"] } }))
+  ],
+  [
+    "plain http fallback resolver on testnet",
+    "The rule for http applies to each entry.",
+    signAsWritten(contentOf(fixed, { extensions: { fallback_resolvers: ["http://backup.merchant.example"] } }))
+  ],
   ["extra member in the signature object", "It would not be covered by the signature.", { ...fixed, signature: { ...fixed.signature, note: "unsigned" } }],
   ["padded signature value", "base64url without padding is the one spelling.", { ...fixed, signature: { scheme: "ed25519", value: `${fixed.signature.value}==` } }],
   ["signature scheme other than ed25519", "", { ...fixed, signature: { scheme: "ecdsa", value: fixed.signature.value } }]
@@ -461,9 +511,10 @@ const recurrenceRequests = [
 const vectors = {
   title: "Fiber Offers v1 conformance test vectors",
   format: "fiberoffer-v1",
-  // Counts revisions of this file. 2 added the depth-limit cases; no case of
-  // revision 1 changed.
-  vectors_version: 2,
+  // Counts revisions of this file. 2 added the depth-limit cases; 3 added the
+  // fallback resolver cases and the fallback_resolvers limit. No earlier case
+  // changed.
+  vectors_version: 3,
   notes: [
     "Every value here is fixed. An implementation conforms when it reproduces each output and refuses each invalid case.",
     "Error codes are those of the reference implementation (@fiber-offers/protocol). Another implementation must refuse the same cases; matching the code is recommended, not required.",

@@ -267,6 +267,47 @@ test("CLI creates token and recurring offers from flags", async () => {
   );
 });
 
+test("CLI signs the merchant's other resolvers into an offer as fallbacks", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "fiber-offers-cli-fallback-"));
+  const fiberRpcUrl = "http://fiber.example:8227";
+  const fetchImpl = async (_url, options = {}) =>
+    response({ jsonrpc: "2.0", id: JSON.parse(options.body).id, result: { pubkey: `02${"d".repeat(64)}` } });
+  const create = async (...flags) => {
+    const output = captureOutput();
+    await main(
+      ["create", "--resolver-url", "https://pay.merchant.example", "--fiber-rpc-url", fiberRpcUrl, "--local-only",
+        "--description", "Coffee", "--amount", "1000", ...flags],
+      { cwd, stdout: output, fetchImpl }
+    );
+    const printed = JSON.parse(output.value);
+    return { printed, offer: JSON.parse(await readFile(printed.key_file, "utf8")).offer };
+  };
+
+  const { printed, offer } = await create(
+    "--fallback-resolver", "https://backup.merchant.example/",
+    "--fallback-resolver", "https://pay.other-host.example/fiber"
+  );
+  const expected = ["https://backup.merchant.example", "https://pay.other-host.example/fiber"];
+  assert.deepEqual(offer.extensions, { fallback_resolvers: expected });
+  assert.deepEqual(printed.fallback_resolvers, expected);
+
+  // From the environment, the same list every resolver of the merchant can
+  // share: the resolver the offer names first is left out of it.
+  process.env.RESOLVER_FALLBACK_URLS = "https://pay.merchant.example, https://backup.merchant.example";
+  try {
+    const fromEnvironment = await create();
+    assert.deepEqual(fromEnvironment.offer.extensions, { fallback_resolvers: ["https://backup.merchant.example"] });
+  } finally {
+    delete process.env.RESOLVER_FALLBACK_URLS;
+  }
+
+  const plain = await create();
+  assert.equal(plain.offer.extensions, undefined);
+  assert.equal(plain.printed.fallback_resolvers, undefined);
+  await assert.rejects(() => create("--fallback-resolver", "http://backup.merchant.example"), (error) => error.code === "INSECURE_RESOLVER_URL");
+  await assert.rejects(() => create("--fallback-resolver", "not a url"), (error) => error.code === "INVALID_URL");
+});
+
 test("CLI manages named resolver keys and switches an offer off and on", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "fiber-offers-cli-keys-"));
   const store = new InMemoryOfferStore();

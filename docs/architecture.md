@@ -47,6 +47,7 @@ SDK
 - `PAYER_FIBER_RPC_URL` is only for controlled topology and E2E fixtures where the operator owns both endpoints.
 - A payment link contains the resolver and offer identity, not a node RPC URL or credential.
 - The offer lifecycle key signs portable offer data and revocations. The resolver attests its binding to the Fiber node identity because FNN does not expose arbitrary message signing.
+- An offer may list up to four fallback resolvers beside `resolver_url`. They are more copies of the same merchant's resolver, on the same node and the same PostgreSQL database, so a payer can move to the next one when a host or domain is down. They share the database and the node, so an outage of either stops all of them. See [Deployment](deployment.md#fallback-resolvers).
 - One resolver serves one merchant node. The resolver is part of the merchant's own node stack, and each merchant runs their own. Hosting several merchants on one resolver is a non-goal: the resolver holds access to its node's invoice RPC, so a shared resolver would put RPC access to every merchant's node in the hands of one operator. Per-request arbitrary RPC URLs are intentionally unsupported.
 
 ## Operator Access

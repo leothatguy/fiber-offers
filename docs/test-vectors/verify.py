@@ -39,7 +39,7 @@ KNOWN_FIELDS = {
 }
 LIMITS = {
     "offer_bytes": 4096, "description_bytes": 512, "resolver_url_length": 512, "assets": 16,
-    "metadata_bytes": 2048, "extensions_bytes": 2048, "json_depth": 8,
+    "metadata_bytes": 2048, "extensions_bytes": 2048, "json_depth": 8, "fallback_resolvers": 4,
 }
 LIMITS["encoded_length"] = len("fbroffer1") + -(-LIMITS["offer_bytes"] * 8 // 5) + 6
 # What "white space" means for a description: ECMAScript WhiteSpace and LineTerminator.
@@ -264,6 +264,17 @@ def check_resolver_url(url, network):
         require(network == "dev" or loopback, "http is allowed only on the dev network or for a loopback address")
 
 
+def check_fallback_resolvers(urls, offer):
+    """Specification 2.8: 1 to 4 resolvers, each written as resolver_url is,
+    none of them resolver_url and none listed twice."""
+    require(isinstance(urls, list), "fallback_resolvers is a list")
+    require(1 <= len(urls) <= LIMITS["fallback_resolvers"], "fallback_resolvers lists 1 to 4 resolvers")
+    for url in urls:
+        check_resolver_url(url, offer["network"])
+    require(offer["resolver_url"] not in urls, "fallback_resolvers repeats resolver_url")
+    require(len(set(urls)) == len(urls), "fallback_resolvers lists a resolver twice")
+
+
 def check_asset(asset):
     require(isinstance(asset, dict), "an asset is an object")
     asset_type = asset.get("asset_type")
@@ -366,6 +377,8 @@ def check_offer_form(offer):
     for value in extensions.values():
         require(value is not None, "an absent field is left out, not null")
     check_signable_json(extensions.values(), extensions, LIMITS["extensions_bytes"], "extension fields")
+    if isinstance(offer.get("extensions"), dict) and "fallback_resolvers" in offer["extensions"]:
+        check_fallback_resolvers(offer["extensions"]["fallback_resolvers"], offer)
 
     require(isinstance(offer.get("offer_id"), str) and re.fullmatch(r"0x[0-9a-f]{64}", offer["offer_id"]), "offer_id")
     check_signature_object(offer.get("signature"))

@@ -14,6 +14,7 @@ import {
   encodeOffer,
   generateOfferKeyPair,
   isEncodedOffer,
+  offerResolverUrls,
   signRecurrenceRequest,
   subscriptionId,
   validateResolutionRequest,
@@ -34,6 +35,7 @@ import {
   InMemoryRecurringApprovalStore,
   WebStorageRecurringApprovalStore,
   createOffer,
+  isResolverOutage,
   parseFiberAddress,
   verifyInvoiceForOffer,
   type CreatedApiKey,
@@ -188,6 +190,22 @@ export async function payAnOffer(offer: SignedFiberOffer): Promise<string | unde
 
   const result: PaymentFlowResult = await flow.payOffer(offer, { amount: "2000", asset: ckb }, { confirm: true });
   if (result.status === "payment_succeeded") return result.payment_hash;
+  // Which of the offer's resolvers answered, and which were down on the way.
+  const answeredBy: string | undefined = result.resolver_url;
+  const skipped: number | undefined = result.resolver_failures?.[0]?.status;
+  const key: string | undefined = result.idempotency_key;
+  void [answeredBy, skipped, key];
+
+  const everyResolver: string[] = offerResolverUrls(offer);
+  const fallbacks: string[] | undefined = offer.extensions?.fallback_resolvers;
+  const backup: FiberOffersClient = resolver.forResolver(everyResolver[everyResolver.length - 1]);
+  try {
+    await backup.getOffer(offer.offer_id);
+  } catch (error) {
+    const tryTheNext: boolean = isResolverOutage(error);
+    void tryTheNext;
+  }
+  void fallbacks;
 
   // @ts-expect-error the invoice is not an object
   void invoice.invoice.invoice;

@@ -167,6 +167,32 @@ export function* mutations(offer) {
     ["a URL of 513 characters", (copy) => (copy.resolver_url = `https://offers.merchant.example/${"a".repeat(481)}`)],
     ["a URL of 512 characters", (copy) => (copy.resolver_url = `https://offers.merchant.example/${"a".repeat(480)}`)]
   ];
+  // The same addresses as the one fallback resolver, beside what extensions
+  // already holds, and the list's own rules.
+  const fallback = (urls) => (copy) => (copy.extensions = { ...copy.extensions, fallback_resolvers: urls });
+  const addresses = whole.filter(([, edit]) => {
+    const probe = {};
+    edit(probe);
+    return typeof probe.resolver_url === "string";
+  });
+  whole.push(
+    ...addresses.map(([label, edit]) => {
+      const probe = {};
+      edit(probe);
+      return [`a fallback resolver: ${label}`, fallback([probe.resolver_url])];
+    }),
+    ["fallback resolvers as an empty list", fallback([])],
+    ["fallback resolvers as a string", fallback("https://backup.merchant.example")],
+    ["fallback resolvers as null", fallback(null)],
+    ["fallback resolvers as an object", fallback({ 0: "https://backup.merchant.example" })],
+    ["a fallback resolver that is a number", fallback([443])],
+    ["a fallback resolver repeating resolver_url", (copy) => fallback([copy.resolver_url])(copy)],
+    ["the same fallback resolver twice", fallback(["https://backup.merchant.example", "https://backup.merchant.example"])],
+    ["four fallback resolvers", fallback([1, 2, 3, 4].map((index) => `https://backup-${index}.merchant.example`))],
+    ["five fallback resolvers", fallback([1, 2, 3, 4, 5].map((index) => `https://backup-${index}.merchant.example`))],
+    ["a fallback resolver on resolver_url's host, on another path", (copy) => fallback([`${copy.resolver_url}/backup`])(copy)],
+    ["fallback resolvers in another case", fallback(["https://BACKUP.merchant.example"])]
+  );
   for (const network of ["mainnet", "testnet", "dev"]) {
     for (const [label, edit] of whole) {
       yield [`${label}, on ${network}`, change((copy) => {
@@ -295,7 +321,17 @@ export function randomOfferInput(random, publicKeyPem, now) {
     expiry: maybe(0.4, () => now + 1 + Math.floor(random() * 100_000_000)),
     single_use: !recurring && random() < 0.3,
     metadata: maybe(0.4, object),
-    extensions: maybe(0.3, object),
+    extensions: maybe(0.3, () => ({
+      ...object(),
+      ...(random() < 0.5
+        ? {
+            fallback_resolvers: Array.from(
+              { length: 1 + Math.floor(random() * 4) },
+              (_, index) => `${scheme}://backup-${index}.${host.startsWith("[") || /\d$/.test(host) ? "merchant.example" : host}${port}`
+            )
+          }
+        : {})
+    })),
     ...(random() < 0.3 ? { [`x_${word("abc_", 6)}`]: json(1) ?? "x" } : {})
   };
 }

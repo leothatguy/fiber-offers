@@ -19,6 +19,7 @@ import {
   fiberCurrencyForNetwork,
   fiberSendPaymentParams,
   formatInvoiceDescription,
+  isResolverOutage,
   networkForChainHash,
   networkForFiberCurrency,
   normalizeFiberPaymentFailure,
@@ -514,6 +515,49 @@ test("persists browser approvals and retries failed recurring attempts", async (
   assert.equal(afterRetry.cycles_paid, 1);
   assert.equal(afterRetry.next_retry_at, undefined);
   assert.equal(calls, 2);
+});
+
+test("a subscription whose resolvers are down is retried later and does not hold up the others", async () => {
+  const down = recurringOffer({ interval: "daily", amount: "1000", cap_cycles: 3 });
+  const healthy = recurringOffer({ interval: "daily", amount: "1000", cap_cycles: 3 });
+  const current = new Date("2026-01-01T00:00:00.000Z");
+  const executed = [];
+  const scheduler = new FiberRecurringPaymentScheduler({
+    paymentFlow: {
+      async preparePayment(offer) {
+        if (offer.offer_id === down.offer_id) {
+          throw Object.assign(new Error("Fiber Offers resolver could not be reached"), {
+            code: "RESOLVER_UNREACHABLE",
+            resolver_failures: [{ resolver_url: "https://resolver.example", code: "RESOLVER_UNREACHABLE" }]
+          });
+        }
+        return { ok: true, status: "ready_to_send", invoice: { payment_hash: "0xhash" } };
+      },
+      async executePrepared(prepared) {
+        executed.push(prepared);
+        return { ok: true, status: "payment_succeeded", payment_hash: "0xhash" };
+      }
+    },
+    store: new InMemoryRecurringApprovalStore(),
+    retryDelayMs: 60_000,
+    now: () => current
+  });
+  const first = await scheduler.approve(down);
+  const second = await scheduler.approve(healthy);
+
+  const results = await scheduler.runDue();
+  const failed = await scheduler.store.get(first.id);
+  const paid = await scheduler.store.get(second.id);
+
+  assert.equal(results.length, 2);
+  assert.equal(executed.length, 1);
+  assert.equal(paid.cycles_paid, 1);
+  assert.equal(failed.cycles_paid, 0);
+  assert.equal(failed.consecutive_failures, 1);
+  assert.equal(failed.next_retry_at, "2026-01-01T00:01:00.000Z");
+  assert.equal(failed.last_error.code, "RESOLVER_UNREACHABLE");
+  assert.deepEqual(failed.last_error.resolver_failures, [{ resolver_url: "https://resolver.example", code: "RESOLVER_UNREACHABLE" }]);
+  assert.equal(failed.attempts.at(-1).status, "prepare_failed");
 });
 
 function recurringOffer(recurrence) {
@@ -2400,3 +2444,27 @@ async function waitFor(predicate, timeoutMs = 1000) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+test("only an outage sends a request on to an offer's next resolver", () => {
+  const outage = (fields) => isResolverOutage(Object.assign(new Error("failed"), fields));
+  assert.equal(outage({ code: "RESOLVER_UNREACHABLE", kind: "transport" }), true);
+  assert.equal(outage({ code: "RESOLVER_TIMEOUT", kind: "timeout" }), true);
+  for (const status of [500, 502, 503, 504]) assert.equal(outage({ status, code: "RECIPIENT_UNAVAILABLE" }), true, status);
+  // A proxy's error page in front of a resolver that is down.
+  assert.equal(outage({ status: 502, code: "RESOLVER_INVALID_RESPONSE" }), true);
+  // The resolver's answer to the request itself, which every resolver of the
+  // offer would give.
+  for (const [status, code] of [
+    [400, "INVALID_AMOUNT"],
+    [404, "OFFER_NOT_FOUND"],
+    [409, "INVOICE_REQUEST_IN_PROGRESS"],
+    [410, "OFFER_REVOKED"],
+    [422, "AMOUNT_TOO_LOW"],
+    [429, "RATE_LIMITED"]
+  ]) {
+    assert.equal(outage({ status, code }), false, code);
+  }
+  assert.equal(outage({ status: 200, code: "RESOLVER_INVALID_RESPONSE" }), false);
+  assert.equal(isResolverOutage(undefined), false);
+  assert.equal(isResolverOutage(new Error("anything else")), false);
+});

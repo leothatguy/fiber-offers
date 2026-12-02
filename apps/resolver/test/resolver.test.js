@@ -1952,6 +1952,69 @@ test("a configured public URL is the only origin in responses", async () => {
   );
 });
 
+test("offers made here list the merchant's other resolvers as fallbacks", async () => {
+  await withServer(async (baseUrl) => {
+    const created = await postJson(`${baseUrl}/demo/offers`, { amount: "1000" });
+    const fetched = await getJson(`${baseUrl}/offers/${created.body.offer_id}`);
+    const chosen = await postJson(`${baseUrl}/demo/offers`, {
+      amount: "1000",
+      fallback_resolvers: ["https://other.merchant.example"]
+    });
+
+    // This resolver's own address is left out of the shared list.
+    assert.deepEqual(created.body.offer.extensions, {
+      fallback_resolvers: ["https://backup.merchant.example", "https://pay.other-host.example/fiber"]
+    });
+    assert.deepEqual(fetched.body.offer.extensions, created.body.offer.extensions);
+    assert.deepEqual(chosen.body.offer.extensions, { fallback_resolvers: ["https://other.merchant.example"] });
+
+    // A list given in the request is checked by the protocol, not crashed on.
+    const notAList = await postJson(`${baseUrl}/demo/offers`, { amount: "1000", fallback_resolvers: "https://other.merchant.example" });
+    assert.equal(notAList.status, 400);
+    assert.equal(notAList.body.error.code, "INVALID_FALLBACK_RESOLVERS");
+    // Its own address, in another case, is still its own address.
+    const ownInCaps = await postJson(`${baseUrl}/demo/offers`, { amount: "1000", resolver_url: "https://BACKUP.merchant.example" });
+    assert.equal(ownInCaps.status, 201);
+    assert.deepEqual(ownInCaps.body.offer.extensions.fallback_resolvers, [
+      "https://offers.merchant.example",
+      "https://pay.other-host.example/fiber"
+    ]);
+  }, {
+    publicOrigin: "https://offers.merchant.example",
+    fallbackResolverUrls: "https://offers.merchant.example, https://backup.merchant.example/ https://pay.other-host.example/fiber/"
+  });
+
+  await withServer(async (baseUrl) => {
+    const created = await postJson(`${baseUrl}/demo/offers`, { amount: "1000" });
+    assert.equal(created.body.offer.extensions, undefined);
+  });
+
+  // A list every offer would refuse stops the resolver at startup.
+  const five = [1, 2, 3, 4, 5].map((index) => `https://backup-${index}.merchant.example`);
+  for (const list of [
+    "https://backup.merchant.example, ftp://files.merchant.example",
+    "https://user:secret@backup.merchant.example",
+    "https://backup.merchant.example/?tenant=1",
+    "https://backup.merchant.example, https://BACKUP.merchant.example/",
+    five.join(",")
+  ]) {
+    assert.throws(
+      () => createServer({ store: new InMemoryOfferStore(), invoiceAdapter: new MockInvoiceAdapter(), fallbackResolverUrls: list }),
+      (error) => error.code === "INVALID_FALLBACK_URL",
+      list
+    );
+  }
+  // Four others and its own address is a full list, not too long.
+  const four = createServer({
+    store: new InMemoryOfferStore(),
+    invoiceAdapter: new MockInvoiceAdapter(),
+    publicOrigin: "https://offers.merchant.example",
+    fallbackResolverUrls: ["https://offers.merchant.example", ...five.slice(0, 4)],
+    workers: false
+  });
+  four.close();
+});
+
 test("behind a trusted proxy the client is the address that proxy saw", async () => {
   await withServer(async (baseUrl) => {
     const created = await postJson(`${baseUrl}/demo/offers`, { amount: "1000" });
@@ -2136,6 +2199,7 @@ async function withServer(callback, options = {}) {
     fetchImpl: options.fetchImpl,
     workers: options.workers,
     publicOrigin: options.publicOrigin,
+    fallbackResolverUrls: options.fallbackResolverUrls,
     enforceNodeOwnership: options.enforceNodeOwnership,
     allowPrivateWebhookTargets: options.allowPrivateWebhookTargets,
     rateLimitMax: options.rateLimitMax,

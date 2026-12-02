@@ -103,6 +103,7 @@ if (!prepared.ok) {
 }
 
 showConfirmation(prepared.invoice.invoice);</code></pre>
+            <p>An offer may list fallback resolvers in <code>extensions.fallback_resolvers</code>. When the resolver in use cannot be reached, times out or answers with a <code>5xx</code>, the flow sends the same request, with the same idempotency key, to the offer's next resolver. It never moves on after a <code>4xx</code>. The result names the resolver that answered (<code>resolver_url</code>) and any it skipped (<code>resolver_failures</code>). Every invoice is verified the same way whichever resolver issued it.</p>
             <p>After confirmation, opt into actual payment. This explicit flag protects application code from accidentally sending funds while it is only testing readiness.</p>
             <pre><code>const result = await flow.payOffer(offerId, request, {
   idempotencyKey: "checkout-order-42",

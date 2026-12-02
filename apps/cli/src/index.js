@@ -21,6 +21,8 @@ const optionDefinitions = {
   "env-file": { type: "string", default: ".env" },
   expiry: { type: "string" },
   "expires-at": { type: "string" },
+  // Repeat for each of the merchant's other resolvers, in order of preference.
+  "fallback-resolver": { type: "string", multiple: true },
   force: { type: "boolean", default: false },
   "fiber-rpc-url": { type: "string" },
   help: { type: "boolean", short: "h", default: false },
@@ -161,9 +163,11 @@ async function createCommand(options, config, context) {
   const asset = assetOption(options);
   const recurrence = recurrenceOption(options, pricing);
   const client = resolverClient(config, context.fetchImpl);
+  const fallbacks = config.fallbackResolverUrls.filter((url) => url !== config.resolverUrl);
   const created = await client.createOffer(
     {
       resolver_url: config.resolverUrl,
+      ...(fallbacks.length > 0 ? { extensions: { fallback_resolvers: fallbacks } } : {}),
       description: options.description,
       ...(options.network ? { network: options.network } : {}),
       assets: [asset],
@@ -200,6 +204,7 @@ async function createCommand(options, config, context) {
     offer_id: created.offer.offer_id,
     node_id: created.offer.node_id,
     network: created.offer.network,
+    ...(fallbacks.length > 0 ? { fallback_resolvers: created.offer.extensions.fallback_resolvers } : {}),
     key_file: keyPath,
     registered: Boolean(registered),
     payment_link: registered?.payment_link,
@@ -279,6 +284,13 @@ function configuration(options, cwd) {
       options["fiber-rpc-url"] ?? process.env.FIBER_HOST_RPC_URL ?? `http://${process.env.FIBER_RPC_HOST ?? "127.0.0.1"}:${process.env.FIBER_RPC_PORT ?? "8227"}`,
       "Fiber RPC URL"
     ),
+    // --fallback-resolver, repeated, or RESOLVER_FALLBACK_URLS separated by
+    // commas or white space.
+    fallbackResolverUrls: (
+      options["fallback-resolver"] ?? String(process.env.RESOLVER_FALLBACK_URLS ?? "").split(/[\s,]+/)
+    )
+      .filter((url) => url.trim() !== "")
+      .map((url) => normalizeUrl(url, "fallback resolver URL")),
     apiKey: options["api-key"] ?? process.env.RESOLVER_API_KEY,
     // A Fiber Biscuit token, for a node whose RPC requires one. Environment
     // only: a token on the command line would show in the process list.
@@ -506,6 +518,7 @@ Usage:
   fiber-offers create --description TEXT (--amount N | --amount-min N [--amount-max N]) [--username NAME]
       [--asset-type udt|rgbpp --symbol SYMBOL (--type-script-hash HASH | --type-script JSON)]
       [--recurrence-interval daily|weekly|monthly|custom_seconds (--cap-cycles N | --spending-cap-total N)]
+      [--fallback-resolver URL]...
   fiber-offers register OFFER_ID
   fiber-offers list
   fiber-offers revoke OFFER_ID [--reason TEXT]
@@ -519,6 +532,11 @@ Usage:
   disable  needs only a resolver key with the manage scope, and enable undoes it.
   keys     manages named resolver keys; it needs an admin key.
 
+  --fallback-resolver names another of your resolvers, on the same Fiber node
+  and the same database, for payers to use when the resolver URL is down. Up
+  to four, in order of preference. The offer is registered once: every
+  resolver reads the same records.
+
 Common options:
   --env-file PATH       Environment file to load (default: .env)
   --resolver-url URL    Public resolver URL
@@ -529,6 +547,7 @@ Common options:
 
 Environment:
   FIBER_RPC_TOKEN       Biscuit token, for a node whose RPC requires one
+  RESOLVER_FALLBACK_URLS  Fallback resolvers for create, separated by commas
 `;
 }
 

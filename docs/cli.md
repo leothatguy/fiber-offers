@@ -75,6 +75,7 @@ Configuration precedence is:
 | `--resolver-url` | `RESOLVER_PUBLIC_URL` | `http://127.0.0.1:8787` |
 | `--fiber-rpc-url` | `FIBER_HOST_RPC_URL` | `http://127.0.0.1:8227` or `FIBER_RPC_HOST`/`FIBER_RPC_PORT` |
 | `--api-key` | `RESOLVER_API_KEY` | none |
+| `--fallback-resolver`, repeated | `RESOLVER_FALLBACK_URLS`, separated by commas | none |
 | `--env-file` | n/a | `.env` |
 | `--keys-dir` | n/a | `.fiber-offers/keys` |
 
@@ -235,6 +236,25 @@ fiber-offers create \
   --recurrence-interval monthly \
   --cap-cycles 12
 ```
+
+If you run more than one resolver, name the others with `--fallback-resolver`,
+once for each, in order of preference (at most four):
+
+```bash
+fiber-offers create \
+  --description "Coffee" \
+  --amount 100000000 \
+  --fallback-resolver https://offers-2.merchant.example \
+  --fallback-resolver https://pay.other-host.example/fiber
+```
+
+They are signed into the offer as `extensions.fallback_resolvers`, and a payer's
+wallet tries them when the resolver URL cannot be reached. Without the option,
+`create` uses `RESOLVER_FALLBACK_URLS`, the variable the resolvers themselves
+read, and leaves out the resolver URL if the list contains it. List only
+resolvers that use the same Fiber node and the same database: see
+[Fallback resolvers](deployment.md#fallback-resolvers). The offer is registered
+once, with the resolver URL.
 
 The command:
 

@@ -213,7 +213,15 @@ export class FiberRecurringPaymentScheduler {
     // against the terms the payer approved.
     let result;
     if (typeof this.paymentFlow.preparePayment === "function" && typeof this.paymentFlow.executePrepared === "function") {
-      const prepared = await this.paymentFlow.preparePayment(approval.offer, request, { idempotencyKey });
+      let prepared;
+      try {
+        prepared = await this.paymentFlow.preparePayment(approval.offer, request, { idempotencyKey });
+      } catch (error) {
+        // Nothing was sent: the merchant's resolvers could not be reached or
+        // refused. Counted as a failed attempt, with the usual backoff, so one
+        // merchant's outage does not hold up every other subscription.
+        return this.#applyResult(approval, nextCycle, scheduledFor, preparationFailure(error), now);
+      }
       if (prepared.ok) {
         // Written before anything is sent: after a crash the next run finds
         // this and asks the node what happened instead of paying again.
@@ -228,7 +236,11 @@ export class FiberRecurringPaymentScheduler {
       }
       result = await this.paymentFlow.executePrepared(prepared, sendOptions);
     } else {
-      result = await this.paymentFlow.payOffer(approval.offer, request, sendOptions);
+      try {
+        result = await this.paymentFlow.payOffer(approval.offer, request, sendOptions);
+      } catch (error) {
+        result = preparationFailure(error);
+      }
     }
 
     return this.#applyResult(approval, nextCycle, scheduledFor, result, now);
@@ -426,6 +438,19 @@ function positiveInteger(value, fallback) {
   const resolved = value ?? fallback;
   if (!Number.isSafeInteger(resolved) || resolved <= 0) throw new Error("scheduler timing options must be positive integers");
   return resolved;
+}
+
+// A cycle whose payment could not be prepared, as a result #applyResult reads.
+function preparationFailure(error) {
+  return {
+    ok: false,
+    status: "prepare_failed",
+    failure: {
+      ...publicError(error),
+      ...(Number.isInteger(error?.status) ? { status: error.status } : {}),
+      ...(Array.isArray(error?.resolver_failures) ? { resolver_failures: error.resolver_failures } : {})
+    }
+  };
 }
 
 function publicError(error) {

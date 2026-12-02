@@ -10,6 +10,7 @@ import {
   encodeOffer,
   FiberOfferError,
   generateOfferKeyPair,
+  OFFER_LIMITS,
   validateResolutionRequest,
   verifyOffer,
   verifyOfferRevocation,
@@ -126,6 +127,12 @@ export function createServer(options = {}) {
   const topologyClient = options.topologyClient ?? createTopologyClientFromEnv(process.env, fetchImpl);
   const demoWebhookInbox = { entries: [], sizes: [], bytes: 0, sequence: 0 };
   const publicOrigin = normalizePublicOrigin(options.publicOrigin ?? process.env.RESOLVER_PUBLIC_URL);
+  // The merchant's other resolvers, on the same node and store, that offers
+  // made here list as fallbacks (specification 2.8).
+  const fallbackResolverUrls = normalizeFallbackResolverUrls(
+    options.fallbackResolverUrls ?? process.env.RESOLVER_FALLBACK_URLS,
+    publicOrigin
+  );
   // How many reverse proxies this resolver sits behind. Forwarding headers are
   // believed only from that many trusted hops; with 0 they are ignored.
   const trustedProxyHops = positiveInteger(
@@ -149,6 +156,7 @@ export function createServer(options = {}) {
     demoWebhookInbox,
     logger,
     publicOrigin,
+    fallbackResolverUrls,
     trustedProxyHops,
     rateLimitFailOpen:
       options.rateLimitFailOpen ??
@@ -986,11 +994,20 @@ async function createDemoOffer(body, origin, context) {
   const assets = body.assets ?? [{ asset_type: body.asset_type ?? "ckb", symbol: body.symbol ?? "CKB" }];
   const pricing = demoOfferPricing(body);
   const nodeIdentity = await configuredNodeIdentity(context, { fresh: true });
+  const resolverUrl = body.resolver_url ?? origin;
+  // The other resolvers configured here, except the one this offer names
+  // first. A list given in the request is left as it is, for the protocol
+  // package to accept or refuse.
+  const fallbacks =
+    body.fallback_resolvers !== undefined
+      ? body.fallback_resolvers
+      : (context.fallbackResolverUrls ?? []).filter((url) => resolverAddress(url) !== resolverAddress(resolverUrl));
   const offer = createSignedOffer(
     {
       node_id: nodeIdentity?.node_id ?? body.node_id ?? demoNodeId(),
       public_key: keys.publicKeyPem,
-      resolver_url: body.resolver_url ?? origin,
+      resolver_url: resolverUrl,
+      ...(Array.isArray(fallbacks) && fallbacks.length === 0 ? {} : { extensions: { fallback_resolvers: fallbacks } }),
       description: body.description ?? "Demo merchant offer",
       network: body.network ?? nodeIdentity?.network ?? "testnet",
       assets,
@@ -3423,6 +3440,56 @@ function normalizePublicOrigin(value) {
     const failure = new Error(`RESOLVER_PUBLIC_URL must be an absolute http(s) URL: ${error.message}`);
     failure.code = "INVALID_PUBLIC_URL";
     throw failure;
+  }
+}
+
+// RESOLVER_FALLBACK_URLS: resolver URLs separated by commas or white space,
+// usually the same list on every resolver of the merchant, this one included.
+// Checked here as far as it can be without the node's network, so that a list
+// every offer would refuse stops the resolver at startup: each entry a plain
+// http(s) address with no credentials, query or fragment, none twice, and at
+// most four besides this resolver's own. The protocol package checks the rest
+// (https off the dev network) when an offer is signed.
+function normalizeFallbackResolverUrls(value, publicOrigin) {
+  const refuse = (message) => {
+    const failure = new Error(`RESOLVER_FALLBACK_URLS ${message}`);
+    failure.code = "INVALID_FALLBACK_URL";
+    return failure;
+  };
+  const entries = (Array.isArray(value) ? value : String(value ?? "").split(/[\s,]+/))
+    .map((entry) => String(entry).trim())
+    .filter(Boolean);
+  const urls = entries.map((entry) => {
+    let parsed;
+    try {
+      parsed = new URL(entry);
+    } catch (error) {
+      throw refuse(`must list absolute http(s) URLs: ${error.message}`);
+    }
+    if (!["http:", "https:"].includes(parsed.protocol)) throw refuse(`must list http(s) URLs: ${entry}`);
+    if (parsed.username || parsed.password || parsed.search || parsed.hash || entry.includes("?") || entry.includes("#")) {
+      throw refuse(`entries take no credentials, query or fragment: ${entry}`);
+    }
+    return resolverAddress(entry);
+  });
+  const repeated = urls.find((url, index) => urls.indexOf(url) !== index);
+  if (repeated) throw refuse(`lists ${repeated} twice`);
+  const others = urls.filter((url) => url !== resolverAddress(publicOrigin));
+  if (others.length > OFFER_LIMITS.fallback_resolvers) {
+    throw refuse(`lists ${others.length} resolvers besides this one; an offer takes at most ${OFFER_LIMITS.fallback_resolvers}`);
+  }
+  return urls;
+}
+
+// A resolver address in the one spelling offers use for comparison: lowercase
+// scheme and host, no default port, no trailing slash.
+function resolverAddress(value) {
+  if (typeof value !== "string" || value.trim() === "") return undefined;
+  try {
+    const parsed = new URL(value.trim());
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return value.trim();
   }
 }
 

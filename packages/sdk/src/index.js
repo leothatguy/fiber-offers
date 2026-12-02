@@ -7,6 +7,7 @@ import {
   generateOfferKeyPair,
   isEncodedOffer,
   normalizeCkbScript,
+  offerResolverUrls,
   offerToPaymentLink,
   parseCkbScript,
   signRecurrenceRequest,
@@ -39,6 +40,7 @@ import { analyzeFiberTopology, FiberTopologyClient, planDirectChannelFixture } f
 import { fiberNodeError, normalizeFiberPaymentFailure } from "./failures.js";
 import { FiberPaymentFlowClient } from "./payment-flow.js";
 import { analyzePaymentReadiness } from "./payment-readiness.js";
+import { isResolverOutage } from "./resolver-failover.js";
 import {
   FiberRecurringPaymentScheduler,
   InMemoryRecurringApprovalStore,
@@ -82,7 +84,9 @@ export {
   fiberNodeError,
   fiberSendPaymentParams,
   generateOfferKeyPair,
+  isResolverOutage,
   normalizeFiberPaymentFailure,
+  offerResolverUrls,
   offerToPaymentLink,
   summarizeFiberChannels,
   toFiberDecimalQuantity,
@@ -156,6 +160,19 @@ export class FiberOffersClient {
     if (typeof this.fetchImpl !== "function") {
       throw new Error("FiberOffersClient requires a fetch implementation");
     }
+  }
+
+  // A client for another resolver, with this one's fetch and timeout, such as
+  // one of an offer's fallback resolvers. The API key stays with the resolver
+  // it was configured for and is not passed on.
+  forResolver(resolverUrl) {
+    const url = trimTrailingSlash(resolverUrl);
+    return new FiberOffersClient({
+      resolverUrl: url,
+      fetchImpl: this.fetchImpl,
+      timeoutMs: this.timeoutMs,
+      apiKey: url === this.resolverUrl ? this.apiKey : undefined
+    });
   }
 
   async registerOffer(offerOrEncoded, options = {}) {

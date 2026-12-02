@@ -64,7 +64,7 @@ Each field has exactly one valid spelling, its *canonical form*. A verifier MUST
 | `expiry` | no | A JSON integer of unix seconds, from 1 to 2^53 − 1. Invoice requests are refused once the current time is greater than it |
 | `single_use` | yes | A JSON boolean. See section 10 |
 | `metadata` | no | A JSON object of free-form content (2.5) |
-| `extensions`, `x_…` | no | Extension fields (2.5) |
+| `extensions`, `x_…` | no | Extension fields (2.5). `extensions.fallback_resolvers` is defined in 2.8 |
 | `offer_id` | yes | See 4.1 |
 | `signature` | yes | See 4.2 |
 
@@ -114,7 +114,7 @@ With neither bound, a payer may pay any amount. With `amount_min` equal to `amou
 
 `metadata`, `extensions` and any field whose name begins `x_` carry content this format does not define. They are part of the signed offer.
 
-- A reader MAY ignore them. Nothing in them changes the meaning of the fields above. This is the only place for additions a reader may ignore.
+- Apart from the one member this document defines inside `extensions` (2.8), a reader MAY ignore them, and nothing in them changes the meaning of the fields above. This is the only place for additions a reader may ignore.
 - `metadata` and `extensions` are JSON objects. A field named `x_…` may hold any JSON value except `null`.
 - Numbers in them MUST be integers with absolute value at most 2^53 − 1. Write a decimal as a string.
 - Nothing in them is deeper than depth 8. The value of `metadata`, of `extensions` or of an `x_…` field is at depth 0; a member of an object, or an element of an array, is one deeper than the object or array that holds it. An empty object or array at depth 8 is therefore allowed, and one that holds anything is not.
@@ -130,6 +130,18 @@ The canonical JSON of a signed offer is at most 4,096 bytes.
 ### 2.7 Versions
 
 A reader of this document MUST refuse an offer whose `scheme` is not `fiberoffer-v1` or whose `version` is not `1`. A later revision that only adds content a reader may ignore will define it inside `extensions`. A revision that changes or adds meaning will use a new `scheme` and `version`.
+
+### 2.8 Fallback resolvers
+
+`extensions.fallback_resolvers` is the one member of `extensions` this document defines. It names more resolvers for the offer, for a payer to use when `resolver_url` cannot be reached.
+
+- When present, it is a JSON array of 1 to 4 strings. Each is written as `resolver_url` must be (2.2), with the same rule for `http` on the offer's `network`.
+- No entry is the offer's `resolver_url`, and no entry appears twice. Entries are compared as strings, which is exact because each has one spelling. An entry that is not in canonical form is refused either way; a verifier may report it as not canonical, or, when its canonical form repeats `resolver_url` or another entry, as `INVALID_FALLBACK_RESOLVERS`.
+- The order is the merchant's order of preference.
+
+A verifier MUST refuse an offer whose `fallback_resolvers` breaks these rules, as it refuses a malformed `resolver_url`: they are rules of this section, which 4.3 applies. A reader written before this member was defined ignores it, like any other content of `extensions`, and uses `resolver_url` alone. It may accept an offer with a malformed list, which a current verifier refuses, and refuses no offer a current verifier accepts. The list adds addresses that may serve the offer; it does not change what `resolver_url` means.
+
+Listing a resolver is the merchant's claim that it is equivalent to `resolver_url`. Section 7.6 states what that requires of the resolvers, and section 9 how a payer uses the list.
 
 ## 3. Canonical JSON
 
@@ -202,7 +214,7 @@ An encoder MUST write lowercase.
 
 A QR code that carries an encoded offer SHOULD carry the uppercase form, which a QR code stores in alphanumeric mode (a typical offer needs QR version 22 instead of 27).
 
-A resolver serves a payment page for each offer at `{resolver_url}/pay/{offer_id}`. That URL is the *payment link*, and is what a merchant normally prints as a QR code. A wallet given a payment link takes `offer_id` from the last path segment and the resolver's address from what precedes `/pay/`, fetches the offer (7.1), and MUST then apply the checks of section 9, including that the offer's own `resolver_url` is the address it contacted.
+A resolver serves a payment page for each offer at `{resolver_url}/pay/{offer_id}`. That URL is the *payment link*, and is what a merchant normally prints as a QR code. A wallet given a payment link takes `offer_id` from the last path segment and the resolver's address from what precedes `/pay/`, fetches the offer (7.1), and MUST then apply the checks of section 9, including that the address it contacted is the offer's own `resolver_url` or one of its fallback resolvers (2.8).
 
 ## 6. Fiber Address
 
@@ -211,7 +223,7 @@ A Fiber Address is a name of the form `user@domain` that leads to an offer.
 - `user` is 1 to 64 characters from `a-z`, `0-9`, `.`, `_`, `-`, beginning with a letter or digit. Addresses are compared in lowercase.
 - A wallet resolves `user@domain` with `GET https://domain/.well-known/fiberoffer/user`. It MUST use `https`, except for a loopback domain.
 - The response is the offer response of 7.1 with two more members, `username` and `address`. The wallet MUST check that `username` is the name it asked for, and MUST verify the offer (4.3).
-- The offer's `resolver_url` need not be on `domain`. Invoices are requested from the offer's `resolver_url`.
+- The offer's `resolver_url` need not be on `domain`. Invoices are requested from the offer's `resolver_url`, or from its fallback resolvers as 9.2 describes.
 
 The link between an address and an offer rests on TLS for `domain` and on whoever controls that path. It is not signed. A wallet SHOULD show the payer the offer's description and node before the first payment to a new address, and SHOULD NOT treat an address as proof of who is being paid. A wallet MAY keep an offer it has verified, by ID, for as long as it likes; it SHOULD resolve the address again for each new payment, since the address may be pointed at another offer.
 
@@ -299,6 +311,15 @@ Anyone holding the `resolution_id` can read it. A resolver MUST NOT offer anonym
 
 `GET /offers/{offer_id}/recurrence-status?approval_id={subscription_id}`. See section 11.
 
+### 7.6 Fallback resolvers
+
+Each resolver an offer lists in `extensions.fallback_resolvers` (2.8) serves the routes of this section at its own address, exactly as `resolver_url` does. Listing a resolver is the merchant's claim that any request for the offer can be sent to it instead, so every listed resolver:
+
+- MUST be operated by the offer's merchant, and MUST obtain invoices from the node `node_id` names;
+- MUST read and write the same records as `resolver_url`: offers, resolutions, idempotency keys, single-use state (section 10), subscriptions and cycles (section 11), revocations and switches (section 12). A request made at one resolver is then known to all of them: a key repeated at another resolver replays the original response, a single-use offer paid through one is used up at all, and a revocation sent to one is in force at all.
+
+A resolver that cannot meet both MUST NOT be listed. In the reference resolver, these are replicas that share one PostgreSQL database and one node.
+
 ## 8. Readiness
 
 A resolver MAY offer `POST /offers/{offer_id}/check`, which takes the same body as an invoice request and reports, without creating an invoice, whether one would be issued. It MUST apply the same rules as 7.2. Its response is described in [Resolver API](resolver-api.md).
@@ -308,7 +329,7 @@ A resolver MAY offer `POST /offers/{offer_id}/check`, which takes the same body 
 A resolver can return any offer and any invoice string. Before paying, a payer MUST establish all of the following. The reference SDK refuses to pay when any of them cannot be established.
 
 1. **The offer.** It verifies (4.3). If it was fetched by ID, it has that ID.
-2. **The resolver.** The address the invoice was requested from is the offer's `resolver_url`.
+2. **The resolver.** The address the invoice was requested from is the offer's `resolver_url`, or one of its fallback resolvers (2.8).
 3. **The invoice, as the payer's own node parses it** (`parse_invoice`), not as the resolver describes it:
    - its payee public key is the offer's `node_id`;
    - its amount is the amount requested;
@@ -325,6 +346,17 @@ After sending, a payer SHOULD treat the payment as made only when its own node r
 ### 9.1 Proof of payment
 
 Proof that an offer was paid is the invoice, which the merchant node signed and whose description names the offer and resolution, together with the payment preimage for its payment hash. Anyone can check both without trusting the resolver. A resolver's own record of a payment, such as a receipt, is not signed and proves only what the resolver says.
+
+### 9.2 Using fallback resolvers
+
+A payer holding an offer with fallback resolvers (2.8):
+
+- SHOULD send each request to `resolver_url` first, then to the fallback resolvers in the order listed. It MAY start with a listed resolver it has already reached for this offer, such as the one whose payment link it followed, and MAY keep using the resolver that last answered.
+- MAY send a request to the next resolver when the one it tried could not be reached, did not answer in time, or answered with a `5xx` status.
+- MUST NOT send it to another resolver after a `4xx` answer. Every listed resolver shares the same records (7.6), so another would answer the same way, and moving on would turn a refusal into a second attempt.
+- MUST send the same `Idempotency-Key` with an invoice request at every resolver it tries, and SHOULD send one whenever it may move on. A resolver that issued an invoice before its answer was lost then lets the next one return that invoice, instead of issuing a second one that would hold a single-use offer or a cycle (sections 10 and 11).
+- MAY repeat the request at the same resolver, after a short wait, when it answers `409 INVOICE_REQUEST_IN_PROGRESS` after the payer moved on from one that did not answer in time: the first resolver may still be issuing the invoice, and once it has, the repeat returns it.
+- Applies every check of this section to the offer and invoice whichever resolver it used. A fallback resolver is trusted no more than `resolver_url`.
 
 ## 10. Resolutions and single-use offers
 
@@ -476,6 +508,7 @@ A resolver reports the first matching failure. Statuses are those of the referen
 | `INVALID_AMOUNT`, `INVALID_INTEGER`, `INTEGER_TOO_LARGE`, `INVALID_AMOUNT_BOUNDS` | An amount or integer |
 | `INVALID_RECURRENCE`, `INVALID_RECURRENCE_INTERVAL`, `RECURRENCE_CAP_REQUIRED`, `RECURRENCE_AMOUNT_OUT_OF_BOUNDS`, `SINGLE_USE_RECURRENCE_CONFLICT` | The recurrence terms |
 | `INVALID_METADATA`, `INVALID_EXTENSIONS`, `INVALID_SIGNED_JSON`, `INVALID_CANONICAL_VALUE` | Free-form content, or text that is not well-formed Unicode |
+| `INVALID_FALLBACK_RESOLVERS` | `extensions.fallback_resolvers` is not a list of 1 to 4 resolvers, lists one twice, or lists `resolver_url` (2.8). `details.reason`: `not_a_list`, `empty`, `too_many`, `duplicate`, `same_as_resolver_url`. A malformed entry is reported as `INVALID_URL` or `INSECURE_RESOLVER_URL`, with `details.field` naming it, such as `extensions.fallback_resolvers[0]` |
 | `DESCRIPTION_TOO_LONG`, `OFFER_FIELD_TOO_LARGE`, `OFFER_TOO_LARGE` | A size limit |
 | `OFFER_ID_MISMATCH`, `INVALID_SIGNATURE`, `SIGNATURE_VERIFICATION_FAILED` | The ID or signature does not check out, or the signature could not be checked at all |
 | `OFFER_EXPIRY_IN_PAST`, `INVALID_PRIVATE_KEY` | A producer was asked for an offer that has already expired, or given a key it cannot sign with |
@@ -508,7 +541,7 @@ A resolver reports the first matching failure. Statuses are those of the referen
 
 **Resolving a Fiber Address:** `400 INVALID_USERNAME` for a name that is not written as section 6 requires, `404 FIBER_ADDRESS_NOT_FOUND` for one that leads to no offer.
 
-**What a payer's own checks report** (section 9; these are the reference SDK's): `RESOLVER_MISMATCH`, `INVOICE_PAYEE_MISSING`, `INVOICE_PAYEE_MISMATCH`, `INVOICE_AMOUNT_MISSING`, `INVOICE_AMOUNT_MISMATCH`, `INVOICE_CURRENCY_MISMATCH`, `INVOICE_ASSET_MISMATCH`, `INVOICE_EXPIRED`, `INVOICE_BINDING_MISSING`, `INVOICE_OFFER_MISMATCH`, `INVOICE_RESOLUTION_MISMATCH`, `INVOICE_PAYMENT_HASH_MISMATCH`, `INVOICE_UNPARSEABLE`.
+**What a payer's own checks report** (section 9; these are the reference SDK's): `RESOLVER_URL_MISMATCH`, `INVOICE_PAYEE_MISSING`, `INVOICE_PAYEE_MISMATCH`, `INVOICE_AMOUNT_MISSING`, `INVOICE_AMOUNT_MISMATCH`, `INVOICE_CURRENCY_MISMATCH`, `INVOICE_ASSET_MISMATCH`, `INVOICE_EXPIRED`, `INVOICE_BINDING_MISSING`, `INVOICE_OFFER_MISMATCH`, `INVOICE_RESOLUTION_MISMATCH`, `INVOICE_PAYMENT_HASH_MISMATCH`, `INVOICE_UNPARSEABLE`.
 
 ## 14. What is checked where
 
@@ -536,7 +569,7 @@ A resolver reports the first matching failure. Statuses are those of the referen
 | Return an invoice to another node, for another amount, asset or network | Refused by the payer's own reading of the invoice (9.3) |
 | Return a real invoice from the merchant's node that belongs to another order | Refused by the binding (9.4) |
 | Claim a payment was or was not made | A resolver's word is not proof (9.1); the payer's node knows what it paid |
-| Refuse service, or serve stale status | Not preventable. Offers remain verifiable; invoices cannot be issued |
+| Refuse service, or serve stale status | Not preventable at that resolver. Offers remain verifiable; an offer with fallback resolvers (2.8) can still be paid through any of them that is up |
 | Observe who pays what, and when | Not preventable in v1 (section 16) |
 
 **Other parties.**
@@ -545,6 +578,7 @@ A resolver reports the first matching failure. Statuses are those of the referen
 - Only the holder of a subscription key can spend that subscription's caps (section 11).
 - Only the holder of the offer key can revoke through the protocol. A resolver operator can always stop serving an offer, and can switch one off (12.1); neither needs the offer key, and neither is signed.
 - A revocation is accepted only within 300 seconds of its timestamp, and applying it again changes nothing.
+- A fallback resolver is chosen by the merchant and signed into the offer, so it can be no worse for the payer than `resolver_url`: the payer checks everything it returns in the same way. If the merchant lists a resolver that does not share `resolver_url`'s records (7.6), the merchant's own limits suffer: a single-use offer could be paid once at each resolver, and a cycle cap counted separately at each. The payer's funds still go only to `node_id`, for an invoice bound to the offer.
 
 **Out of scope.** The security of the merchant's node and its RPC, of the offer key's storage, and of the payer's node. A resolver that holds an RPC credential able to send payments is a risk to the merchant; see the deployment guide for a credential that cannot.
 
@@ -553,7 +587,7 @@ A resolver reports the first matching failure. Statuses are those of the referen
 ## 16. Privacy
 
 - **Offers are public.** Anyone with an offer ID can fetch the offer. Do not put personal data or secrets in `description` or `metadata`.
-- **The resolver sees payers.** It learns the network address of each requester, the amount and asset, and the time. A wallet that wants to hide the payer's address from the merchant's resolver must reach it through a proxy or an anonymity network; this format adds no such layer.
+- **The resolver sees payers.** It learns the network address of each requester, the amount and asset, and the time. Every fallback resolver a payer tries learns the same. A wallet that wants to hide the payer's address from the merchant's resolvers must reach them through a proxy or an anonymity network; this format adds no such layer.
 - **A subscription key links a subscriber's cycles** to one another, by design. It MUST NOT be reused for another offer, or it would link those too.
 - **An invoice names its order.** The description carries the offer ID and resolution ID, and is visible to anyone the invoice string is shown to.
 - **A resolution ID is a capability.** Anyone who has it can read that payment's status and receipt. Wallets and resolvers SHOULD keep such URLs out of logs and referrers.
@@ -579,12 +613,30 @@ A resolver reports the first matching failure. Statuses are those of the referen
 
 **Why JSON and PEM.** They are readable and need no new parser, at the cost of size: a typical offer is about 700 bytes, most of it the PEM key and field names. A binary encoding with a raw 32-byte key would be roughly a third of that. It would be a different format (2.7), and is deferred until this one has been reviewed.
 
-**Why one resolver address.** An offer names one resolver, so that resolver is a single point of failure for the offer. A signed list of fallback resolvers is planned as an extension.
+**Why a fixed list of resolvers.** An offer names `resolver_url` and up to four fallback resolvers (2.8), so no one host or domain is a single point of failure, and a payer can tell from the signed offer alone which resolvers may serve it. The list is fixed when the offer is signed: moving to new resolvers means a new offer, and an offer whose resolvers are all gone cannot be paid. It is an extension of `extensions` rather than a change to `resolver_url`, so readers written before it still accept the offer and use `resolver_url`. Paying without any resolver, and changing an offer's resolvers after it is signed, are open questions (Appendix A).
 
 ## 18. Conformance
 
-An implementation conforms to this document when it reproduces every output in [`test-vectors/v1.json`](test-vectors/README.md) and refuses every invalid case there. The file fixes canonical JSON, type script hashes, thirteen valid offers with every intermediate value, and the offers, encodings, requests, revocations and cycle requests that must be refused.
+An implementation conforms to this document when it reproduces every output in [`test-vectors/v1.json`](test-vectors/README.md) and refuses every invalid case there. The file fixes canonical JSON, type script hashes, fourteen valid offers with every intermediate value, and the offers, encodings, requests, revocations and cycle requests that must be refused.
 
-`test-vectors/verify.py` is a second implementation, in Python, written from this document and sharing no code with the reference implementation. It passes every vector. The two implementations are also given some 14,000 offers the vector file does not contain, each a valid offer changed in one place, and must accept and refuse the same ones.
+`test-vectors/verify.py` is a second implementation, in Python, written from this document and sharing no code with the reference implementation. It passes every vector. The two implementations are also given some 19,000 offers the vector file does not contain, each a valid offer changed in one place, and must accept and refuse the same ones.
 
 [`schemas/`](schemas/README.md) holds a JSON Schema for each object in this document and an OpenAPI description of the routes of sections 6 to 8. They are tested against the vectors, against the reference implementation and against the running reference resolver. Where a schema and this document disagree, this document is right and the schema has a defect.
+
+## Appendix A. Open questions (non-normative)
+
+These are not part of this format. They are recorded so that a later revision can take them up with the evidence they need.
+
+**A.1 Paying `node_id` without a resolver.** An offer names its merchant node, so a payer could in principle pay it directly when every resolver is down, by a keysend payment (one that carries its own preimage and needs no invoice) with the offer ID in a custom record. What is not known:
+
+- Whether a Fiber node accepts keysend payments and keeps their custom records, by default and across versions. This has not been tested against Fiber.
+- What the payer would hold as proof. Section 9.1 rests on an invoice the merchant node signed that names the offer and resolution. A keysend payment has no such invoice; the payer has only its own record that it sent the payment.
+- What the merchant would enforce. The amount bounds could be checked by the payer, but single-use state, cycles and caps (sections 10 and 11) are kept by the resolver, so a payment that bypasses it cannot respect them, and the merchant would have to match such payments to orders by hand.
+
+**A.2 Changing an offer's resolvers after signing.** The resolver list is part of the signed offer (2.8). A merchant who moves to new hosts must issue new offers, and a printed offer whose resolvers are all gone is unpayable. A record signed by the offer key could name the current resolvers, superseding the list in the offer. Where such a record lives decides who can withhold it:
+
+- at a well-known HTTPS path on the merchant's domain, which is the same dependency the list is meant to remove;
+- in DNS, which a registrar can remove;
+- in a cell on CKB, the chain Fiber settles on, locked by the offer key, which nobody else can change or remove, but which costs CKB to hold and needs a CKB node or indexer to read.
+
+Each needs a rule against replaying an older record, such as a sequence number the offer key signs, and a rule for when a payer looks the record up: only after every listed resolver has failed, so that the list in the offer stays the normal path.

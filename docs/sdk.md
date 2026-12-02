@@ -116,6 +116,28 @@ it or send it to the resolver.
 For routine merchant operation, the published CLI already implements this
 storage and recovery workflow.
 
+### Fallback resolvers
+
+If you run more than one resolver, list the others in the offer so payers can
+still reach you when `resolver_url` is down:
+
+```js
+{
+  resolver_url: "https://offers.merchant.example",
+  extensions: {
+    fallback_resolvers: ["https://offers-2.merchant.example", "https://pay.other-host.example/fiber"]
+  },
+  // ...the other terms
+}
+```
+
+Up to four, in order of preference, each written as `resolver_url` is. They are
+signed with the rest of the offer. List only resolvers you run against the same
+Fiber node and the same PostgreSQL database as `resolver_url`: each must know
+every offer, payment and idempotency key the others know (specification 7.6).
+Register the offer once; every resolver reads it from the shared database.
+`offerResolverUrls(offer)` returns `resolver_url` followed by the fallbacks.
+
 ## Resolve an offer and request an invoice
 
 ```js
@@ -238,6 +260,44 @@ const paid = await flow.payOffer(offer, request, { execute: true, confirm: true 
 60 seconds); call `flow.confirmPayment(paid.payment_hash)` later. A failed
 payment moved no funds and can be retried with the same idempotency key.
 
+### When a resolver is down
+
+For an offer that lists fallback resolvers, the flow moves each request to the
+offer's next resolver when the one it tried cannot be reached, does not answer
+within `timeoutMs`, or answers with a `5xx`. It never moves on after a `4xx`,
+which is the resolver's answer to the request itself: every listed resolver
+shares the same records and would answer the same way.
+
+- It starts with the resolver the client was configured for, when the offer
+  lists it, and otherwise with `resolver_url`. The rest follow in the offer's
+  order. Once a resolver has answered, the remaining steps of the payment go to
+  it.
+- Every request carries the same idempotency key. When you pass none and a
+  fallback is possible, the flow makes one. If a resolver issued an invoice and
+  its answer was lost, the next resolver returns that same invoice
+  (`invoice.idempotent_replay`) instead of a second one.
+- The result says which resolver answered (`resolver_url`), which were skipped
+  and why (`resolver_failures`: `resolver_url`, `code`, `status`), and the key
+  used (`idempotency_key`). Keep the key to retry the same payment later.
+- A resolver that timed out may still be issuing the invoice. The next one,
+  reading the same records, then answers `409 INVOICE_REQUEST_IN_PROGRESS`.
+  The flow waits and asks it again with the same key, by default after 1, 2
+  and 4 seconds (`inProgressRetryDelaysMs`), and gets the invoice the first
+  one issued.
+- When the flow throws, the error carries `idempotency_key`, and once a
+  resolver has been skipped, `resolver_failures` too. When every resolver is
+  down, the last outage is thrown. Repeat the payment later with
+  `idempotencyKey: error.idempotency_key` to pick up an invoice that was issued
+  meanwhile rather than hold a second one.
+
+Each resolver gets the full `timeoutMs` (30 seconds by default) before the flow
+moves on, so a wallet that wants to fail over quickly should set a shorter one.
+Failover needs a resolver client with `forResolver`, which `FiberOffersClient`
+has: it builds a client for another resolver with the same `fetch` and timeout,
+and never passes the API key to a resolver other than its own.
+`isResolverOutage(error)` is the rule the flow uses, for wallets that run their
+own.
+
 ### What the flow verifies
 
 The resolver is treated as untrusted. Before any funds move, the flow checks:
@@ -246,7 +306,8 @@ The resolver is treated as untrusted. Before any funds move, the flow checks:
    offer object. Its signature is verified, and an ID is checked against the
    contents the resolver returns (the ID is the hash of the contents).
 2. **The resolver.** The resolver being contacted must be the `resolver_url`
-   signed into the offer, otherwise the result is `resolver_mismatch`.
+   signed into the offer or one of its fallback resolvers, otherwise the result
+   is `resolver_mismatch` (`RESOLVER_URL_MISMATCH`).
 3. **The request.** Amount and asset are checked against the signed terms before
    the resolver is asked for anything.
 4. **The invoice.** The payer's own node reads the invoice (`parse_invoice`) and
@@ -554,6 +615,11 @@ succeed:
 | `FiberOffersClient` | `RESOLVER_INVALID_RESPONSE` | `true` for `5xx`, otherwise `false` |
 | `FiberOffersClient` | a resolver error code such as `RECIPIENT_UNAVAILABLE` | as reported by the resolver |
 
+`retryable` says whether the same resolver may succeed later. Whether the
+payment flow tries an offer's next resolver is a separate rule, described in
+[When a resolver is down](#when-a-resolver-is-down): a timeout, an unreachable
+resolver or any `5xx`.
+
 `FiberRpcClient` errors also expose `kind` (`transport`, `timeout`, `http`,
 `rpc`, `invalid_response`) and `details.method`.
 
@@ -569,6 +635,7 @@ with `details: { required_scope, scope }`. Each scope covers the one before it:
 | Group | Methods | Key scope |
 | --- | --- | --- |
 | Offers | `getOffer`, `resolveOffer`, `offerQrUrl` | None |
+| Client | `forResolver` (a client for another resolver; calls nothing) | None: the key is not passed on |
 | Offers | `revokeOffer` | None: the revocation is signed with the offer's own key |
 | Offers | `listOffers`, `listAllOffers` | `read` |
 | Offers | `registerOffer`, `disableOffer`, `enableOffer` | `manage` |
@@ -596,7 +663,8 @@ with `details: { required_scope, scope }`. Each scope covers the one before it:
 - Keep Fiber RPC endpoints private or authenticated; never expose an unrestricted
   node RPC directly to the internet.
 - Keep offer lifecycle private keys in protected merchant storage.
-- Use one idempotency key per logical checkout or recurrence cycle.
+- Use one idempotency key per logical checkout or recurrence cycle, and reuse it
+  at every resolver the offer lists.
 - Perform a route dry run before payment when the payer node supports it.
 - Display the signed description, asset, amount, recurrence, and caps before
   payer confirmation.

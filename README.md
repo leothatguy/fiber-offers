@@ -270,7 +270,7 @@ See [Fiber RPC Access](docs/deployment.md#fiber-rpc-access) for the token the
 resolver needs. It can create and track invoices and cannot send payments or
 touch channels.
 
-The node URL and credentials are deployment secrets, not offer fields. A payment link identifies the resolver and offer; it never exposes the merchant RPC endpoint, and the resolver never accepts RPC URLs from browser or invoice requests. One resolver serves one merchant node, by design: hosting several merchants on one resolver is a non-goal, because it would put access to all of their nodes in one operator's hands. See [Architecture](docs/architecture.md#node-ownership-boundary).
+The node URL and credentials are deployment secrets, not offer fields. A payment link identifies the resolver and offer; it never exposes the merchant RPC endpoint, and the resolver never accepts RPC URLs from browser or invoice requests. One resolver serves one merchant node, by design: hosting several merchants on one resolver is a non-goal, because it would put access to all of their nodes in one operator's hands. See [Architecture](docs/architecture.md#node-ownership-boundary). A merchant can still run several copies of their own resolver on different hosts and list the others in each offer as fallback resolvers, which wallets try when the first is down; see [Fallback resolvers](docs/deployment.md#fallback-resolvers).
 
 `fiber:direct-channel-fixture` is report-only unless `FIBER_FIXTURE_OPEN_DIRECT_CHANNEL=true` is set. The plan can connect the payer, open a direct channel, or accept a merchant-side pending channel when Fiber reports manual acceptance is required.
 

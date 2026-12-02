@@ -1,12 +1,23 @@
 import { fiberNodeError, normalizeFiberPaymentFailure } from "./failures.js";
 import { fiberPaymentStatus, waitForFiberPayment } from "./fiber-payment.js";
 import { verifyInvoiceForOffer } from "./invoice-verification.js";
-import { decodeOffer, isEncodedOffer, validateResolutionRequest, verifyOffer } from "@fiber-offers/protocol";
+import { newIdempotencyKey, ResolverFailover } from "./resolver-failover.js";
+import {
+  decodeOffer,
+  isEncodedOffer,
+  offerResolverUrls,
+  validateResolutionRequest,
+  verifyOffer
+} from "@fiber-offers/protocol";
 
 // Runs a payment from a signed offer to a sent Fiber payment, treating the
 // resolver as untrusted: the offer's signature is checked, the resolver must be
-// the one the offer names, and the invoice it returns is read by the payer's
-// own node and matched against the offer before any funds move.
+// one the offer names, and the invoice it returns is read by the payer's own
+// node and matched against the offer before any funds move.
+//
+// An offer may list fallback resolvers (specification 2.8). When the resolver
+// in use cannot be reached, times out or fails with a 5xx, the request goes to
+// the next one the offer lists, with the same idempotency key. Never on a 4xx.
 export class FiberPaymentFlowClient {
   constructor(options = {}) {
     this.resolver = options.resolverClient ?? options.resolver;
@@ -23,17 +34,36 @@ export class FiberPaymentFlowClient {
     }
   }
 
-  async preparePayment(offerOrId, request, options = {}) {
+  async preparePayment(offerOrId, request, givenOptions = {}) {
     const { offerId: offerReference, offer } = await this.#signedOffer(offerOrId);
 
     if (offer) {
-      const blocked = this.#checkBeforeContact(offer, request, options);
+      const blocked = this.#checkBeforeContact(offer, request, givenOptions);
       if (blocked) return blocked;
     }
 
+    const resolvers = this.#resolversFor(offer);
+    // Moving to another resolver is only safe when it can recognise the
+    // request as one already made, so a key is made when none was given.
+    const options =
+      resolvers.canFailOver && !givenOptions.idempotencyKey
+        ? { ...givenOptions, idempotencyKey: newIdempotencyKey() }
+        : givenOptions;
+    // An error thrown on the way carries the key, so the caller can repeat
+    // the same request later.
+    const contact = async (call) => {
+      try {
+        return await resolvers.run(call);
+      } catch (error) {
+        if (options.idempotencyKey && error && typeof error === "object") error.idempotency_key ??= options.idempotencyKey;
+        throw error;
+      }
+    };
+    const via = () => resolverReport(resolvers, options);
+
     const initialReadiness = options.skipInitialReadiness
       ? undefined
-      : await this.resolver.checkPayment(offerReference, request, invoiceRequestOptions(options));
+      : await contact((resolver) => resolver.checkPayment(offerReference, request, invoiceRequestOptions(options)));
 
     if (initialReadiness && !initialReadiness.ready && options.requireInitialReadiness !== false) {
       return paymentFlowResult({
@@ -41,11 +71,14 @@ export class FiberPaymentFlowClient {
         status: "blocked_before_invoice",
         request,
         readiness: initialReadiness,
-        failure: failureFromReadiness(initialReadiness)
+        failure: failureFromReadiness(initialReadiness),
+        ...via()
       });
     }
 
-    const invoice = await this.resolver.requestInvoice(offerReference, request, invoiceRequestOptions(options));
+    const invoice = await requestInvoiceAcross(resolvers, contact, options, (resolver) =>
+      resolver.requestInvoice(offerReference, request, invoiceRequestOptions(options))
+    );
     const invoiceValue = invoice.invoice?.invoice ?? invoice.invoice;
     if (!invoiceValue) {
       return paymentFlowResult({
@@ -53,6 +86,7 @@ export class FiberPaymentFlowClient {
         status: "invoice_unavailable",
         request,
         invoice,
+        ...via(),
         failure: {
           code: "INVOICE_UNAVAILABLE",
           summary: "The resolver did not return a Fiber invoice for this payment request.",
@@ -70,18 +104,21 @@ export class FiberPaymentFlowClient {
         invoice,
         invoice_verification: verification,
         failure: verification.failure,
-        next_action: "do_not_pay"
+        next_action: "do_not_pay",
+        ...via()
       });
     }
 
-    const invoiceReadiness = await this.resolver.checkPayment(
-      offerReference,
-      {
-        ...request,
-        ...resolverRouteOptions(options),
-        invoice: invoiceValue
-      },
-      invoiceRequestOptions(options)
+    const invoiceReadiness = await contact((resolver) =>
+      resolver.checkPayment(
+        offerReference,
+        {
+          ...request,
+          ...resolverRouteOptions(options),
+          invoice: invoiceValue
+        },
+        invoiceRequestOptions(options)
+      )
     );
     const routeCheck = await routeCheckForInvoice(invoiceReadiness, invoiceValue, this.paymentClient, options);
     const readiness = mergeRouteCheck(invoiceReadiness, routeCheck);
@@ -94,7 +131,8 @@ export class FiberPaymentFlowClient {
       invoice_verification: verification,
       readiness,
       route_check: routeCheck,
-      failure: readiness.ready && readiness.payable ? undefined : readiness.failure ?? failureFromReadiness(readiness)
+      failure: readiness.ready && readiness.payable ? undefined : readiness.failure ?? failureFromReadiness(readiness),
+      ...via()
     });
   }
 
@@ -278,15 +316,38 @@ export class FiberPaymentFlowClient {
     return { offerId: offerOrId, offer: undefined };
   }
 
-  // Checks that need no network: the resolver being used is the one the offer
+  // The resolvers this payment may use, in the order to try them. For an offer
+  // in hand and a resolver client that can address other resolvers
+  // (forResolver), that is every resolver the offer lists: the configured one
+  // first when the offer lists it, then the rest in the offer's order. With no
+  // resolver configured, the offer's own order from resolver_url. Otherwise,
+  // only the configured resolver.
+  #resolversFor(offer) {
+    const configuredUrl = trimTrailingSlash(this.resolver.resolverUrl);
+    const configured = { url: configuredUrl, client: this.resolver };
+    if (!offer || typeof this.resolver.forResolver !== "function") return new ResolverFailover([configured]);
+
+    const urls = offerResolverUrls(offer);
+    const listed = (url) => ({ url, client: this.resolver.forResolver(url) });
+    if (!configuredUrl) return new ResolverFailover(urls.map(listed));
+
+    const mine = urls.indexOf(configuredUrl);
+    if (mine !== -1) return new ResolverFailover([configured, ...urls.filter((_, index) => index !== mine).map(listed)]);
+    // Listed only by its host, under another path, which the origin check
+    // allows: tried first under its own address, then every listed resolver.
+    // Not listed at all, which only allowResolverMismatch allows: alone.
+    const sameOrigin = urls.some((url) => originOf(url) === originOf(configuredUrl));
+    return new ResolverFailover(sameOrigin ? [configured, ...urls.map(listed)] : [configured]);
+  }
+
+  // Checks that need no network: the resolver being used is one the offer
   // signed, and the request fits the offer's signed terms.
   #checkBeforeContact(offer, request, options) {
     const contacted = originOf(this.resolver.resolverUrl);
-    const signed = originOf(offer.resolver_url);
+    const signed = offerResolverUrls(offer).map(originOf);
     if (
       contacted &&
-      signed &&
-      contacted !== signed &&
+      !signed.includes(contacted) &&
       !this.allowResolverMismatch &&
       !options.allowResolverMismatch
     ) {
@@ -296,9 +357,13 @@ export class FiberPaymentFlowClient {
         request,
         failure: {
           code: "RESOLVER_URL_MISMATCH",
-          summary: "This resolver is not the one named in the signed offer.",
-          details: { offer_resolver: signed, contacted_resolver: contacted },
-          next_actions: ["Request the invoice from the resolver_url signed into the offer."]
+          summary: "This resolver is not one the signed offer names.",
+          details: {
+            offer_resolver: signed[0],
+            ...(signed.length > 1 ? { offer_resolvers: signed } : {}),
+            contacted_resolver: contacted
+          },
+          next_actions: ["Request the invoice from the resolver_url signed into the offer, or one of its fallback_resolvers."]
         },
         next_action: "do_not_pay"
       });
@@ -421,6 +486,45 @@ function assertVerifiedOffer(offer) {
   return offer;
 }
 
+// The invoice request, through the failover. A resolver that timed out may
+// still be issuing the invoice. The next resolver, reading the same records,
+// then answers 409 INVOICE_REQUEST_IN_PROGRESS for the same key; asked again a
+// little later, it returns the invoice the first one issued. So when this
+// request moved on from a resolver that was down, that answer is waited out a
+// few times instead of being reported.
+async function requestInvoiceAcross(resolvers, contact, options, call) {
+  const delays = options.inProgressRetryDelaysMs ?? [1000, 2000, 4000];
+  const failuresBefore = resolvers.failures.length;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await contact(call);
+    } catch (error) {
+      const movedOn = resolvers.failures.length > failuresBefore;
+      if (error?.code !== "INVOICE_REQUEST_IN_PROGRESS" || !movedOn || attempt >= delays.length) throw error;
+      await wait(delays[attempt], options);
+    }
+  }
+}
+
+function wait(ms, options) {
+  if (typeof options.sleep === "function") return options.sleep(ms);
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Which resolver the result came from, the idempotency key the requests
+// carried, and what each resolver skipped on the way answered.
+function resolverReport(resolvers, options) {
+  return {
+    resolver_url: resolvers.resolverUrl || undefined,
+    idempotency_key: options.idempotencyKey,
+    resolver_failures: resolvers.failures.length > 0 ? [...resolvers.failures] : undefined
+  };
+}
+
+function trimTrailingSlash(value) {
+  return typeof value === "string" ? value.replace(/\/+$/, "") : "";
+}
+
 function originOf(url) {
   if (typeof url !== "string" || url.length === 0) return undefined;
   try {
@@ -490,6 +594,9 @@ function paymentFlowResult(result) {
     payment: result.payment,
     payment_hash: result.payment_hash,
     fee: result.fee,
+    resolver_url: result.resolver_url,
+    resolver_failures: result.resolver_failures,
+    idempotency_key: result.idempotency_key,
     execute_required: result.execute_required,
     next_action: result.next_action ?? result.readiness?.next_action,
     failure
