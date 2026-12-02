@@ -14,6 +14,7 @@ export {
   fiberCurrencyForNetwork,
   fiberNodeNetwork,
   fiberSendPaymentParams,
+  isResolverOutage,
   networkForChainHash,
   networkForFiberCurrency,
   normalizeParsedInvoice,

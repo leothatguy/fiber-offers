@@ -19,6 +19,7 @@ import {
   fiberCurrencyForNetwork,
   fiberSendPaymentParams,
   formatInvoiceDescription,
+  isResolverOutage,
   networkForChainHash,
   networkForFiberCurrency,
   normalizeFiberPaymentFailure,
@@ -2400,3 +2401,27 @@ async function waitFor(predicate, timeoutMs = 1000) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+test("only an outage sends a request on to an offer's next resolver", () => {
+  const outage = (fields) => isResolverOutage(Object.assign(new Error("failed"), fields));
+  assert.equal(outage({ code: "RESOLVER_UNREACHABLE", kind: "transport" }), true);
+  assert.equal(outage({ code: "RESOLVER_TIMEOUT", kind: "timeout" }), true);
+  for (const status of [500, 502, 503, 504]) assert.equal(outage({ status, code: "RECIPIENT_UNAVAILABLE" }), true, status);
+  // A proxy's error page in front of a resolver that is down.
+  assert.equal(outage({ status: 502, code: "RESOLVER_INVALID_RESPONSE" }), true);
+  // The resolver's answer to the request itself, which every resolver of the
+  // offer would give.
+  for (const [status, code] of [
+    [400, "INVALID_AMOUNT"],
+    [404, "OFFER_NOT_FOUND"],
+    [409, "INVOICE_REQUEST_IN_PROGRESS"],
+    [410, "OFFER_REVOKED"],
+    [422, "AMOUNT_TOO_LOW"],
+    [429, "RATE_LIMITED"]
+  ]) {
+    assert.equal(outage({ status, code }), false, code);
+  }
+  assert.equal(outage({ status: 200, code: "RESOLVER_INVALID_RESPONSE" }), false);
+  assert.equal(isResolverOutage(undefined), false);
+  assert.equal(isResolverOutage(new Error("anything else")), false);
+});

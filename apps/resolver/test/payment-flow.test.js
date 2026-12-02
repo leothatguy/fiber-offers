@@ -312,6 +312,219 @@ test("SDK refuses a resolver the offer did not sign and requests the offer canno
   });
 });
 
+// --- Fallback resolvers -----------------------------------------------------
+//
+// Two resolvers share one store and one node, as an offer's resolvers must
+// (specification 2.8). The offer names a first resolver that is down in some
+// way, and the second as its fallback.
+
+test("SDK pays through a fallback resolver when the first cannot be reached, times out or fails with a 5xx", async () => {
+  for (const [outage, expectedCode] of [
+    ["unreachable", "RESOLVER_UNREACHABLE"],
+    ["timeout", "RESOLVER_TIMEOUT"],
+    ["503", "RECIPIENT_UNAVAILABLE"]
+  ]) {
+    await withFallbackPair({ outage }, async ({ primaryUrl, fallbackUrl, ledger, offer, requests, fetchImpl, client }) => {
+      const payer = fakePayerNode({ ledger });
+      const resolver = new FiberOffersClient({ resolverUrl: primaryUrl, fetchImpl, timeoutMs: 300 });
+      const flow = new FiberPaymentFlowClient({ resolverClient: resolver, paymentClient: payer });
+
+      const paid = await flow.payOffer(encodeOffer(offer), { amount: "1000", asset }, { execute: true });
+
+      assert.equal(paid.status, "payment_sent", outage);
+      assert.equal(paid.resolver_url, fallbackUrl, outage);
+      assert.deepEqual(
+        paid.resolver_failures.map((failure) => [failure.resolver_url, failure.code]),
+        [[primaryUrl, expectedCode]],
+        outage
+      );
+      // The key the flow made for the requests, so a repeat is recognised.
+      assert.match(paid.idempotency_key, /^pay-[0-9a-f]{32}$/, outage);
+      assert.deepEqual(payer.sent, [paid.invoice.invoice], outage);
+      // Once the fallback answered, the rest of the payment stayed with it.
+      assert.equal(requests.filter((url) => url.startsWith(primaryUrl)).length, 1, outage);
+      assert.deepEqual(
+        requests.filter((url) => url.startsWith(fallbackUrl)).map((url) => url.slice(fallbackUrl.length)),
+        [`/offers/${offer.offer_id}/check`, `/offers/${offer.offer_id}/invoice`, `/offers/${offer.offer_id}/check`],
+        outage
+      );
+      const resolutions = await client.getResolutions(offer.offer_id);
+      assert.equal(resolutions.resolutions.length, 1, outage);
+    });
+  }
+});
+
+test("SDK repeats an invoice request at the fallback with the same key, and gets the same invoice", async () => {
+  // The first resolver issues the invoice and the answer is lost on the way back.
+  await withFallbackPair({ loseInvoiceAnswer: true }, async ({ primaryUrl, fallbackUrl, ledger, offer, fetchImpl, client }) => {
+    const payer = fakePayerNode({ ledger });
+    const resolver = new FiberOffersClient({ resolverUrl: primaryUrl, fetchImpl });
+    const flow = new FiberPaymentFlowClient({ resolverClient: resolver, paymentClient: payer });
+
+    const paid = await flow.payOffer(offer, { amount: "1000", asset }, { execute: true, idempotencyKey: "order-77" });
+    const resolutions = await client.getResolutions(offer.offer_id);
+
+    assert.equal(paid.status, "payment_sent");
+    assert.equal(paid.idempotency_key, "order-77");
+    assert.equal(paid.invoice.idempotent_replay, true);
+    assert.equal(paid.resolver_url, fallbackUrl);
+    assert.deepEqual(paid.resolver_failures, [{ resolver_url: primaryUrl, code: "RESOLVER_UNREACHABLE" }]);
+    assert.equal(resolutions.resolutions.length, 1);
+    assert.equal(resolutions.resolutions[0].id, paid.invoice.resolution_id);
+    assert.deepEqual(payer.sent, [resolutions.resolutions[0].invoice.invoice]);
+  });
+});
+
+test("SDK does not move to a fallback resolver on a 4xx, and reports every resolver when all are down", async () => {
+  await withFallbackPair({ outage: "429" }, async ({ primaryUrl, fallbackUrl, ledger, offer, requests, fetchImpl }) => {
+    const flow = new FiberPaymentFlowClient({
+      resolverClient: new FiberOffersClient({ resolverUrl: primaryUrl, fetchImpl }),
+      paymentClient: fakePayerNode({ ledger })
+    });
+    await assert.rejects(
+      () => flow.payOffer(offer, { amount: "1000", asset }, { execute: true }),
+      (error) => error.status === 429 && error.code === "RATE_LIMITED" && error.resolver_failures === undefined
+    );
+    assert.equal(requests.some((url) => url.startsWith(fallbackUrl)), false);
+  });
+
+  await withFallbackPair({ outage: "unreachable", fallbackDown: true }, async ({ primaryUrl, fallbackUrl, ledger, offer, fetchImpl }) => {
+    const flow = new FiberPaymentFlowClient({
+      resolverClient: new FiberOffersClient({ resolverUrl: primaryUrl, fetchImpl }),
+      paymentClient: fakePayerNode({ ledger })
+    });
+    await assert.rejects(
+      () => flow.payOffer(offer, { amount: "1000", asset }, { execute: true }),
+      (error) => {
+        assert.equal(error.code, "RESOLVER_UNREACHABLE");
+        assert.deepEqual(error.resolver_failures, [
+          { resolver_url: primaryUrl, code: "RESOLVER_UNREACHABLE" },
+          { resolver_url: fallbackUrl, code: "RESOLVER_UNREACHABLE" }
+        ]);
+        return true;
+      }
+    );
+  });
+});
+
+test("SDK accepts any resolver the offer lists, starts with the one it was given, and keeps the API key at home", async () => {
+  await withFallbackPair({ outage: "unreachable" }, async ({ primaryUrl, fallbackUrl, ledger, offer, requests, fetchImpl }) => {
+    // Configured for the fallback: no mismatch, and the first resolver is never tried.
+    const payer = fakePayerNode({ ledger });
+    const atFallback = new FiberPaymentFlowClient({
+      resolverClient: new FiberOffersClient({ resolverUrl: fallbackUrl, fetchImpl, apiKey: "fallback-operator-key" }),
+      paymentClient: payer
+    });
+    const paid = await atFallback.payOffer(offer, { amount: "1000", asset }, { execute: true });
+    assert.equal(paid.status, "payment_sent");
+    assert.equal(paid.resolver_url, fallbackUrl);
+    assert.equal(paid.resolver_failures, undefined);
+    assert.equal(requests.some((url) => url.startsWith(primaryUrl)), false);
+
+    // Configured for neither: refused before anything is sent.
+    const elsewhere = new FiberPaymentFlowClient({
+      resolverClient: new FiberOffersClient({ resolverUrl: "https://offers.elsewhere.example", fetchImpl }),
+      paymentClient: payer
+    });
+    const mismatch = await elsewhere.payOffer(offer, { amount: "1000", asset }, { execute: true });
+    assert.deepEqual([mismatch.status, mismatch.failure.code], ["resolver_mismatch", "RESOLVER_URL_MISMATCH"]);
+    assert.deepEqual(mismatch.failure.details.offer_resolvers, [primaryUrl, fallbackUrl]);
+
+    // A client made for another resolver does not carry the key along.
+    const operator = new FiberOffersClient({ resolverUrl: fallbackUrl, apiKey: "fallback-operator-key" });
+    assert.equal(operator.forResolver(primaryUrl).apiKey, undefined);
+    assert.equal(operator.forResolver(`${fallbackUrl}/`).apiKey, "fallback-operator-key");
+  });
+});
+
+// Starts the fallback resolver, and in front of it a first resolver that is
+// down as `outage` says: "unreachable" (nothing listens), "timeout" (accepts
+// and never answers), "503" or "429" (answers every request so), or, with
+// `loseInvoiceAnswer`, a real resolver on the same store whose answer to an
+// invoice request is lost after the invoice was issued. `requests` lists every
+// URL the SDK fetched, in order.
+async function withFallbackPair(options, callback) {
+  const ledger = new Map();
+  const store = new InMemoryOfferStore();
+  const resolverServer = () =>
+    createServer({
+      store,
+      invoiceAdapter: new LedgerInvoiceAdapter(ledger),
+      topologyClient: false,
+      workers: false,
+      logger: { error() {}, info() {}, warn() {} }
+    });
+  const servers = [];
+  const listen = async (server) => {
+    servers.push(server);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return `http://127.0.0.1:${server.address().port}`;
+  };
+  const closedPort = async () => {
+    const server = (await import("node:http")).createServer();
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${server.address().port}`;
+    await new Promise((resolve) => server.close(resolve));
+    return url;
+  };
+
+  const fallbackUrl = options.fallbackDown ? await closedPort() : await listen(resolverServer());
+  let primaryUrl;
+  if (options.loseInvoiceAnswer) {
+    primaryUrl = await listen(resolverServer());
+  } else if (options.outage === "unreachable") {
+    primaryUrl = await closedPort();
+  } else {
+    const http = await import("node:http");
+    primaryUrl = await listen(
+      http.createServer((request, response) => {
+        if (options.outage === "timeout") return;
+        const [status, code] = options.outage === "429" ? [429, "RATE_LIMITED"] : [503, "RECIPIENT_UNAVAILABLE"];
+        response.writeHead(status, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: { code, message: "unavailable", details: { retryable: true } } }));
+      })
+    );
+  }
+
+  const requests = [];
+  const fetchImpl = async (url, init) => {
+    requests.push(String(url));
+    const response = await fetch(url, init);
+    if (options.loseInvoiceAnswer && String(url).startsWith(primaryUrl) && String(url).endsWith("/invoice")) {
+      await response.text();
+      throw new TypeError("fetch failed: socket hang up");
+    }
+    return response;
+  };
+
+  const keys = generateOfferKeyPair();
+  const offer = createSignedOffer(
+    {
+      node_id: "02" + "7".repeat(64),
+      public_key: keys.publicKeyPem,
+      resolver_url: primaryUrl,
+      extensions: { fallback_resolvers: [fallbackUrl] },
+      amount_min: "1000",
+      amount_max: "1000",
+      single_use: true,
+      assets: [asset]
+    },
+    keys.privateKeyPem
+  );
+  // Registered once: both resolvers read the same store.
+  const client = new FiberOffersClient({ resolverUrl: options.fallbackDown ? primaryUrl : fallbackUrl });
+  if (!options.fallbackDown) await client.registerOffer(offer);
+
+  try {
+    await callback({ primaryUrl, fallbackUrl, ledger, offer, requests, fetchImpl, client });
+  } finally {
+    for (const server of servers) {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+}
+
 // Stands in for the payer's Fiber node: accepts dry-runs and records payments.
 // It reads an invoice from the ledger of what was really minted, as a real node
 // reads the invoice string itself: never from what the resolver claims.

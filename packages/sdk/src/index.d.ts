@@ -7,6 +7,7 @@ export {
   generateOfferKeyPair,
   isEncodedOffer,
   normalizeCkbScript,
+  offerResolverUrls,
   offerToPaymentLink,
   parseCkbScript,
   signRecurrenceRequest,
@@ -22,6 +23,7 @@ export type {
   SignedRecurrenceRequest,
   FiberAsset,
   FiberAssetType,
+  FiberOfferExtensions,
   FiberOfferInput,
   FiberOfferNetwork,
   FiberOfferRecurrence,
@@ -344,6 +346,12 @@ export class FiberOffersClient {
   fetchImpl: FetchLike;
   apiKey?: string;
   constructor(options?: FiberOffersClientOptions);
+  /**
+   * A client for another resolver, such as one of an offer's fallback
+   * resolvers, with this client's fetch and timeout. The API key is passed on
+   * only when `resolverUrl` is this client's own resolver.
+   */
+  forResolver(resolverUrl: string): FiberOffersClient;
   /** Operator only: the resolver requires its API key. */
   registerOffer(offerOrEncoded: SignedFiberOffer | string, options?: RegisterOfferOptions): Promise<RegisteredOfferResponse>;
   createAndRegisterOffer(
@@ -1103,8 +1111,28 @@ export function normalizeFiberPaymentFailure(
 export function fiberNodeError(error: unknown): FiberNodeError;
 
 /** `getOffer` lets the flow fetch and verify the signed offer when given only an ID. */
+/**
+ * With `forResolver`, the flow can try an offer's fallback resolvers when the
+ * one in use is down. Without it, it uses this resolver alone.
+ */
 export type PaymentFlowResolver = Pick<FiberOffersClient, "checkPayment" | "requestInvoice"> &
-  Partial<Pick<FiberOffersClient, "getOffer" | "resolverUrl">>;
+  Partial<Pick<FiberOffersClient, "getOffer" | "resolverUrl">> & {
+    forResolver?(resolverUrl: string): PaymentFlowResolver;
+  };
+
+/** A resolver the flow moved on from: it could not be reached, timed out, or failed with a 5xx. */
+export interface ResolverFailure {
+  resolver_url: string;
+  /** `RESOLVER_UNREACHABLE`, `RESOLVER_TIMEOUT`, or the code of the 5xx. */
+  code: string;
+  status?: number;
+}
+
+/**
+ * Whether a failed resolver request may go to the offer's next resolver: a
+ * transport failure, a timeout or a 5xx. Never a 4xx.
+ */
+export function isResolverOutage(error: unknown): boolean;
 /** `parseInvoice` is required to verify an invoice, and so to execute a payment. */
 export type PaymentFlowPayer = Partial<
   Pick<FiberPaymentClient, "checkPaymentRoute" | "sendPayment" | "parseInvoice" | "getPayment">
@@ -1115,13 +1143,18 @@ export interface FiberPaymentFlowClientOptions {
   resolver?: PaymentFlowResolver;
   paymentClient?: PaymentFlowPayer;
   payerPaymentClient?: PaymentFlowPayer;
-  /** Accept a resolver other than the `resolver_url` signed into the offer. For tests and local setups. */
+  /** Accept a resolver the offer does not list. For tests and local setups. */
   allowResolverMismatch?: boolean;
   /** Accept an invoice whose description names no offer (a resolver older than 0.2). Unsafe. */
   allowUnboundInvoices?: boolean;
 }
 
 export interface FiberPaymentFlowOptions extends FiberSendPaymentOptions {
+  /**
+   * Sent with the readiness checks and the invoice request. When the offer
+   * lists fallback resolvers and none is given, the flow makes one, so that a
+   * request repeated at another resolver is recognised as the same request.
+   */
   idempotencyKey?: string;
   execute?: boolean;
   skipInitialReadiness?: boolean;
@@ -1180,6 +1213,12 @@ export interface PaymentFlowResult {
   payment?: FiberPaymentResult;
   payment_hash?: string;
   fee?: string;
+  /** The resolver that answered last. */
+  resolver_url?: string;
+  /** Resolvers the flow moved on from, in the order it tried them. */
+  resolver_failures?: ResolverFailure[];
+  /** The idempotency key the requests carried: the caller's, or one the flow made. */
+  idempotency_key?: string;
   execute_required?: boolean;
   next_action?: string;
   failure?: FiberPaymentFailure | ReadinessIssue;

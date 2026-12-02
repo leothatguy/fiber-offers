@@ -174,6 +174,7 @@ test("the declarations match what the packages export, and the usage file type-c
 // Methods of the resolver client that return nothing a resolver sent.
 const NOT_SAMPLED = {
   offerQrUrl: "builds a URL",
+  forResolver: "returns a client for another resolver",
   reconciliationCsvUrl: "builds a URL",
   getReconciliationCsv: "returns text",
   createOffer: "asks a Fiber node, not the resolver",
