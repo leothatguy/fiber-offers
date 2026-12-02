@@ -90,7 +90,7 @@ Fiber node identity and must remain private.
 | `expiry` | Optional Unix timestamp after which resolution is rejected |
 | `single_use` | Whether the offer can be paid only once. Payment uses it up; an invoice that lapses unpaid does not |
 | `metadata` | Optional application metadata covered by the signature |
-| `extensions` / `x_*` | Signed extension data for compatible applications |
+| `extensions` / `x_*` | Signed extension data for compatible applications. `extensions.fallback_resolvers` lists up to four more resolvers (below) |
 | `offer_id` | SHA-256 ID derived from the canonical unsigned content |
 | `signature` | Ed25519 signature over the canonical offer with its ID |
 
@@ -293,6 +293,7 @@ from someone else must already be canonical, or it is refused with
 | --- | --- |
 | Keys are Ed25519, for offers, revocations and subscriptions | `INVALID_KEY_TYPE`, `INVALID_PUBLIC_KEY`, `INVALID_PRIVATE_KEY` |
 | `resolver_url` is `https` (plain `http` only on `dev` or for a local address), with no credentials, query or fragment | `INSECURE_RESOLVER_URL`, `INVALID_URL` |
+| `extensions.fallback_resolvers` lists 1 to 4 resolvers, each written as `resolver_url` is, none of them `resolver_url` and none twice | `INVALID_FALLBACK_RESOLVERS`, and `INVALID_URL` or `INSECURE_RESOLVER_URL` for an entry |
 | `recurrence.amount` lies within `amount_min` and `amount_max` | `RECURRENCE_AMOUNT_OUT_OF_BOUNDS` |
 | An offer is not both `single_use` and recurring | `SINGLE_USE_RECURRENCE_CONFLICT` |
 | `expiry` is in the future when the offer is created | `OFFER_EXPIRY_IN_PAST` |
@@ -305,12 +306,37 @@ from someone else must already be canonical, or it is refused with
 
 `OFFER_LIMITS` is exported: 4,096 bytes for the whole offer, 512 for the
 description, 2,048 each for `metadata` and for extension fields together, 16
-assets.
+assets, 4 fallback resolvers.
 
 Additions that a reader may ignore go in `extensions` or in fields named
 `x_...`. They are covered by the ID and signature, so changing them invalidates
 the offer. Any other unknown field is refused, because a signed field a wallet
 does not understand could change what it is agreeing to.
+
+### Fallback resolvers
+
+`extensions.fallback_resolvers` names the merchant's other resolvers, for a
+payer to use when `resolver_url` cannot be reached:
+
+```js
+const offer = createSignedOffer(
+  {
+    // ...the other terms
+    resolver_url: "https://offers.merchant.example",
+    extensions: { fallback_resolvers: ["https://offers-2.merchant.example/"] }
+  },
+  privateKeyPem
+);
+
+offerResolverUrls(offer);
+// ["https://offers.merchant.example", "https://offers-2.merchant.example"]
+```
+
+Each entry is checked and brought to canonical form like `resolver_url`, and the
+list is signed. A reader older than this member ignores it, as it ignores any
+content of `extensions`, and uses `resolver_url` alone. List only resolvers that
+share `resolver_url`'s node and records ([specification 7.6](spec-v1.md#76-fallback-resolvers));
+the SDK's payment flow tries them in order when one is down.
 
 ### Encoded form
 

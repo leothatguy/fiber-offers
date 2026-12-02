@@ -486,6 +486,61 @@ backend can read resolutions as fast as webhooks announce them. If the
 limiter's Redis is unreachable, requests are served unlimited and the failure
 is logged; set `RESOLVER_RATE_LIMIT_FAIL_OPEN=false` to answer `503` instead.
 
+## Fallback resolvers
+
+An offer can name up to four more resolvers besides its resolver URL, signed into
+it as `extensions.fallback_resolvers` (specification 2.8). A wallet using the
+SDK tries them in order when the resolver URL cannot be reached, does not answer
+in time, or answers with a `5xx`. An offer then no longer depends on one host,
+one domain or one proxy.
+
+A fallback resolver is another copy of this resolver that payers can use in
+place of the first. The specification (7.6) requires it to share everything a
+payment depends on:
+
+| Setting | On every resolver of the merchant |
+| --- | --- |
+| `DATABASE_URL` | The same PostgreSQL database. The JSON file store cannot be shared |
+| `FIBER_RPC_URL` and its credentials | The same Fiber node |
+| `RESOLVER_SECRET_ENCRYPTION_KEY` | The same key, so each can read the webhook secrets the others stored |
+| `RESOLVER_API_KEY` | The same key, so operator sign-ins work at each |
+| `RESOLVER_PUBLIC_URL` | Its own address, the one listed in offers |
+| `RESOLVER_FALLBACK_URLS` | The same list of all of them |
+
+Shared records are what make failover safe. An invoice request repeated at a
+second resolver with the same idempotency key returns the invoice the first one
+issued; a single-use offer paid through one resolver is used up at all of them;
+a revocation or a switch-off at one is in force at all. A resolver with its own
+database must not be listed: payers could pay a single-use offer once at each.
+
+Put each resolver on a different host, and preferably behind a different domain
+and network, or the list protects against little. What it cannot protect
+against: every resolver needs the shared database and the merchant's node, so
+an outage of either stops all of them (`503 RECIPIENT_UNAVAILABLE` from each).
+
+```bash
+# On the first resolver
+RESOLVER_PUBLIC_URL=https://offers.merchant.example
+RESOLVER_FALLBACK_URLS=https://offers.merchant.example,https://offers.merchant-backup.example
+
+# On the second
+RESOLVER_PUBLIC_URL=https://offers.merchant-backup.example
+RESOLVER_FALLBACK_URLS=https://offers.merchant.example,https://offers.merchant-backup.example
+```
+
+Offers a resolver makes itself list the others from `RESOLVER_FALLBACK_URLS`,
+leaving its own address out, and `fiber-offers create` reads the same variable
+(or `--fallback-resolver`). Register each offer once; the others read it from
+the database. Run the background workers once for the whole set: either one
+resolver with `RESOLVER_WORKERS_ENABLED=true`, or the shared worker of
+[Redis and BullMQ](#redis-and-bullmq). Rate limits are per resolver unless the
+resolvers share `REDIS_URL`.
+
+The list is fixed when an offer is signed. A resolver added later appears only
+in offers made after it; to move existing offers to it, make new ones and revoke
+the old. Check each resolver from the outside with
+`npm run resolver:check -- --url URL` on a staging stack.
+
 ## PostgreSQL
 
 Set `DATABASE_URL` to select the PostgreSQL store. Without it, the resolver uses
