@@ -59,12 +59,12 @@ export function eachBackend(name, run) {
   }
 }
 
-// The stores order by creation time, which the in-memory one keeps to the
-// millisecond. Where a test depends on the order, creations are spaced apart.
+// A short wait, for tests that need the clock to move on between two steps.
+// Creation order needs none: every store lists records made in the same
+// millisecond in the order they were made.
 export const tick = () => new Promise((resolve) => setTimeout(resolve, 2));
 
 export async function registerOffer(store, terms = {}) {
-  await tick();
   const keys = generateOfferKeyPair();
   const offer = createSignedOffer(
     {
@@ -84,7 +84,6 @@ export async function registerOffer(store, terms = {}) {
 
 // An issued invoice, as the resolver stores one.
 export async function invoice(store, offer, label, extra = {}) {
-  await tick();
   return store.addResolution(offer.offer_id, {
     amount: "1000",
     asset: ckb,
