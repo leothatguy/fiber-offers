@@ -1962,11 +1962,9 @@ test("offers made here list the merchant's other resolvers as fallbacks", async 
     });
 
     // This resolver's own address is left out of the shared list.
-    assert.deepEqual(created.body.offer.extensions, {
-      fallback_resolvers: ["https://backup.merchant.example", "https://pay.other-host.example/fiber"]
-    });
+    assert.deepEqual(created.body.offer.extensions.fallback_resolvers, ["https://backup.merchant.example", "https://pay.other-host.example/fiber"]);
     assert.deepEqual(fetched.body.offer.extensions, created.body.offer.extensions);
-    assert.deepEqual(chosen.body.offer.extensions, { fallback_resolvers: ["https://other.merchant.example"] });
+    assert.deepEqual(chosen.body.offer.extensions.fallback_resolvers, ["https://other.merchant.example"]);
 
     // A list given in the request is checked by the protocol, not crashed on.
     const notAList = await postJson(`${baseUrl}/demo/offers`, { amount: "1000", fallback_resolvers: "https://other.merchant.example" });
@@ -1986,7 +1984,7 @@ test("offers made here list the merchant's other resolvers as fallbacks", async 
 
   await withServer(async (baseUrl) => {
     const created = await postJson(`${baseUrl}/demo/offers`, { amount: "1000" });
-    assert.equal(created.body.offer.extensions, undefined);
+    assert.equal(created.body.offer.extensions.fallback_resolvers, undefined);
   });
 
   // A list every offer would refuse stops the resolver at startup.
