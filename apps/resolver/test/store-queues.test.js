@@ -4,7 +4,7 @@
 // when TEST_DATABASE_URL is set, against PostgreSQL in a schema of its own.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ckb, connectionString, eachBackend as each, invoice, postgresSkip, registerOffer, tick } from "./helpers/store-backends.js";
+import { ckb, connectionString, eachBackend as each, invoice, postgresSkip, registerOffer } from "./helpers/store-backends.js";
 import { isolatedPostgresStore } from "./helpers/isolated-postgres.js";
 
 each("a claim returns open invoices only, the longest unasked first, and each once", async ({ store }) => {
@@ -147,7 +147,6 @@ each("deliveries are claimed oldest first, within the limit, across offers or fo
   }
   const events = [];
   for (const offer of [first, second, first, second, first]) {
-    await tick();
     events.push(await store.addWebhookEvent(offer.offer_id, { type: "invoice.created", payload: {} }));
   }
 

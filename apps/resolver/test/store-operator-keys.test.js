@@ -22,7 +22,6 @@ const inAnHour = () => new Date(Date.now() + 3_600_000).toISOString();
 
 each("a key is kept with its hash, and listed and returned without it", async ({ store }) => {
   const created = await store.createApiKey(keyInput("first", { scope: "manage" }));
-  await tick();
   await store.createApiKey(keyInput("second", { expires_at: "2030-01-01T00:00:00.000Z" }));
 
   assert.equal(created.id, "key_firstaaaaaaaaaaa");

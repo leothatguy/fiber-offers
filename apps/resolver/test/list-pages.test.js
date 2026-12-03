@@ -14,7 +14,6 @@ import { MockInvoiceAdapter } from "../src/invoice-adapter.js";
 import { createServer, InMemoryOfferStore } from "../src/server.js";
 
 const ckb = { asset_type: "ckb", symbol: "CKB" };
-const tick = () => new Promise((resolve) => setTimeout(resolve, 2));
 
 test("offers are listed a page at a time, newest first unless asked otherwise", async () => {
   await withResolver(async ({ store, url, client }) => {
@@ -43,7 +42,7 @@ test("offers are listed a page at a time, newest first unless asked otherwise", 
 test("a list without a limit returns at most 100 items and says there are more", async () => {
   await withResolver(async ({ store, url }) => {
     const offer = await registerOffer(store);
-    for (let index = 0; index < 105; index += 1) await addInvoice(store, offer, index, { spaced: false });
+    for (let index = 0; index < 105; index += 1) await addInvoice(store, offer, index);
 
     const page = await getJson(`${url}/offers/${offer.offer_id}/resolutions`);
     assert.equal(page.resolutions.length, 100);
@@ -129,7 +128,7 @@ test("the CSV export has every row, however many pages that takes", async () => 
   await withResolver(async ({ store, url }) => {
     const offer = await registerOffer(store);
     // More than two of the pages the export reads internally (500 rows each).
-    for (let index = 0; index < 1203; index += 1) await addInvoice(store, offer, index, { spaced: false });
+    for (let index = 0; index < 1203; index += 1) await addInvoice(store, offer, index);
 
     const response = await fetch(`${url}/offers/${offer.offer_id}/reconciliation.csv`);
     assert.equal(response.status, 200);
@@ -242,7 +241,6 @@ async function withResolver(run) {
 }
 
 async function registerOffer(store, { username, ...terms } = {}) {
-  await tick();
   const keys = generateOfferKeyPair();
   const offer = createSignedOffer(
     {
@@ -260,10 +258,8 @@ async function registerOffer(store, { username, ...terms } = {}) {
   return offer;
 }
 
-// An issued invoice, as the resolver stores one. Spaced apart by default so
-// that the order of creation is unambiguous to the millisecond.
-async function addInvoice(store, offer, index, { spaced = true } = {}) {
-  if (spaced) await tick();
+// An issued invoice, as the resolver stores one.
+async function addInvoice(store, offer, index) {
   return store.addResolution(offer.offer_id, {
     amount: "1000",
     asset: ckb,
