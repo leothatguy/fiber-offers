@@ -17,13 +17,16 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { encodeBech32m } from "../packages/protocol/src/bech32m.js";
 import {
+  base64UrlDecode,
   base64UrlEncode,
   canonicalStringify,
   ckbScriptHash,
+  createOfferProof,
   createOfferRevocation,
   createSignedOffer,
   encodeOffer,
   OFFER_LIMITS,
+  pqKeyCommitment,
   signRecurrenceRequest,
   subscriptionId,
   validateResolutionRequest,
@@ -31,6 +34,7 @@ import {
   verifyOfferRevocation,
   verifyRecurrenceRequest
 } from "../packages/protocol/src/index.js";
+import { ed25519Sign, mlDsa65KeyFromSeed, mlDsa65PrivateKeyPem, mlDsa65Sign, offerPrivateKeysFromPem } from "../packages/protocol/src/crypto.js";
 
 const outputPath = resolve(dirname(fileURLToPath(import.meta.url)), "../docs/test-vectors/v1.json");
 const NOW = 1_800_000_000; // 2027-01-15T08:00:00Z, the "current time" of every vector
@@ -64,6 +68,29 @@ function keyFromSeed(label) {
 const offerKey = keyFromSeed("fiber-offers test vector: offer key v1");
 const subscriberKey = keyFromSeed("fiber-offers test vector: subscriber key v1");
 const strangerKey = keyFromSeed("fiber-offers test vector: stranger key v1");
+
+// An ML-DSA-65 key from a 32-byte seed (FIPS 204 ML-DSA.KeyGen_internal): the
+// post-quantum half of a hybrid key (specification 2.9).
+function pqKeyFromSeed(label) {
+  const seed = createHash("sha256").update(label).digest();
+  const key = mlDsa65KeyFromSeed(seed);
+  return {
+    seed_label: label,
+    seed_hex: seed.toString("hex"),
+    public_key: base64UrlEncode(key.publicKey),
+    // What an offer's extensions.pq_key carries for this key.
+    pq_key: pqKeyCommitment(key.publicKey),
+    private_key_pem: mlDsa65PrivateKeyPem(seed)
+  };
+}
+
+const offerPqKey = pqKeyFromSeed("fiber-offers test vector: offer key v1, ML-DSA-65");
+const subscriberPqKey = pqKeyFromSeed("fiber-offers test vector: subscriber key v1, ML-DSA-65");
+const strangerPqKey = pqKeyFromSeed("fiber-offers test vector: stranger key v1, ML-DSA-65");
+// Hybrid private keys: the Ed25519 block, then the ML-DSA-65 block.
+const offerHybridPem = offerKey.private_key_pem + offerPqKey.private_key_pem;
+const subscriberHybridPem = subscriberKey.private_key_pem + subscriberPqKey.private_key_pem;
+const strangerHybridPem = strangerKey.private_key_pem + strangerPqKey.private_key_pem;
 
 function baseInput(overrides = {}) {
   return {
@@ -102,7 +129,8 @@ function describeOffer(name, note, offer) {
   const { signature, ...withId } = offer;
   const { offer_id, ...content } = withId;
   const encoded = encodeOffer(offer);
-  const verification = verifyOffer(offer);
+  const pqProof = offer.extensions?.pq_key ? createOfferProof(offer, offerHybridPem, { deterministic: true }) : undefined;
+  const verification = verifyOffer(offer, { pqProof });
   if (!verification.ok) throw new Error(`${name} does not verify: ${verification.code}`);
   return {
     name,
@@ -249,6 +277,11 @@ const validOffers = [
     )
   ),
   describeOffer(
+    "hybrid offer with a post-quantum key",
+    "extensions.pq_key commits to the ML-DSA-65 key by its SHA-256. A reader that implements specification 2.9 verifies pq_proof as well; one that does not ignores both. The proof is signed with FIPS 204's deterministic variant so that this file can be reproduced; producers sign hedged.",
+    createSignedOffer(baseInput({ description: "Coffee checkout, signed twice" }), offerHybridPem, { now: NOW })
+  ),
+  describeOffer(
     "non-ASCII description",
     "Text is UTF-8; the description limit is counted in bytes.",
     sign(baseInput({ description: "Café ☕ — 咖啡" }))
@@ -259,6 +292,16 @@ const validOffers = [
     sign(baseInput({ metadata: nested(8, "leaf"), extensions: nested(8, 8), x_trail: nested(8, []) }))
   )
 ];
+
+// The post-quantum proof of each hybrid offer above.
+for (const vector of validOffers) {
+  if (vector.offer.extensions?.pq_key) {
+    vector.pq_proof = createOfferProof(vector.offer, offerHybridPem, { deterministic: true });
+    vector.pq_signing_context = "fiberoffer-v1";
+  }
+}
+const hybrid = validOffers.find((vector) => vector.pq_proof).offer;
+const hybridProof = validOffers.find((vector) => vector.pq_proof).pq_proof;
 
 // --- Normalization ----------------------------------------------------------
 
@@ -397,6 +440,12 @@ const invalidObjects = [
     "The rule for http applies to each entry.",
     signAsWritten(contentOf(fixed, { extensions: { fallback_resolvers: ["http://backup.merchant.example"] } }))
   ],
+  ["pq_key that is not an object", "Specification 2.9.", signAsWritten(contentOf(fixed, { extensions: { pq_key: offerPqKey.pq_key.hash } }))],
+  ["pq_key without its hash", "", signAsWritten(contentOf(fixed, { extensions: { pq_key: { alg: "ML-DSA-65" } } }))],
+  ["pq_key with an extra member", "Everything the key commitment says is in alg and hash.", signAsWritten(contentOf(fixed, { extensions: { pq_key: { ...offerPqKey.pq_key, public_key: offerPqKey.public_key.slice(0, 64) } } }))],
+  ["pq_key naming another algorithm", "Only ML-DSA-65 is defined.", signAsWritten(contentOf(fixed, { extensions: { pq_key: { ...offerPqKey.pq_key, alg: "ML-DSA-44" } } }))],
+  ["pq_key hash with padding", "base64url without padding is the one spelling.", signAsWritten(contentOf(fixed, { extensions: { pq_key: { ...offerPqKey.pq_key, hash: `${offerPqKey.pq_key.hash}=` } } }))],
+  ["pq_key hash in hex", "", signAsWritten(contentOf(fixed, { extensions: { pq_key: { ...offerPqKey.pq_key, hash: Buffer.from(base64UrlDecode(offerPqKey.pq_key.hash)).toString("hex") } } }))],
   ["extra member in the signature object", "It would not be covered by the signature.", { ...fixed, signature: { ...fixed.signature, note: "unsigned" } }],
   ["padded signature value", "base64url without padding is the one spelling.", { ...fixed, signature: { scheme: "ed25519", value: `${fixed.signature.value}==` } }],
   ["signature scheme other than ed25519", "", { ...fixed, signature: { scheme: "ecdsa", value: fixed.signature.value } }]
@@ -471,6 +520,46 @@ const requests = [
   }
 });
 
+// --- Post-quantum proofs -----------------------------------------------------
+
+// A proof made by OpenSSL's ML-DSA (Node.js 24.6 or newer), hedged as
+// producers sign, so it differs every time it is made: kept from the
+// committed file, like the P-256 vector, so that the file stays stable. It
+// shows a proof from another implementation verifying here.
+const OPENSSL_PROOF = "made by another implementation (OpenSSL), hedged";
+const opensslProof =
+  previous?.pq_proofs?.find((vector) => vector.name === OPENSSL_PROOF)?.pq_proof ??
+  (() => {
+    const key = createPrivateKey({ key: offerPqKey.private_key_pem, format: "pem" });
+    const { signature: _signature, ...signed } = hybrid;
+    const signature = cryptoSign(null, Buffer.from(canonicalStringify(signed)), { key, context: Buffer.from("fiberoffer-v1") });
+    return { ...hybridProof, signature: base64UrlEncode(signature) };
+  })();
+const otherHybrid = createSignedOffer(baseInput({ description: "Another offer, same keys" }), offerHybridPem, { now: NOW });
+const offerPqSecret = offerPrivateKeysFromPem(offerHybridPem, "key").mlDsa65.secretKey;
+const { signature: _hybridSignature, ...hybridSigned } = hybrid;
+const pqProofs = [
+  ["deterministic, as in valid_offers", hybridProof],
+  [OPENSSL_PROOF, opensslProof],
+  ["no proof", null],
+  [
+    "by another ML-DSA-65 key",
+    createOfferProof(createSignedOffer(baseInput({ description: "Coffee checkout, signed twice" }), strangerHybridPem, { now: NOW }), strangerHybridPem, { deterministic: true })
+  ],
+  ["of another offer, by the right key", createOfferProof(otherHybrid, offerHybridPem, { deterministic: true })],
+  [
+    "over the right bytes without the context string",
+    { ...hybridProof, signature: base64UrlEncode(mlDsa65Sign(Buffer.from(canonicalStringify(hybridSigned)), offerPqSecret, "", { deterministic: true })) }
+  ],
+  ["naming another algorithm", { ...hybridProof, alg: "ML-DSA-44" }],
+  ["with a padded signature", { ...hybridProof, signature: `${hybridProof.signature}=` }],
+  ["with an extra member", { ...hybridProof, note: "unsigned" }]
+].map(([name, proof]) => {
+  const result = verifyOffer(hybrid, { pqProof: proof });
+  return { name, offer_id: hybrid.offer_id, pq_proof: proof, ...(result.ok ? { valid: true } : { valid: false, error: result.code }) };
+});
+if (!pqProofs.find((vector) => vector.name === OPENSSL_PROOF).valid) throw new Error("the OpenSSL proof does not verify");
+
 // --- Revocations ------------------------------------------------------------
 
 const revocation = createOfferRevocation(fixed, offerKey.private_key_pem, { revoked_at: NOW, reason: "key rotated" });
@@ -487,6 +576,27 @@ const revocations = [
   const result = verifyOfferRevocation(fixed, proof, { now });
   return { name, offer_id: fixed.offer_id, revocation: proof, now, ...(result.ok ? { valid: true } : { valid: false, error: result.code }) };
 });
+
+// A hybrid offer's revocations (specification 12). Those built by hand are
+// what someone holding only the Ed25519 key could make: the Ed25519 signature
+// over everything else, as the specification orders it.
+const offerEd25519Seed = offerPrivateKeysFromPem(offerKey.private_key_pem, "key").ed25519Seed;
+const signEd25519 = (body) => ({
+  ...body,
+  signature: { scheme: "ed25519", value: base64UrlEncode(ed25519Sign(Buffer.from(canonicalStringify(body)), offerEd25519Seed)) }
+});
+const hybridRevocation = createOfferRevocation(hybrid, offerHybridPem, { revoked_at: NOW, reason: "key rotated", deterministic: true });
+const { signature: _hybridRevocationSignature, pq_signature: hybridPqSignature, ...hybridRevocationBody } = hybridRevocation;
+for (const [name, proof] of [
+  ["hybrid offer: signed by both keys", hybridRevocation],
+  ["hybrid offer: signed with the Ed25519 key alone", signEd25519(hybridRevocationBody)],
+  ["hybrid offer: post-quantum signature removed", (({ pq_signature: _removed, ...rest }) => rest)(hybridRevocation)],
+  ["hybrid offer: post-quantum signature by another key", signEd25519({ ...hybridRevocationBody, pq_signature: { ...hybridPqSignature, public_key: strangerPqKey.public_key } })],
+  ["hybrid offer: post-quantum signature over other terms", signEd25519({ ...hybridRevocationBody, reason: "forged", pq_signature: hybridPqSignature })]
+]) {
+  const result = verifyOfferRevocation(hybrid, proof, { now: NOW });
+  revocations.push({ name, offer_id: hybrid.offer_id, revocation: proof, now: NOW, ...(result.ok ? { valid: true } : { valid: false, error: result.code }) });
+}
 
 // --- Recurring cycle requests -----------------------------------------------
 
@@ -515,7 +625,20 @@ const recurrenceRequests = [
   ["signed by a key other than the one presented", { ...cycle, subscriber_signature: signRecurrenceRequest(recurring, { amount: "2000", recurrence_cycle: 1 }, strangerKey.private_key_pem).subscriber_signature }],
   ["without the proof", { amount: "2000", asset: CKB, recurrence_cycle: 1 }],
   ["an amount other than the cycle amount", { ...cycle, amount: "2001" }],
-  ["a cycle beyond the cap", { ...cycle, recurrence_cycle: 13 }]
+  ["a cycle beyond the cap", { ...cycle, recurrence_cycle: 13 }],
+  ...(() => {
+    // A hybrid subscription (specification 11.1), on the same offer.
+    const hybridCycle = signRecurrenceRequest(recurring, { amount: "2000", recurrence_cycle: 1 }, subscriberHybridPem, { deterministic: true });
+    const hybridSecond = signRecurrenceRequest(recurring, { amount: "2000", recurrence_cycle: 2 }, subscriberHybridPem, { deterministic: true });
+    const { subscriber_pq_public_key: _pqKey, subscriber_pq_signature: _pqSignature, ...ed25519Half } = hybridCycle;
+    return [
+      ["hybrid subscription: first cycle", hybridCycle],
+      ["hybrid subscription: post-quantum members removed", ed25519Half],
+      ["hybrid subscription: post-quantum signature missing", { ...ed25519Half, subscriber_pq_public_key: hybridCycle.subscriber_pq_public_key }],
+      ["hybrid subscription: another ML-DSA-65 key", { ...hybridCycle, subscriber_pq_public_key: strangerPqKey.public_key }],
+      ["hybrid subscription: post-quantum signature of another cycle", { ...hybridCycle, subscriber_pq_signature: hybridSecond.subscriber_pq_signature }]
+    ];
+  })()
 ].map(([name, request]) => {
   const result = verifyRecurrenceRequest(recurring, request);
   return {
@@ -531,8 +654,9 @@ const vectors = {
   format: "fiberoffer-v1",
   // Counts revisions of this file. 2 added the depth-limit cases; 3 added the
   // fallback resolver cases and the fallback_resolvers limit; 4 added an offer
-  // key of small order. No earlier case changed.
-  vectors_version: 4,
+  // key of small order; 5 added hybrid post-quantum keys, proofs, revocations
+  // and subscriptions. No earlier case changed.
+  vectors_version: 5,
   notes: [
     "Every value here is fixed. An implementation conforms when it reproduces each output and refuses each invalid case.",
     "Error codes are those of the reference implementation (@fiber-offers/protocol). Another implementation must refuse the same cases; matching the code is recommended, not required.",
@@ -542,12 +666,18 @@ const vectors = {
   now: NOW,
   limits: OFFER_LIMITS,
   keys: { offer: offerKey, subscriber: { ...subscriberKey, subscription_id: subscriptionId(subscriberKey.public_key_pem) }, stranger: strangerKey },
+  pq_keys: {
+    offer: offerPqKey,
+    subscriber: { ...subscriberPqKey, hybrid_subscription_id: subscriptionId(subscriberKey.public_key_pem, subscriberPqKey.public_key) },
+    stranger: strangerPqKey
+  },
   canonical_json: canonicalJson,
   type_script_hashes: typeScriptHashes,
   valid_offers: validOffers,
   normalization,
   invalid_offers: [...invalidObjects, ...invalidJson],
   invalid_encoded_offers: invalidEncoded,
+  pq_proofs: pqProofs,
   resolution_requests: requests,
   revocations,
   revocation_signing_payload: { revocation, signing_payload: canonicalStringify(revocationPayload) },

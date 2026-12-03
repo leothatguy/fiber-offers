@@ -6,7 +6,8 @@
 // that has none of Node's globals (no Buffer, no process, no require): only
 // what a page has (TextEncoder, TextDecoder, URL, crypto.getRandomValues,
 // fetch, btoa and atob). There it checks every conformance vector, then makes,
-// signs and verifies a new offer, revocation and subscription cycle.
+// signs and verifies a new offer, revocation and subscription cycle, with a
+// classical key and with a hybrid post-quantum one.
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -90,7 +91,7 @@ test("in a page's environment the protocol checks every vector and signs new off
           }
         };
         for (const vector of vectors.valid_offers) {
-          if (outcome(() => P.verifyOffer(vector.offer)) !== "valid") failures.push("valid offer refused: " + vector.name);
+          if (outcome(() => P.verifyOffer(vector.offer, { pqProof: vector.pq_proof })) !== "valid") failures.push("valid offer refused: " + vector.name);
           if (P.encodeOffer(vector.offer) !== vector.encoded) failures.push("encoding differs: " + vector.name);
           if (P.canonicalStringify(P.decodeOffer(vector.encoded_uppercase)) !== P.canonicalStringify(vector.offer)) failures.push("decoding differs: " + vector.name);
         }
@@ -106,6 +107,10 @@ test("in a page's environment the protocol checks every vector and signs new off
           if (got !== vector.error) failures.push("invalid encoding " + vector.name + ": " + got + " instead of " + vector.error);
         }
         const offers = Object.fromEntries(vectors.valid_offers.map((vector) => [vector.offer.offer_id, vector.offer]));
+        for (const vector of vectors.pq_proofs) {
+          const result = P.verifyOffer(offers[vector.offer_id], { pqProof: vector.pq_proof });
+          if (result.ok !== vector.valid) failures.push("post-quantum proof " + vector.name);
+        }
         for (const vector of vectors.revocations) {
           const result = P.verifyOfferRevocation(offers[vector.offer_id], vector.revocation, { now: vector.now });
           if (result.ok !== vector.valid) failures.push("revocation " + vector.name);
@@ -134,6 +139,24 @@ test("in a page's environment the protocol checks every vector and signs new off
         const cycle = P.signRecurrenceRequest(offer, { amount: "2000", asset: { asset_type: "ckb", symbol: "CKB" }, recurrence_cycle: 1 }, subscriber.privateKeyPem);
         if (!P.verifyRecurrenceRequest(offer, cycle).ok) failures.push("a new subscription cycle does not verify");
         if (typeof P.sdk.FiberPaymentFlowClient !== "function") failures.push("the SDK's payment flow is missing");
+
+        // A hybrid key: Ed25519 and ML-DSA-65, made and used in the page.
+        const hybridKeys = P.generateOfferKeyPair({ postQuantum: true });
+        const hybridOffer = P.createSignedOffer({
+          node_id: "02" + "b".repeat(64),
+          public_key: hybridKeys.publicKeyPem,
+          resolver_url: "https://resolver.example",
+          assets: [{ asset_type: "ckb", symbol: "CKB" }],
+          recurrence: { interval: "monthly", amount: "2000", cap_cycles: 12 }
+        }, hybridKeys.privateKeyPem);
+        const proof = P.createOfferProof(hybridOffer, hybridKeys.privateKeyPem);
+        if (!P.verifyOffer(hybridOffer, { pqProof: proof }).post_quantum) failures.push("a new hybrid offer does not verify with its proof");
+        if (P.verifyOffer(hybridOffer).ok) failures.push("a new hybrid offer verifies without its proof");
+        const hybridRevocation = P.createOfferRevocation(hybridOffer, hybridKeys.privateKeyPem);
+        if (!P.verifyOfferRevocation(hybridOffer, hybridRevocation).post_quantum) failures.push("a new hybrid revocation does not verify");
+        const hybridSubscriber = P.generateOfferKeyPair({ postQuantum: true });
+        const hybridCycle = P.signRecurrenceRequest(hybridOffer, { amount: "2000", recurrence_cycle: 1 }, hybridSubscriber.privateKeyPem);
+        if (!P.verifyRecurrenceRequest(hybridOffer, hybridCycle).post_quantum) failures.push("a new hybrid cycle does not verify");
 
         return JSON.stringify({
           failures,
