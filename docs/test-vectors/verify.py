@@ -15,7 +15,8 @@ is acceptable; with --signed-offers, whether it verifies. The test suite uses
 both to compare the two implementations on thousands of offers the vector file
 does not contain.
 
-Requires Python 3.9+ and the "cryptography" package (for Ed25519).
+Requires Python 3.9+ and the "cryptography" package: any version for
+Ed25519, 48 or newer for the ML-DSA-65 of hybrid offers (specification 2.9).
 """
 import base64
 import hashlib
@@ -26,7 +27,17 @@ import sys
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+try:
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey, MLDSA65PublicKey
+except ImportError:  # cryptography before 48
+    MLDSA65PrivateKey = MLDSA65PublicKey = None
+
+PQ_ALGORITHM = "ML-DSA-65"
+MLDSA65_PUBLIC_KEY_BYTES = 1952
+MLDSA65_SIGNATURE_BYTES = 3309
 
 MAX_SAFE_INTEGER = 2**53 - 1
 NETWORKS = {"mainnet", "testnet", "dev"}
@@ -245,6 +256,45 @@ def ed25519_verify(spki_der, message, signature):
         return False
 
 
+def base64url_encode(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+class Unsupported(Exception):
+    """A check this Python cannot run: not a verdict on the input."""
+
+
+def mldsa65_verify(public_key, message, signature, context):
+    if MLDSA65PublicKey is None:
+        raise Unsupported("ML-DSA-65 needs the cryptography package, version 48 or newer")
+    try:
+        MLDSA65PublicKey.from_public_bytes(public_key).verify(signature, message, context.encode("ascii"))
+        return True
+    except InvalidSignature:
+        return False
+
+
+def check_pq_key(pq_key):
+    """extensions.pq_key (specification 2.9)."""
+    require(isinstance(pq_key, dict), "extensions.pq_key is an object")
+    require(set(pq_key) == {"alg", "hash"}, "extensions.pq_key has exactly the members alg and hash")
+    require(pq_key["alg"] == PQ_ALGORITHM, "extensions.pq_key names ML-DSA-65")
+    base64url_decode_canonical(pq_key["hash"], 32)
+
+
+def pq_key_of(offer):
+    extensions = offer.get("extensions")
+    return extensions.get("pq_key") if isinstance(extensions, dict) else None
+
+
+def check_pq_signature(pq_key, public_key_text, signature_text, message, context):
+    """A post-quantum signature by the key the offer commits to (4.5, 12)."""
+    public_key = base64url_decode_canonical(public_key_text, MLDSA65_PUBLIC_KEY_BYTES)
+    signature = base64url_decode_canonical(signature_text, MLDSA65_SIGNATURE_BYTES)
+    require(base64url_encode(hashlib.sha256(public_key).digest()) == pq_key["hash"], "the post-quantum key is not the one the offer names")
+    require(mldsa65_verify(public_key, message.encode("utf-8"), signature, context), "the post-quantum signature is invalid")
+
+
 def check_signature_object(signature):
     require(isinstance(signature, dict) and set(signature) == {"scheme", "value"}, "signature must be exactly {scheme, value}")
     require(signature["scheme"] == "ed25519", "signature scheme must be ed25519")
@@ -412,19 +462,28 @@ def check_offer_form(offer):
     check_signable_json(extensions.values(), extensions, LIMITS["extensions_bytes"], "extension fields")
     if isinstance(offer.get("extensions"), dict) and "fallback_resolvers" in offer["extensions"]:
         check_fallback_resolvers(offer["extensions"]["fallback_resolvers"], offer)
+    if isinstance(offer.get("extensions"), dict) and "pq_key" in offer["extensions"]:
+        check_pq_key(offer["extensions"]["pq_key"])
 
     require(isinstance(offer.get("offer_id"), str) and re.fullmatch(r"0x[0-9a-f]{64}", offer["offer_id"]), "offer_id")
     check_signature_object(offer.get("signature"))
     require(len(utf8(canonical(offer))) <= LIMITS["offer_bytes"], "offer is too large")
 
 
-def verify_offer(offer):
+def verify_offer(offer, pq_proof=None):
     check_offer_form(offer)
     content = {field: value for field, value in offer.items() if field not in ("offer_id", "signature")}
     require(offer["offer_id"] == "0x" + sha256_hex(canonical(content)), "offer_id does not match the content")
     signed = {field: value for field, value in offer.items() if field != "signature"}
     spki = ed25519_spki_from_pem(offer["public_key"], canonical_spelling=True)
     require(ed25519_verify(spki, canonical(signed), check_signature_object(offer["signature"])), "signature is invalid")
+    pq_key = pq_key_of(offer)
+    if pq_key is not None:
+        # A hybrid offer is verified with its post-quantum proof, or not at all.
+        require(pq_proof is not None, "a hybrid offer needs its post-quantum proof")
+        require(isinstance(pq_proof, dict) and set(pq_proof) == {"alg", "public_key", "signature"}, "a proof is exactly alg, public_key and signature")
+        require(pq_proof["alg"] == pq_key["alg"], "the proof names another algorithm")
+        check_pq_signature(pq_key, pq_proof["public_key"], pq_proof["signature"], canonical(signed), "fiberoffer-v1")
 
 
 def decode_offer(encoded):
@@ -493,19 +552,34 @@ def verify_revocation(offer, revocation, now):
     payload = {field: value for field, value in revocation.items() if field != "signature"}
     spki = ed25519_spki_from_pem(offer["public_key"], canonical_spelling=True)
     require(ed25519_verify(spki, canonical(payload), signature), "signature is invalid")
+    pq_key = pq_key_of(offer)
+    if pq_key is not None:
+        # Section 12: both keys revoke a hybrid offer.
+        pq_signature = revocation.get("pq_signature")
+        require(pq_signature is not None, "a hybrid offer's revocation needs a post-quantum signature")
+        require(isinstance(pq_signature, dict) and set(pq_signature) == {"alg", "public_key", "value"}, "pq_signature is exactly alg, public_key and value")
+        require(pq_signature["alg"] == pq_key["alg"], "pq_signature names another algorithm")
+        message = {field: value for field, value in revocation.items() if field not in ("signature", "pq_signature")}
+        check_pq_signature(pq_key, pq_signature["public_key"], pq_signature["value"], canonical(message), "fiberoffer-revocation-v1")
 
 
-def subscription_id(spki_der):
-    return "sub_" + hashlib.sha256(spki_der).hexdigest()[:40]
+def subscription_id(spki_der, pq_public_key=None):
+    """Section 11.1: a hybrid subscription's ID covers both of its keys."""
+    data = spki_der if pq_public_key is None else spki_der + pq_public_key
+    return "sub_" + hashlib.sha256(data).hexdigest()[:40]
 
 
 def verify_recurrence_request(offer, request, now):
     require("recurrence" in offer, "the offer is not recurring")
     for field in ("approval_id", "subscriber_public_key", "subscriber_signature", "recurrence_cycle"):
         require(request.get(field) not in (None, ""), f"{field} is required")
+    hybrid = "subscriber_pq_public_key" in request or "subscriber_pq_signature" in request
+    if hybrid:
+        require("subscriber_pq_public_key" in request and "subscriber_pq_signature" in request, "a hybrid cycle carries both post-quantum members")
     validated = validate_request(offer, request, now)
     spki = ed25519_spki_from_pem(request["subscriber_public_key"], canonical_spelling=False)
-    require(subscription_id(spki) == request["approval_id"], "approval_id does not belong to this key")
+    pq_public_key = base64url_decode_canonical(request["subscriber_pq_public_key"], MLDSA65_PUBLIC_KEY_BYTES) if hybrid else None
+    require(subscription_id(spki, pq_public_key) == request["approval_id"], "approval_id does not belong to these keys")
     payload = {
         "scheme": "fiberoffer-recurrence-v1",
         "offer_id": offer["offer_id"],
@@ -518,6 +592,9 @@ def verify_recurrence_request(offer, request, now):
         payload["scheduled_for"] = request["scheduled_for"]
     signature = base64url_decode_canonical(request["subscriber_signature"], 64)
     require(ed25519_verify(spki, canonical(payload), signature), "subscriber signature is invalid")
+    if hybrid:
+        pq_signature = base64url_decode_canonical(request["subscriber_pq_signature"], MLDSA65_SIGNATURE_BYTES)
+        require(mldsa65_verify(pq_public_key, canonical(payload).encode("utf-8"), pq_signature, "fiberoffer-recurrence-v1"), "subscriber post-quantum signature is invalid")
     return canonical(payload)
 
 
@@ -590,6 +667,24 @@ def run(vectors):
     subscriber_spki = ed25519_spki_from_pem(subscriber["public_key_pem"], canonical_spelling=True)
     report.check("keys", "subscription id", subscription_id(subscriber_spki) == subscriber["subscription_id"])
 
+    # ML-DSA-65 keys: the seed gives the public key here too (OpenSSL's
+    # KeyGen, through the cryptography package), the PKCS #8 PEM loads, and
+    # the commitment is the key's hash.
+    for key in vectors["pq_keys"].values():
+        seed = hashlib.sha256(key["seed_label"].encode()).digest()
+        report.check("pq_keys", key["seed_label"] + " seed", seed.hex() == key["seed_hex"])
+        raw = MLDSA65PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+        report.check("pq_keys", key["seed_label"], base64url_encode(raw) == key["public_key"])
+        loaded = serialization.load_pem_private_key(key["private_key_pem"].encode(), password=None)
+        report.check("pq_keys", key["seed_label"] + " PEM", loaded.public_key().public_bytes_raw() == raw)
+        report.check("pq_keys", key["seed_label"] + " commitment", key["pq_key"] == {"alg": PQ_ALGORITHM, "hash": base64url_encode(hashlib.sha256(raw).digest())})
+    hybrid_subscriber = vectors["pq_keys"]["subscriber"]
+    report.check(
+        "pq_keys",
+        "hybrid subscription id",
+        subscription_id(subscriber_spki, base64url_decode_canonical(hybrid_subscriber["public_key"], MLDSA65_PUBLIC_KEY_BYTES)) == hybrid_subscriber["hybrid_subscription_id"],
+    )
+
     offers = {}
     for vector in vectors["valid_offers"]:
         name, offer = vector["name"], vector["offer"]
@@ -600,7 +695,7 @@ def run(vectors):
         report.check("valid_offers", name + " offer id", "0x" + sha256_hex(vector["id_preimage"]) == vector["offer_id"])
         report.check("valid_offers", name + " signing payload", canonical(signed) == vector["signing_payload"])
         report.check("valid_offers", name + " canonical json", canonical(offer) == vector["canonical_json"])
-        report.accepted("valid_offers", name + " verifies", lambda: verify_offer(offer))
+        report.accepted("valid_offers", name + " verifies", lambda: verify_offer(offer, vector.get("pq_proof")))
         report.check("valid_offers", name + " encodes", encode_offer(offer) == vector["encoded"])
         for form in ("encoded", "encoded_uppercase"):
             decoded = report.accepted("valid_offers", f"{name} decodes from {form}", lambda: decode_offer(vector[form]))
@@ -614,6 +709,10 @@ def run(vectors):
         report.refused("invalid_encoded_offers", vector["name"], lambda: verify_offer(decode_offer(vector["encoded"])))
         if vector["decodes"]:
             report.accepted("invalid_encoded_offers", vector["name"] + " still decodes", lambda: decode_offer(vector["encoded"]))
+
+    for vector in vectors["pq_proofs"]:
+        verify = lambda: verify_offer(offers[vector["offer_id"]], vector["pq_proof"])
+        (report.accepted if vector["valid"] else report.refused)("pq_proofs", vector["name"], verify)
 
     for vector in vectors["resolution_requests"]:
         validate = lambda: validate_request(vector["offer"], vector["request"], vector["now"])
@@ -661,6 +760,9 @@ def main():
         return 0
     path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("v1.json")
     vectors = json.loads(path.read_text(encoding="utf-8"))
+    if MLDSA65PublicKey is None:
+        print("The vectors include hybrid post-quantum offers: install the cryptography package, version 48 or newer.")
+        return 2
     report = run(vectors)
     for failure in report.failures:
         print("FAIL ", failure)

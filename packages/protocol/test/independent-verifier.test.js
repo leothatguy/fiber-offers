@@ -1,6 +1,8 @@
 // Runs the Python verifier in docs/test-vectors. It is a second implementation
 // of the format that shares no code with this package. Skipped where Python or
-// its "cryptography" package is not installed.
+// its "cryptography" package (version 48 or newer, for ML-DSA) is not
+// installed. FIBER_OFFERS_PYTHON names the Python to use; it defaults to
+// python3. CI installs a pinned cryptography for it and allows no skip.
 //
 // Two checks. The first runs it over the published vectors. The second gives
 // both implementations thousands of offers the vectors do not contain and
@@ -18,18 +20,20 @@ import { mutations, randomOfferInput, sequence } from "./helpers/offer-corpus.js
 const verifier = fileURLToPath(new URL("../../../docs/test-vectors/verify.py", import.meta.url));
 const vectors = JSON.parse(await readFile(new URL("../../../docs/test-vectors/v1.json", import.meta.url), "utf8"));
 
+const python = process.env.FIBER_OFFERS_PYTHON || "python3";
+
 function pythonCanVerify() {
   try {
-    execFileSync("python3", ["-c", "import cryptography"], { stdio: "ignore" });
+    execFileSync(python, ["-c", "from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey"], { stdio: "ignore" });
     return true;
   } catch {
     return false;
   }
 }
-const skip = pythonCanVerify() ? false : "python3 with the cryptography package is not available";
+const skip = pythonCanVerify() ? false : `${python} with the cryptography package, version 48 or newer, is not available`;
 
 test("an independent implementation agrees on every conformance vector", { skip }, async () => {
-  const { stdout } = await promisify(execFile)("python3", ["-B", verifier]).catch((error) => {
+  const { stdout } = await promisify(execFile)(python, ["-B", verifier]).catch((error) => {
     assert.fail(`the independent verifier disagrees:\n${error.stdout ?? error.message}`);
   });
   assert.match(stdout, /^\d+ checks passed, 0 failed/m);
@@ -110,7 +114,7 @@ function formVerdict(offer) {
 // Sends one JSON text per line to the verifier and returns its verdict lines.
 function judge(mode, lines) {
   return new Promise((resolve, reject) => {
-    const child = spawn("python3", ["-B", verifier, mode], { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(python, ["-B", verifier, mode], { stdio: ["pipe", "pipe", "pipe"] });
     const output = [];
     const errors = [];
     child.stdout.on("data", (chunk) => output.push(chunk));
