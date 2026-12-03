@@ -9,7 +9,7 @@ backends, payer services, wallets, and operational tooling.
 npm install @fiber-offers/sdk
 ```
 
-The core SDK is ESM and requires Node.js 20.19 or newer. TypeScript declarations
+The core SDK is ESM and requires Node.js 22.12 or newer. TypeScript declarations
 ship with the package; no separate `@types` package is needed, and they do not
 depend on the DOM or Node type libraries. The declarations are checked on every
 test run against the code and against what the reference resolver returns.
