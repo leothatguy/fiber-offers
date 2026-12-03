@@ -117,12 +117,15 @@ export class FiberRecurringPaymentScheduler {
     // The subscription's own key. Every cycle request is signed with it, and
     // the resolver counts cycles and caps against the ID derived from it, so
     // nobody else can request or exhaust this subscription's cycles. It never
-    // leaves the approval store and controls no funds.
-    const subscriber = generateOfferKeyPair();
+    // leaves the approval store and controls no funds. For a hybrid offer it
+    // is a hybrid key too (specification 11.1): the offer's resolver serves
+    // its post-quantum proof, so it accepts hybrid subscriptions.
+    const subscriber = subscriberKeyFor(offer);
     const approval = {
       id: options.id ?? `approval_${globalThis.crypto.randomUUID()}`,
-      subscription_id: subscriptionId(subscriber.publicKeyPem),
+      subscription_id: subscriptionId(subscriber.publicKeyPem, subscriber.pqPublicKey),
       subscriber_public_key: subscriber.publicKeyPem,
+      ...(subscriber.pqPublicKey ? { subscriber_pq_public_key: subscriber.pqPublicKey } : {}),
       subscriber_private_key_pem: subscriber.privateKeyPem,
       offer_id: offer.offer_id,
       offer,
@@ -342,14 +345,26 @@ export class FiberRecurringPaymentScheduler {
     return { approval_id: approval.id, blocked: true, failure: approval.last_error };
   }
 
+  // A hybrid offer is checked with its post-quantum proof: the one passed
+  // with it (a resolver's answer carries pq_proof), or the resolver's.
   async #resolveOffer(offerOrEncoded) {
-    if (typeof offerOrEncoded === "object") return assertOffer(offerOrEncoded.offer ?? offerOrEncoded);
-    if (isEncodedOffer(offerOrEncoded)) {
-      return assertOffer(decodeOffer(offerOrEncoded));
+    let offer;
+    let pqProof;
+    if (typeof offerOrEncoded === "object") {
+      offer = offerOrEncoded.offer ?? offerOrEncoded;
+      pqProof = offerOrEncoded.pq_proof;
+    } else if (isEncodedOffer(offerOrEncoded)) {
+      offer = decodeOffer(offerOrEncoded);
+    } else {
+      if (!this.resolver) throw new Error("resolverClient is required when approving by offer_id");
+      const resolved = await this.resolver.getOffer(offerOrEncoded);
+      return assertOffer(resolved.offer, resolved.pq_proof);
     }
-    if (!this.resolver) throw new Error("resolverClient is required when approving by offer_id");
-    const resolved = await this.resolver.getOffer(offerOrEncoded);
-    return assertOffer(resolved.offer);
+    if (pqProof === undefined && offer?.extensions?.pq_key && typeof this.resolver?.getOffer === "function") {
+      const resolved = await this.resolver.getOffer(offer.offer_id);
+      if (resolved?.offer?.offer_id === offer.offer_id) pqProof = resolved.pq_proof;
+    }
+    return assertOffer(offer, pqProof);
   }
 
   #emit(event) {
@@ -368,8 +383,8 @@ function defaultApprovalStore(options) {
     : new InMemoryRecurringApprovalStore();
 }
 
-function assertOffer(offer) {
-  const verification = verifyOffer(offer);
+function assertOffer(offer, pqProof = undefined) {
+  const verification = verifyOffer(offer, { pqProof });
   if (!verification.ok) throw schedulerError(verification.message, verification.code);
   return offer;
 }
@@ -383,12 +398,18 @@ function cycleIdempotencyKey(approval, cycle) {
   return approval.invoice_attempt ? `${base}:${approval.invoice_attempt}` : base;
 }
 
+// The key for a new subscription: hybrid for a hybrid offer.
+function subscriberKeyFor(offer) {
+  return generateOfferKeyPair({ postQuantum: Boolean(offer?.extensions?.pq_key) });
+}
+
 // An approval stored before subscriptions had keys gets one on its next run.
 function ensureSubscriberKey(approval) {
   if (approval.subscriber_private_key_pem) return;
-  const subscriber = generateOfferKeyPair();
-  approval.subscription_id = subscriptionId(subscriber.publicKeyPem);
+  const subscriber = subscriberKeyFor(approval.offer);
+  approval.subscription_id = subscriptionId(subscriber.publicKeyPem, subscriber.pqPublicKey);
   approval.subscriber_public_key = subscriber.publicKeyPem;
+  if (subscriber.pqPublicKey) approval.subscriber_pq_public_key = subscriber.pqPublicKey;
   approval.subscriber_private_key_pem = subscriber.privateKeyPem;
 }
 

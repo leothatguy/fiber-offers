@@ -1,5 +1,6 @@
 export {
   ckbScriptHash,
+  createOfferProof,
   createSignedOffer,
   createOfferRevocation,
   decodeOffer,
@@ -10,6 +11,8 @@ export {
   offerResolverUrls,
   offerToPaymentLink,
   parseCkbScript,
+  PQ_ALGORITHM,
+  pqKeyCommitment,
   signRecurrenceRequest,
   subscriptionId,
   verifyOffer,
@@ -29,8 +32,10 @@ export type {
   FiberOfferRecurrence,
   IntegerLike,
   OfferKeyPair,
+  OfferPqProof,
   OfferRevocation,
   OfferVerificationResult,
+  PqKeyCommitment,
   SignedFiberOffer,
   UnsignedFiberOffer
 } from "@fiber-offers/protocol";
@@ -42,6 +47,7 @@ import type {
   FiberOfferRecurrence,
   IntegerLike,
   OfferKeyPair,
+  OfferPqProof,
   OfferRevocation,
   SignedFiberOffer
 } from "@fiber-offers/protocol";
@@ -65,6 +71,11 @@ export interface FiberOffersClientOptions {
   apiKey?: string;
   /** Abort a resolver request that has not completed in this many milliseconds. Default 30000; 0 disables. */
   timeoutMs?: number;
+  /**
+   * Accept only hybrid offers (specification 2.9). A hybrid offer is always
+   * checked with the post-quantum proof the resolver serves beside it.
+   */
+  requirePostQuantum?: boolean;
 }
 
 export interface CreateOfferOptions {
@@ -79,6 +90,8 @@ export interface CreateOfferOptions {
   timeoutMs?: number;
   nodeInfoMethod?: string;
   keyPair?: OfferKeyPair;
+  /** Make a hybrid key, Ed25519 and ML-DSA-65 (the default), or a classical one with `false`. */
+  postQuantum?: boolean;
   /** The Fiber Address to register the offer under. Not an RPC credential. */
   username?: string;
 }
@@ -86,6 +99,9 @@ export interface CreateOfferOptions {
 export interface CreatedOffer {
   offer: SignedFiberOffer;
   encoded_offer: string;
+  /** A hybrid offer's post-quantum proof. Register it with the offer. */
+  pq_proof?: OfferPqProof;
+  /** The offer key; for a hybrid offer the Ed25519 and the ML-DSA-65 PKCS #8 blocks, one after the other. */
   offer_private_key_pem: string;
   node_identity: {
     node_id: string;
@@ -111,6 +127,8 @@ export function fiberNodeNetwork(
 
 export interface RegisterOfferOptions {
   username?: string;
+  /** A hybrid offer's post-quantum proof. The resolver refuses a hybrid offer without it. */
+  pqProof?: OfferPqProof;
 }
 
 /**
@@ -121,6 +139,8 @@ export interface RegisteredOfferResponse {
   offer_id: string;
   offer: SignedFiberOffer;
   encoded_offer: string;
+  /** A hybrid offer's post-quantum proof (specification 7.1), checked by the client with the offer. */
+  pq_proof?: OfferPqProof;
   fiber_address?: string;
   lookup_url?: string;
   payment_link?: string;
@@ -345,6 +365,7 @@ export class FiberOffersClient {
   resolverUrl: string;
   fetchImpl: FetchLike;
   apiKey?: string;
+  requirePostQuantum: boolean;
   constructor(options?: FiberOffersClientOptions);
   /**
    * A client for another resolver, such as one of an offer's fallback
@@ -1147,6 +1168,12 @@ export interface FiberPaymentFlowClientOptions {
   allowResolverMismatch?: boolean;
   /** Accept an invoice whose description names no offer (a resolver older than 0.2). Unsafe. */
   allowUnboundInvoices?: boolean;
+  /**
+   * Pay only hybrid offers (specification 2.9). A hybrid offer is always
+   * verified with its post-quantum proof, fetched from its resolvers when not
+   * passed in.
+   */
+  requirePostQuantum?: boolean;
 }
 
 export interface FiberPaymentFlowOptions extends FiberSendPaymentOptions {
@@ -1234,13 +1261,14 @@ export interface PaymentFlowResult {
 }
 
 /** An offer ID, an encoded `fbroffer1…` string, a signed offer, or a resolver response containing one. */
-export type PayableOffer = OfferOrId | SignedFiberOffer | { offer: SignedFiberOffer };
+export type PayableOffer = OfferOrId | SignedFiberOffer | { offer: SignedFiberOffer; pq_proof?: OfferPqProof };
 
 export class FiberPaymentFlowClient {
   resolver: PaymentFlowResolver;
   paymentClient?: PaymentFlowPayer;
   allowResolverMismatch: boolean;
   allowUnboundInvoices: boolean;
+  requirePostQuantum: boolean;
   constructor(options: FiberPaymentFlowClientOptions);
   preparePayment(offer: PayableOffer, request: PaymentRequest, options?: FiberPaymentFlowOptions): Promise<PaymentFlowResult>;
   payOffer(offer: PayableOffer, request: PaymentRequest, options?: FiberPaymentFlowOptions): Promise<PaymentFlowResult>;
@@ -1287,9 +1315,14 @@ export interface RecurrenceStatus {
 export interface RecurringApproval {
   /** A local name for the approval, chosen by the wallet. */
   id: string;
-  /** The subscription the resolver counts cycles against: `subscriptionId(subscriber_public_key)`. */
+  /**
+   * The subscription the resolver counts cycles against:
+   * `subscriptionId(subscriber_public_key, subscriber_pq_public_key)`.
+   */
   subscription_id?: string;
   subscriber_public_key?: string;
+  /** A hybrid subscription's ML-DSA-65 key, base64url. Made for hybrid offers. */
+  subscriber_pq_public_key?: string;
   /** Signs each cycle request. Stays in the approval store; controls no funds. */
   subscriber_private_key_pem?: string;
   offer_id: string;

@@ -1,5 +1,6 @@
 import {
   ckbScriptHash,
+  createOfferProof,
   createSignedOffer,
   createOfferRevocation,
   decodeOffer,
@@ -10,6 +11,8 @@ import {
   offerResolverUrls,
   offerToPaymentLink,
   parseCkbScript,
+  PQ_ALGORITHM,
+  pqKeyCommitment,
   signRecurrenceRequest,
   subscriptionId,
   verifyOffer,
@@ -55,10 +58,13 @@ export {
   subscriptionId,
   verifyRecurrenceRequest,
   createSignedOffer,
+  createOfferProof,
   createOfferRevocation,
   decodeOffer,
   encodeOffer,
   isEncodedOffer,
+  PQ_ALGORITHM,
+  pqKeyCommitment,
   FIBER_CURRENCIES,
   fiberCurrencyForNetwork,
   fiberNodeNetwork,
@@ -128,7 +134,9 @@ export async function createOffer(input, options = {}) {
     error.details = { offer_network: input.network, node_network: node.network };
     throw error;
   }
-  const keys = options.keyPair ?? generateOfferKeyPair();
+  // A hybrid key, Ed25519 and ML-DSA-65 (specification 2.9), unless the caller
+  // passes its own key or asks for postQuantum: false.
+  const keys = options.keyPair ?? generateOfferKeyPair({ postQuantum: options.postQuantum !== false });
   const offer = createSignedOffer(
     {
       ...input,
@@ -141,6 +149,8 @@ export async function createOffer(input, options = {}) {
   return {
     offer,
     encoded_offer: encodeOffer(offer),
+    // A hybrid offer's post-quantum proof: register it with the offer.
+    ...(offer.extensions?.pq_key ? { pq_proof: createOfferProof(offer, keys.privateKeyPem) } : {}),
     offer_private_key_pem: keys.privateKeyPem,
     node_identity: {
       node_id: offer.node_id,
@@ -156,6 +166,9 @@ export class FiberOffersClient {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.apiKey = options.apiKey;
     this.timeoutMs = normalizeTimeoutMs(options.timeoutMs, DEFAULT_RESOLVER_TIMEOUT_MS);
+    // Accept only hybrid offers (specification 2.9) from this resolver. A
+    // hybrid offer is always checked with its post-quantum proof.
+    this.requirePostQuantum = Boolean(options.requirePostQuantum);
 
     if (typeof this.fetchImpl !== "function") {
       throw new Error("FiberOffersClient requires a fetch implementation");
@@ -171,24 +184,30 @@ export class FiberOffersClient {
       resolverUrl: url,
       fetchImpl: this.fetchImpl,
       timeoutMs: this.timeoutMs,
+      requirePostQuantum: this.requirePostQuantum,
       apiKey: url === this.resolverUrl ? this.apiKey : undefined
     });
   }
 
+  // A hybrid offer is registered with its post-quantum proof, options.pqProof;
+  // the resolver refuses it without one.
   async registerOffer(offerOrEncoded, options = {}) {
     const encoded_offer = typeof offerOrEncoded === "string" ? offerOrEncoded : encodeOffer(offerOrEncoded);
     return this.#request("/offers", {
       method: "POST",
       body: {
         encoded_offer,
-        username: options.username
+        username: options.username,
+        ...(options.pqProof ? { pq_proof: options.pqProof } : {})
       }
     });
   }
 
+  // With a hybrid key the offer is hybrid, and its proof is made and sent too.
   async createAndRegisterOffer(input, privateKeyPem, options = {}) {
     const offer = createSignedOffer(input, privateKeyPem);
-    return this.registerOffer(offer, options);
+    const pqProof = offer.extensions?.pq_key ? createOfferProof(offer, privateKeyPem) : undefined;
+    return this.registerOffer(offer, { ...options, ...(pqProof ? { pqProof } : {}) });
   }
 
   async createOffer(input, options = {}) {
@@ -197,7 +216,7 @@ export class FiberOffersClient {
 
   async createAndRegisterOfferFromNode(input, options = {}) {
     const created = await createOffer(input, options);
-    const registered = await this.registerOffer(created.offer, { username: options.username });
+    const registered = await this.registerOffer(created.offer, { username: options.username, pqProof: created.pq_proof });
     return { ...created, registered };
   }
 
@@ -207,7 +226,8 @@ export class FiberOffersClient {
     if (!offerId) throw new Error("offer_id or encoded Fiber Offer is required");
     if (decoded && typeof decoded === "object") {
       const verification = verifyOffer(decoded);
-      if (!verification.ok) {
+      // A hybrid offer's proof comes with the resolver's answer, checked there.
+      if (!verification.ok && verification.code !== "PQ_PROOF_REQUIRED") {
         const error = new Error(verification.message);
         error.code = verification.code;
         throw error;
@@ -229,7 +249,7 @@ export class FiberOffersClient {
   // otherwise this throws (code RESOLVED_OFFER_MISMATCH or the verification code).
   async getOffer(offerId) {
     const resolved = await this.#request(`/offers/${offerId}`);
-    return verifiedOfferResponse(resolved, offerId);
+    return verifiedOfferResponse(resolved, offerId, { requirePostQuantum: this.requirePostQuantum });
   }
 
   // One page: { offers, next_cursor }. Options: `limit`, `cursor` (the
@@ -547,7 +567,7 @@ export class FiberOffersClient {
     const resolved = await this.#request(`/.well-known/fiberoffer/${encodeURIComponent(username)}`, {
       baseUrl
     });
-    verifiedOfferResponse(resolved);
+    verifiedOfferResponse(resolved, undefined, { requirePostQuantum: this.requirePostQuantum });
     if (resolved.username !== undefined && String(resolved.username).toLowerCase() !== username) {
       const error = new Error("resolver answered for a different Fiber Address than the one requested");
       error.code = "FIBER_ADDRESS_MISMATCH";
@@ -690,11 +710,12 @@ function resolverError(response, body, text = undefined) {
 
 // Checks an offer a resolver returned: validly signed, self-consistent, and,
 // when `expectedOfferId` is given, the one that was asked for.
-function verifiedOfferResponse(resolved, expectedOfferId = undefined) {
+// A hybrid offer is verified with the pq_proof the resolver serves beside it.
+function verifiedOfferResponse(resolved, expectedOfferId = undefined, options = {}) {
   const offer = resolved?.offer;
   let verification;
   try {
-    verification = verifyOffer(offer);
+    verification = verifyOffer(offer, { pqProof: resolved?.pq_proof, requirePostQuantum: options.requirePostQuantum });
   } catch (error) {
     verification = { ok: false, code: error.code ?? "INVALID_OFFER", message: error.message };
   }
