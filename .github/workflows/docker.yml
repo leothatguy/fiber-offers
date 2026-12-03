@@ -27,6 +27,8 @@ on:
       - "apps/resolver/migrations/**"
       - "packages/*/src/**"
       - "scripts/running-resolver-check.js"
+      - "packages/sdk/test/post-quantum-tls.test.js"
+      - "packages/sdk/test/helpers/self-signed-certificate.js"
       - ".github/workflows/docker.yml"
       - ".github/compose.ci.yml"
   schedule:
@@ -85,6 +87,11 @@ jobs:
           uid="$(docker run --rm fiber-offers:ci id -u)"
           echo "the image runs as uid $uid"
           test "$uid" != "0"
+
+      # The resolver's own HTTPS connections (webhooks, a remote Fiber RPC) go
+      # out through the image's Node.js, which must offer X25519MLKEM768.
+      - name: The image's Node.js offers post-quantum key exchange
+        run: docker run --rm fiber-offers:ci node --test packages/sdk/test/post-quantum-tls.test.js
 
       - name: The image refuses to start in production without its settings
         run: |

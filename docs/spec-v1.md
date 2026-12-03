@@ -587,6 +587,7 @@ A resolver reports the first matching failure. Statuses are those of the referen
 ## 16. Privacy
 
 - **Offers are public.** Anyone with an offer ID can fetch the offer. Do not put personal data or secrets in `description` or `metadata`.
+- **Transport.** Resolvers MUST be reached over HTTPS, except on `dev` and loopback addresses (2.2). Resolvers and wallets SHOULD offer TLS 1.3 with the hybrid post-quantum key exchange X25519MLKEM768 (RFC 10024). What a payer asks a resolver for can be recorded today and read once a quantum computer can break the classical key exchange; the hybrid exchange stays secret unless both of its parts are broken.
 - **The resolver sees payers.** It learns the network address of each requester, the amount and asset, and the time. Every fallback resolver a payer tries learns the same. A wallet that wants to hide the payer's address from the merchant's resolvers must reach them through a proxy or an anonymity network; this format adds no such layer.
 - **A subscription key links a subscriber's cycles** to one another, by design. It MUST NOT be reused for another offer, or it would link those too.
 - **An invoice names its order.** The description carries the offer ID and resolution ID, and is visible to anyone the invoice string is shown to.
