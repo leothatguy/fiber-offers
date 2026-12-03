@@ -1,13 +1,22 @@
-import {
-  createHash,
-  generateKeyPairSync,
-  createPrivateKey,
-  createPublicKey,
-  sign as cryptoSign,
-  verify as cryptoVerify
-} from "node:crypto";
 import { decodeBech32m, encodeBech32m } from "./bech32m.js";
 import { canonicalize, canonicalStringify } from "./canonical.js";
+import {
+  base64UrlDecodeBytes,
+  base64UrlEncodeBytes,
+  ed25519GenerateSeed,
+  ed25519PrivateKeyPem,
+  ed25519PublicKeyFromPem,
+  ed25519PublicKeyOf,
+  ed25519PublicKeyPem,
+  ed25519SeedFromPem,
+  ed25519Sign,
+  ed25519SpkiDer,
+  ed25519Verify,
+  hex,
+  sha256Bytes,
+  utf8Bytes,
+  utf8Length
+} from "./crypto.js";
 import { FiberOfferError } from "./errors.js";
 
 export { canonicalize, canonicalStringify, FiberOfferError };
@@ -67,31 +76,44 @@ const KNOWN_OFFER_FIELDS = new Set([
   "signature"
 ]);
 
+// A new offer key: Ed25519, as PEM (PKCS #8 for the private key, the
+// SubjectPublicKeyInfo for the public key).
 export function generateOfferKeyPair() {
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const seed = ed25519GenerateSeed();
   return {
-    privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }),
-    publicKeyPem: publicKey.export({ type: "spki", format: "pem" })
+    privateKeyPem: ed25519PrivateKeyPem(seed),
+    publicKeyPem: ed25519PublicKeyPem(ed25519PublicKeyOf(seed))
   };
 }
 
+// SHA-256, in hex, of a string (as UTF-8), of bytes, or of any other value's
+// canonical JSON.
 export function sha256Hex(value) {
-  const input = typeof value === "string" || Buffer.isBuffer(value) ? value : canonicalStringify(value);
-  return createHash("sha256").update(input).digest("hex");
+  const bytes = typeof value === "string" ? utf8Bytes(value) : isBytes(value) ? value : utf8Bytes(canonicalStringify(value));
+  return hex(sha256Bytes(bytes));
 }
 
+// base64url without padding, of bytes or of a string's UTF-8.
 export function base64UrlEncode(value) {
-  const buffer = Buffer.isBuffer(value) ? value : Buffer.from(value);
-  return buffer
-    .toString("base64")
-    .replaceAll("+", "-")
-    .replaceAll("/", "_")
-    .replaceAll("=", "");
+  return base64UrlEncodeBytes(toBytes(value));
 }
 
+// The bytes of a base64url string, with or without padding. Throws on any
+// character outside the base64url alphabet.
 export function base64UrlDecode(value) {
-  const padded = value.padEnd(value.length + ((4 - (value.length % 4)) % 4), "=");
-  return Buffer.from(padded.replaceAll("-", "+").replaceAll("_", "/"), "base64");
+  return base64UrlDecodeBytes(value);
+}
+
+function isBytes(value) {
+  return value instanceof Uint8Array || (ArrayBuffer.isView(value) && value?.constructor?.name === "Uint8Array");
+}
+
+function toBytes(value) {
+  if (typeof value === "string") return utf8Bytes(value);
+  if (isBytes(value)) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  return Uint8Array.from(value);
 }
 
 // The encoded form is Bech32m over the offer's canonical JSON, lowercase.
@@ -99,7 +121,7 @@ export function base64UrlDecode(value) {
 // decoder accepts exactly one encoding of each offer.
 export function encodeOffer(offer) {
   assertValidOffer(offer, { requireSignature: true });
-  return encodeBech32m(OFFER_HRP, Buffer.from(canonicalStringify(offer)));
+  return encodeBech32m(OFFER_HRP, utf8Bytes(canonicalStringify(offer)));
 }
 
 // Whether a string is written as an encoded offer, in either case. Says
@@ -184,9 +206,9 @@ export function buildUnsignedOffer(input, options = {}) {
 
 export function signOffer(unsignedOffer, privateKeyPem) {
   assertValidOffer(unsignedOffer, { requireSignature: false });
-  const key = ed25519PrivateKey(privateKeyPem, "offer private key");
-  const payload = Buffer.from(canonicalStringify(stripFields(unsignedOffer, ["signature"])));
-  const signature = cryptoSign(null, payload, key);
+  const seed = ed25519PrivateKey(privateKeyPem, "offer private key");
+  const payload = utf8Bytes(canonicalStringify(stripFields(unsignedOffer, ["signature"])));
+  const signature = ed25519Sign(payload, seed);
   return {
     ...unsignedOffer,
     signature: {
@@ -216,9 +238,9 @@ export function verifyOffer(offer) {
   try {
     // assertValidOffer has already established that this is an Ed25519 key.
     const key = ed25519PublicKey(offer.public_key, "public_key");
-    const payload = Buffer.from(canonicalStringify(stripFields(offer, ["signature"])));
+    const payload = utf8Bytes(canonicalStringify(stripFields(offer, ["signature"])));
     const signature = base64UrlDecode(offer.signature.value);
-    const ok = cryptoVerify(null, payload, key, signature);
+    const ok = ed25519Verify(signature, payload, key);
     return ok
       ? { ok: true }
       : { ok: false, code: "INVALID_SIGNATURE", message: "offer signature is invalid" };
@@ -240,12 +262,12 @@ export function createOfferRevocation(offer, privateKeyPem, input = {}) {
     revoked_at: normalizeUnixTimestamp(input.revoked_at ?? Math.floor(Date.now() / 1000), "revoked_at"),
     reason: optionalString(input.reason, "reason")
   };
-  const key = ed25519PrivateKey(privateKeyPem, "offer private key");
+  const seed = ed25519PrivateKey(privateKeyPem, "offer private key");
   return {
     ...revocation,
     signature: {
       scheme: "ed25519",
-      value: base64UrlEncode(cryptoSign(null, Buffer.from(canonicalStringify(revocation)), key))
+      value: base64UrlEncode(ed25519Sign(utf8Bytes(canonicalStringify(revocation)), seed))
     }
   };
 }
@@ -279,11 +301,10 @@ export function verifyOfferRevocation(offer, revocation, options = {}) {
         message: "revocation signature must be { scheme: \"ed25519\", value } with a base64url Ed25519 signature"
       };
     }
-    const ok = cryptoVerify(
-      null,
-      Buffer.from(canonicalStringify(payload)),
-      ed25519PublicKey(offer.public_key, "public_key"),
-      base64UrlDecode(revocation.signature.value)
+    const ok = ed25519Verify(
+      base64UrlDecode(revocation.signature.value),
+      utf8Bytes(canonicalStringify(payload)),
+      ed25519PublicKey(offer.public_key, "public_key")
     );
     return ok
       ? { ok: true }
@@ -417,7 +438,7 @@ function normalizeOfferContent(input) {
 }
 
 function assertOfferSize(offer) {
-  const bytes = Buffer.byteLength(canonicalStringify(offer));
+  const bytes = utf8Length(canonicalStringify(offer));
   if (bytes > OFFER_LIMITS.offer_bytes) {
     throw new FiberOfferError(`offer is larger than ${OFFER_LIMITS.offer_bytes} bytes`, "OFFER_TOO_LARGE", {
       bytes,
@@ -538,8 +559,8 @@ function assertRecurrenceTerms(offer, request) {
 // The subscription's identifier: a hash of the subscriber's public key, so an
 // ID cannot be claimed by anyone who does not hold the matching private key.
 export function subscriptionId(publicKeyPem) {
-  const der = ed25519PublicKey(publicKeyPem, "subscriber_public_key").export({ type: "spki", format: "der" });
-  return `sub_${createHash("sha256").update(der).digest("hex").slice(0, 40)}`;
+  const der = ed25519SpkiDer(ed25519PublicKey(publicKeyPem, "subscriber_public_key"));
+  return `sub_${hex(sha256Bytes(der)).slice(0, 40)}`;
 }
 
 // Adds the subscription proof to a cycle request: `approval_id`,
@@ -547,8 +568,8 @@ export function subscriptionId(publicKeyPem) {
 // invoice request.
 export function signRecurrenceRequest(offer, request, subscriberPrivateKeyPem) {
   assertValidOffer(offer, { requireSignature: true });
-  const privateKey = ed25519PrivateKey(subscriberPrivateKeyPem, "subscriber key");
-  const publicKeyPem = createPublicKey(privateKey).export({ type: "spki", format: "pem" });
+  const seed = ed25519PrivateKey(subscriberPrivateKeyPem, "subscriber key");
+  const publicKeyPem = ed25519PublicKeyPem(ed25519PublicKeyOf(seed));
   const validated = validateResolutionRequest(offer, request);
   const fields = {
     amount: validated.amount,
@@ -560,7 +581,7 @@ export function signRecurrenceRequest(offer, request, subscriberPrivateKeyPem) {
   if (!Number.isSafeInteger(fields.recurrence_cycle)) {
     throw new FiberOfferError("recurrence_cycle is required on a recurring cycle request", "INVALID_RECURRENCE_CYCLE");
   }
-  const signature = cryptoSign(null, recurrenceSigningPayload(offer, fields), privateKey);
+  const signature = ed25519Sign(recurrenceSigningPayload(offer, fields), seed);
   return {
     ...request,
     ...fields,
@@ -606,7 +627,7 @@ export function verifyRecurrenceRequest(offer, request) {
     });
     const valid =
       isCanonicalBase64Url(request.subscriber_signature, 64) &&
-      cryptoVerify(null, payload, publicKey, base64UrlDecode(request.subscriber_signature));
+      ed25519Verify(base64UrlDecode(request.subscriber_signature), payload, publicKey);
     return valid
       ? { ok: true }
       : { ok: false, code: "INVALID_SUBSCRIPTION_SIGNATURE", message: "subscriber signature is invalid" };
@@ -619,7 +640,7 @@ export function verifyRecurrenceRequest(offer, request) {
 // Everything the subscriber commits to for one cycle. Binding the offer ID
 // means a signature cannot be replayed against another offer.
 function recurrenceSigningPayload(offer, fields) {
-  return Buffer.from(
+  return utf8Bytes(
     canonicalStringify({
       scheme: RECURRENCE_REQUEST_SCHEME,
       offer_id: offer.offer_id,
@@ -632,39 +653,21 @@ function recurrenceSigningPayload(offer, fields) {
   );
 }
 
+// The 32 bytes of an Ed25519 public key given as PEM. The signature scheme is
+// fixed: a key of any other type (RSA, P-256, Ed448) is refused as such.
 function ed25519PublicKey(publicKeyPem, field) {
-  let key;
-  try {
-    key = createPublicKey(requiredString(publicKeyPem, field));
-  } catch (error) {
-    if (error instanceof FiberOfferError) throw error;
-    throw new FiberOfferError(`${field} is not a valid public key`, "INVALID_PUBLIC_KEY");
-  }
-  // The signature scheme is fixed. Node would otherwise verify with whatever
-  // kind of key it was handed (RSA, P-256, Ed448).
-  if (key.asymmetricKeyType !== "ed25519") {
-    throw new FiberOfferError(`${field} must be an Ed25519 key`, "INVALID_KEY_TYPE");
-  }
-  return key;
+  return ed25519PublicKeyFromPem(requiredString(publicKeyPem, field), field);
 }
 
+// The 32-byte seed of an Ed25519 private key given as PKCS #8 PEM.
 function ed25519PrivateKey(privateKeyPem, field) {
-  let key;
-  try {
-    key = createPrivateKey(privateKeyPem);
-  } catch {
-    throw new FiberOfferError(`${field} is not a valid private key`, "INVALID_PRIVATE_KEY");
-  }
-  if (key.asymmetricKeyType !== "ed25519") {
-    throw new FiberOfferError(`${field} must be an Ed25519 key`, "INVALID_KEY_TYPE");
-  }
-  return key;
+  return ed25519SeedFromPem(privateKeyPem, field);
 }
 
 // The one spelling of a public key in an offer: the PEM of its
 // SubjectPublicKeyInfo, with no surrounding whitespace.
 function normalizePublicKey(value) {
-  return ed25519PublicKey(value, "public_key").export({ type: "spki", format: "pem" }).trim();
+  return ed25519PublicKeyPem(ed25519PublicKey(value, "public_key")).trim();
 }
 
 // Every resolver the offer names, in the order a payer tries them:
@@ -811,7 +814,7 @@ function isLoopbackHost(hostname) {
 
 function normalizeDescription(value) {
   const description = optionalString(value, "description");
-  if (description !== undefined && Buffer.byteLength(description) > OFFER_LIMITS.description_bytes) {
+  if (description !== undefined && utf8Length(description) > OFFER_LIMITS.description_bytes) {
     throw new FiberOfferError(
       `description is longer than ${OFFER_LIMITS.description_bytes} bytes`,
       "DESCRIPTION_TOO_LONG",
@@ -974,7 +977,7 @@ function assertSignableJson(value, field, maxBytes, options = {}) {
   for (const signedField of options.eachField ? Object.values(value) : [value]) walk(signedField, 0);
 
   // Also refuses anything that is not JSON at all (functions, class instances).
-  const bytes = Buffer.byteLength(canonicalStringify(value));
+  const bytes = utf8Length(canonicalStringify(value));
   if (bytes > maxBytes) {
     throw new FiberOfferError(`${field} is larger than ${maxBytes} bytes`, "OFFER_FIELD_TOO_LARGE", {
       field,
