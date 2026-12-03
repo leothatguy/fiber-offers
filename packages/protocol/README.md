@@ -12,7 +12,9 @@ and asset validation, recurrence policy, and signed revocations.
 npm install @fiber-offers/protocol
 ```
 
-Node.js 22.20 or newer (24.5 or newer on Node 24) is required.
+Node.js 22.20 or newer (24.5 or newer on Node 24) is required. The package also
+runs in browsers and React Native without Node polyfills: its cryptography is
+pure JavaScript from the noble libraries.
 
 ## Example
 
