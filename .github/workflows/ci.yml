@@ -79,24 +79,20 @@ jobs:
       TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/fiber_offers_test
       TEST_REDIS_URL: redis://127.0.0.1:6379/15
     steps:
+      # The runner image has PostgreSQL 16 installed, the version the Compose
+      # stack runs. Redis is not on the image, so it runs from its smallest
+      # image. As service containers the two took 15 to 24 seconds of every
+      # job. Both are started here and left to come up while the code is
+      # checked out and installed; "PostgreSQL and Redis are ready" waits.
+      - name: Start PostgreSQL and Redis
+        run: |
+          sudo systemctl start --no-block postgresql.service
+          nohup docker run --detach --name redis --publish 127.0.0.1:6379:6379 redis:7-alpine \
+            > "$RUNNER_TEMP/redis-start.log" 2>&1 &
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      # The runner image has PostgreSQL 16 installed, the version the Compose
-      # stack runs, and starting it takes a few seconds. As service containers,
-      # PostgreSQL and Redis took 15 to 24 seconds of every job. Redis is not
-      # on the image, so it runs from its smallest image.
-      - name: PostgreSQL and Redis
-        run: |
-          docker run --detach --name redis --publish 127.0.0.1:6379:6379 redis:7-alpine
-          sudo systemctl start postgresql.service
-          timeout 30 bash -c 'until pg_isready --quiet; do sleep 0.5; done'
-          cd /tmp
-          sudo -u postgres psql --no-psqlrc --quiet --set ON_ERROR_STOP=1 \
-            --command "ALTER USER postgres PASSWORD 'postgres'" \
-            --command "CREATE DATABASE fiber_offers_test"
-          timeout 30 bash -c 'until docker exec redis redis-cli ping 2>/dev/null | grep -q PONG; do sleep 0.2; done'
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -112,6 +108,21 @@ jobs:
         run: python3 -c "import cryptography" || (sudo apt-get update -q && sudo apt-get install -y -q python3-cryptography)
 
       - run: npm ci
+
+      - name: PostgreSQL and Redis are ready
+        run: |
+          if ! timeout 60 bash -c 'until pg_isready --quiet; do sleep 0.5; done'; then
+            sudo systemctl status 'postgresql*' --no-pager || true
+            exit 1
+          fi
+          if ! timeout 60 bash -c 'until docker exec redis redis-cli ping 2>/dev/null | grep -q PONG; do sleep 0.2; done'; then
+            cat "$RUNNER_TEMP/redis-start.log" || true
+            exit 1
+          fi
+          cd /tmp
+          sudo -u postgres psql --no-psqlrc --quiet --set ON_ERROR_STOP=1 \
+            --command "ALTER USER postgres PASSWORD 'postgres'" \
+            --command "CREATE DATABASE fiber_offers_test"
 
       - name: Create the database tables
         run: npm run db:migrate
