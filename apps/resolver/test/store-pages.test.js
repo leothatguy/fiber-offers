@@ -2,8 +2,12 @@
 // offer's whole history. Every case runs against the in-memory store and, when
 // TEST_DATABASE_URL is set, against PostgreSQL in a schema of its own.
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { ckb, connectionString, eachBackend as each, invoice, postgresSkip, registerOffer, tick } from "./helpers/store-backends.js";
+import { InMemoryOfferStore, JsonOfferStore } from "../src/store.js";
+import { ckb, connectionString, eachBackend as each, invoice, postgresSkip, registerOffer } from "./helpers/store-backends.js";
 import { isolatedPostgresStore } from "./helpers/isolated-postgres.js";
 
 // Follows next_cursor to the end and returns the pages.
@@ -77,7 +81,6 @@ each("an offer's resolutions and events are paged within that offer only", async
   const webhook = await store.addWebhook(offer.offer_id, { url: "https://merchant.example/hook", events: ["invoice.created"], secret: "whsec_test" });
   const events = [];
   for (let index = 0; index < 3; index += 1) {
-    await tick();
     events.push((await store.addWebhookEvent(offer.offer_id, { type: "invoice.created", payload: { index } })).id);
   }
   await store.addWebhookEvent(other.offer_id, { type: "invoice.created", payload: {} });
@@ -150,6 +153,54 @@ each("totals are counted and summed by status and asset, beyond what a number ca
   ].sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))));
   assert.deepEqual(await store.resolutionTotals(`0x${"0".repeat(64)}`), []);
 });
+
+// The in-memory and file stores stamp records to the millisecond. Here the
+// clock is held still, so every record gets the same millisecond, and the
+// lists must still give them in the order they were made: an invoice's "paid"
+// event never before its "created" one. (PostgreSQL stamps each row with its
+// transaction's start, to the microsecond.)
+for (const [name, open] of [
+  ["memory", async () => ({ store: new InMemoryOfferStore(), async close() {} })],
+  [
+    "file",
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), "fiber-offers-order-"));
+      return { store: new JsonOfferStore(join(directory, "offers.json")), close: () => rm(directory, { recursive: true, force: true }) };
+    }
+  ]
+]) {
+  test(`${name}: records made in the same millisecond are listed in the order they were made`, async (t) => {
+    const frozen = Date.now();
+    t.mock.method(Date, "now", () => frozen);
+    const { store, close } = await open();
+    try {
+      const offers = [];
+      for (let index = 0; index < 4; index += 1) offers.push((await registerOffer(store)).offer_id);
+      const [offerId] = offers;
+      const invoices = [];
+      for (let index = 0; index < 4; index += 1) invoices.push((await invoice(store, { offer_id: offerId }, `same-${index}`)).id);
+      const events = [];
+      for (const type of ["invoice.created", "invoice.paid", "invoice.created", "invoice.paid"]) {
+        events.push((await store.addWebhookEvent(offerId, { type, payload: {} })).id);
+      }
+
+      const lists = [
+        [offers, (options) => store.listOffersPage(options), (entry) => entry.offer.offer_id],
+        [invoices, (options) => store.listResolutionsPage(offerId, options), (record) => record.id],
+        [events, (options) => store.listWebhookEventsPage(offerId, options), (event) => event.id]
+      ];
+      for (const [made, readPage, idOf] of lists) {
+        assert.deepEqual((await readPage({})).items.map(idOf), made);
+        assert.deepEqual((await readPage({ order: "desc" })).items.map(idOf), made.slice().reverse());
+        // A cursor taken between two of them carries on from the right one.
+        const first = await readPage({ limit: 1 });
+        assert.deepEqual((await readPage({ cursor: first.next_cursor })).items.map(idOf), made.slice(1));
+      }
+    } finally {
+      await close();
+    }
+  });
+}
 
 test("postgresql: pages and lookups read their indexes", { skip: postgresSkip }, async () => {
   const database = await isolatedPostgresStore(connectionString);

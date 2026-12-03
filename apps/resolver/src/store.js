@@ -34,7 +34,7 @@ export class InMemoryOfferStore {
 
   async upsertOffer(offer, encodedOffer, options = {}) {
     await this.load();
-    const now = new Date().toISOString();
+    const now = storeTime();
     const previous = this.state.offers[offer.offer_id];
     const entry = {
       offer,
@@ -114,7 +114,7 @@ export class InMemoryOfferStore {
 
     this.state.usernames[normalized] = {
       offer_id: offerId,
-      created_at: this.state.usernames[normalized]?.created_at ?? new Date().toISOString()
+      created_at: this.state.usernames[normalized]?.created_at ?? storeTime()
     };
 
     if (!options.skipSave) await this.save();
@@ -134,7 +134,7 @@ export class InMemoryOfferStore {
     entry.disabled = true;
     entry.revoked_at = new Date(revocation.revoked_at * 1000).toISOString();
     entry.revocation = revocation;
-    entry.updated_at = new Date().toISOString();
+    entry.updated_at = storeTime();
     await this.save();
     return clone(entry);
   }
@@ -151,7 +151,7 @@ export class InMemoryOfferStore {
       throw storeError("offer is revoked and cannot be paid already", "OFFER_REVOKED", 409);
     }
     if (entry.operator_disabled) return clone(entry);
-    const now = new Date().toISOString();
+    const now = storeTime();
     entry.disabled = true;
     entry.operator_disabled = withoutUndefined({
       disabled_at: now,
@@ -175,7 +175,7 @@ export class InMemoryOfferStore {
     if (!entry.operator_disabled) return clone(entry);
     delete entry.operator_disabled;
     entry.disabled = false;
-    entry.updated_at = new Date().toISOString();
+    entry.updated_at = storeTime();
     await this.save();
     return clone(entry);
   }
@@ -224,7 +224,7 @@ export class InMemoryOfferStore {
 
     const recurrence = assertInvoiceCapacity(entry.offer, input.request, records);
 
-    const createdAt = new Date().toISOString();
+    const createdAt = storeTime();
     const record = {
       id: `res_${randomUUID()}`,
       offer_id: offerId,
@@ -250,7 +250,7 @@ export class InMemoryOfferStore {
     if (!record || record.status !== "invoice_pending") {
       throw storeError("invoice reservation is not pending", "INVOICE_RESERVATION_NOT_PENDING", 409);
     }
-    const now = new Date().toISOString();
+    const now = storeTime();
     record.status = "invoice_created";
     record.invoice = invoice;
     record.reservation_expires_at = undefined;
@@ -274,7 +274,7 @@ export class InMemoryOfferStore {
       throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
     }
 
-    const now = new Date().toISOString();
+    const now = storeTime();
     const status = resolution.status ?? "invoice_created";
     const record = {
       id: `res_${randomUUID()}`,
@@ -440,7 +440,7 @@ export class InMemoryOfferStore {
       return { applied: false, record: clone(record) };
     }
 
-    const now = new Date().toISOString();
+    const now = storeTime();
     const statusEvent = {
       status: update.status,
       at: now,
@@ -490,7 +490,7 @@ export class InMemoryOfferStore {
       throw storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
     }
 
-    const now = new Date().toISOString();
+    const now = storeTime();
     const record = {
       id: `wh_${randomUUID()}`,
       offer_id: offerId,
@@ -534,7 +534,7 @@ export class InMemoryOfferStore {
       webhook.secret = update.secret;
       webhook.secret_hint = webhookSecretHint(update.secret);
     }
-    webhook.updated_at = new Date().toISOString();
+    webhook.updated_at = storeTime();
 
     await this.save();
     return clone(webhook);
@@ -564,7 +564,7 @@ export class InMemoryOfferStore {
       if (webhook.disabled) return false;
       return targetWebhookIds ? targetWebhookIds.has(webhook.id) : webhook.events.includes(event.type);
     });
-    const now = new Date().toISOString();
+    const now = storeTime();
     const record = {
       id: `evt_${randomUUID()}`,
       offer_id: offerId,
@@ -680,7 +680,7 @@ export class InMemoryOfferStore {
       throw storeError("webhook delivery does not exist", "WEBHOOK_DELIVERY_NOT_FOUND", 404);
     }
 
-    const now = new Date().toISOString();
+    const now = storeTime();
     delivery.status = update.status;
     delivery.attempts = (delivery.attempts ?? 0) + 1;
     delivery.updated_at = now;
@@ -710,7 +710,7 @@ export class InMemoryOfferStore {
       scope: input.scope,
       secret_hash: input.secret_hash,
       created_by: input.created_by,
-      created_at: new Date().toISOString(),
+      created_at: storeTime(),
       expires_at: input.expires_at
     });
     this.state.api_keys[input.id] = key;
@@ -738,7 +738,7 @@ export class InMemoryOfferStore {
     const key = this.state.api_keys[keyId];
     if (!key) throw storeError("key_id was not found", "KEY_NOT_FOUND", 404);
     if (!key.revoked_at) {
-      key.revoked_at = new Date().toISOString();
+      key.revoked_at = storeTime();
       if (options.revokedBy !== undefined) key.revoked_by = options.revokedBy;
       await this.save();
     }
@@ -788,7 +788,7 @@ export class InMemoryOfferStore {
     await this.load();
     const session = this.state.operator_sessions[sessionId];
     if (!session || session.revoked_at) return false;
-    session.revoked_at = new Date().toISOString();
+    session.revoked_at = storeTime();
     await this.save();
     return true;
   }
@@ -1008,6 +1008,19 @@ export function decodeCursor(cursor) {
     // Reported below.
   }
   throw storeError("cursor is not one this resolver issued", "INVALID_CURSOR", 400);
+}
+
+// The time this store writes on a record, later than any it wrote before.
+// Pages list records by created_at and then by ID, so two records stamped in
+// the same millisecond would be ordered by their random IDs, and an invoice's
+// "paid" event could be listed before its "created" one. A stamp that would
+// not be later than the last one is set a millisecond past it instead. That
+// runs ahead of the clock only while records are made faster than one per
+// millisecond, and catches up as soon as they are not.
+let lastStoreTime = 0;
+function storeTime() {
+  lastStoreTime = Math.max(Date.now(), lastStoreTime + 1);
+  return new Date(lastStoreTime).toISOString();
 }
 
 // One page of `items` ordered by `keyOf(item)`, a [created_at, id] pair.
