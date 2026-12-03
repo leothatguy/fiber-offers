@@ -177,7 +177,9 @@ jobs:
           test "$(docker inspect --format '{{.State.ExitCode}}' resolver)" = "0"
           docker start resolver
           offer_id="$(jq -r .offer_id check.json)"
-          curl --fail --silent --show-error --retry 20 --retry-delay 1 --retry-connrefused \
+          # Docker's port forwarder accepts the connection before Node listens
+          # and then resets it, which --retry-connrefused does not cover.
+          curl --fail --silent --show-error --retry 20 --retry-delay 1 --retry-all-errors \
             "http://127.0.0.1:8787/offers/$offer_id" | jq --exit-status '.offer.offer_id == $id and .revoked_at != null' --arg id "$offer_id"
 
       - name: Logs of the single container
