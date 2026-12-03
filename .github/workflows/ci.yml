@@ -13,7 +13,7 @@
 #     and open the pull request when the work is ready.
 #   - A pull request that changes nothing a test reads does not start it.
 #
-#   pull request      Node 22.12.0, the oldest release supported, and Node 26
+#   pull request      Node 22.20.0, the oldest release supported, and Node 26
 #   weekly, by hand   the same and Node 24
 #
 # The audit is a step of the Node 26 job, not a job of its own. The Docker
@@ -74,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ${{ fromJSON(github.event_name == 'pull_request' && '["22.12.0", "26"]' || '["22.12.0", "24", "26"]') }}
+        node: ${{ fromJSON(github.event_name == 'pull_request' && '["22.20.0", "26"]' || '["22.20.0", "24", "26"]') }}
     env:
       TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/fiber_offers_test
       TEST_REDIS_URL: redis://127.0.0.1:6379/15

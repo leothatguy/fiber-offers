@@ -62,7 +62,7 @@ Package documentation is available directly on GitHub:
 
 ## Quick Start
 
-Requires Node.js 22.12 or newer.
+Requires Node.js 22.20 or newer (24.5 or newer on Node 24).
 
 ```bash
 npm install
