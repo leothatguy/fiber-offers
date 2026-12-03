@@ -84,14 +84,42 @@ export interface FiberOfferMetadata {
 }
 
 /**
- * `extensions`: content a reader may ignore. The format defines one member,
+ * `extensions`: content a reader may ignore. The format defines two members.
  * `fallback_resolvers`: 1 to 4 more resolvers, run by the merchant against the
  * same node and records as `resolver_url`, tried in order when it cannot be
- * reached. Each is written as `resolver_url` must be.
+ * reached. Each is written as `resolver_url` must be. `pq_key`: the
+ * post-quantum key of a hybrid offer (specification 2.9).
  */
 export interface FiberOfferExtensions {
   fallback_resolvers?: string[];
+  pq_key?: PqKeyCommitment;
   [key: string]: unknown;
+}
+
+/** The post-quantum signature algorithm of a hybrid offer key. */
+export const PQ_ALGORITHM: "ML-DSA-65";
+
+/** `extensions.pq_key`: the ML-DSA-65 key a hybrid offer commits to, by its base64url SHA-256. */
+export interface PqKeyCommitment {
+  alg: typeof PQ_ALGORITHM;
+  hash: string;
+}
+
+/**
+ * A hybrid offer's post-quantum proof (specification 4.5): the ML-DSA-65 public
+ * key and its signature, both base64url. It travels beside the offer.
+ */
+export interface OfferPqProof {
+  alg: typeof PQ_ALGORITHM;
+  public_key: string;
+  signature: string;
+}
+
+/** A hybrid offer's revocation also carries this (specification 12). */
+export interface RevocationPqSignature {
+  alg: typeof PQ_ALGORITHM;
+  public_key: string;
+  value: string;
 }
 
 export interface FiberOfferInput {
@@ -142,6 +170,8 @@ export interface SignedFiberOffer extends UnsignedFiberOffer {
 
 export interface OfferVerificationOk {
   ok: true;
+  /** True when a hybrid offer, revocation or subscription was verified with both of its keys. */
+  post_quantum?: true;
 }
 
 export interface OfferVerificationFailure {
@@ -158,6 +188,8 @@ export interface OfferRevocation {
   node_id: string;
   revoked_at: number;
   reason?: string;
+  /** Present on a hybrid offer's revocation, and covered by `signature`. */
+  pq_signature?: RevocationPqSignature;
   signature: FiberOfferSignature;
 }
 
@@ -175,20 +207,32 @@ export interface SignedRecurrenceRequest extends ResolutionRequestInput {
   amount: string;
   asset: FiberAsset;
   recurrence_cycle: number;
-  /** `subscriptionId(subscriber_public_key)`. */
+  /** `subscriptionId(subscriber_public_key, subscriber_pq_public_key)`. */
   approval_id: string;
   subscriber_public_key: string;
   subscriber_signature: string;
+  /** A hybrid subscription's ML-DSA-65 key, base64url. */
+  subscriber_pq_public_key?: string;
+  /** Its ML-DSA-65 signature over the same bytes as `subscriber_signature`, base64url. */
+  subscriber_pq_signature?: string;
 }
 
 export const RECURRENCE_REQUEST_SCHEME: "fiberoffer-recurrence-v1";
-/** The subscription ID for a subscriber's Ed25519 public key (`sub_` + 40 hex). */
-export function subscriptionId(publicKeyPem: string): string;
-/** Adds `approval_id`, `subscriber_public_key` and `subscriber_signature` to a cycle request. */
+/**
+ * The subscription ID (`sub_` + 40 hex) for a subscriber's Ed25519 public key,
+ * and for a hybrid subscription its ML-DSA-65 public key too (base64url or bytes).
+ */
+export function subscriptionId(publicKeyPem: string, pqPublicKey?: string | Uint8Array): string;
+/**
+ * Adds `approval_id`, `subscriber_public_key` and `subscriber_signature` to a
+ * cycle request; with a hybrid key, `subscriber_pq_public_key` and
+ * `subscriber_pq_signature` too.
+ */
 export function signRecurrenceRequest(
   offer: SignedFiberOffer,
   request: ResolutionRequestInput & { recurrence_cycle: number },
-  subscriberPrivateKeyPem: string
+  subscriberPrivateKeyPem: string,
+  options?: PqSigningOptions
 ): SignedRecurrenceRequest;
 /** Checks the subscription proof on a cycle request. Payment history is the resolver's to check. */
 export function verifyRecurrenceRequest(offer: SignedFiberOffer, request: ResolutionRequestInput): OfferVerificationResult;
@@ -199,11 +243,23 @@ export interface ValidatedResolutionRequest {
 }
 
 export interface OfferKeyPair {
+  /** The Ed25519 private key; for a hybrid key, followed by the ML-DSA-65 private key, each a PKCS #8 PEM block. */
   privateKeyPem: string;
+  /** The Ed25519 public key, as an offer's `public_key` carries it. */
   publicKeyPem: string;
+  /** A hybrid key's ML-DSA-65 public key, base64url. */
+  pqPublicKey?: string;
 }
 
-export function generateOfferKeyPair(): OfferKeyPair;
+/** With `postQuantum: true`, a hybrid key: Ed25519 and ML-DSA-65. */
+export function generateOfferKeyPair(options?: { postQuantum?: boolean }): OfferKeyPair;
+/** What `extensions.pq_key` carries for an ML-DSA-65 public key (base64url or bytes). */
+export function pqKeyCommitment(pqPublicKey: string | Uint8Array): PqKeyCommitment;
+
+export interface PqSigningOptions {
+  /** Sign with FIPS 204's deterministic variant (for test vectors). Signing is hedged otherwise. */
+  deterministic?: boolean;
+}
 /** A copy with every object's members sorted, for display. Hash and sign `canonicalStringify`, not this. */
 export function canonicalize<T>(value: T): T;
 /**
@@ -232,21 +288,35 @@ export interface BuildOfferOptions {
 export function buildUnsignedOffer(input: FiberOfferInput, options?: BuildOfferOptions): UnsignedFiberOffer;
 /** Throws `INVALID_KEY_TYPE` unless the key is Ed25519. */
 export function signOffer(unsignedOffer: UnsignedFiberOffer, privateKeyPem: string): SignedFiberOffer;
+/**
+ * With a hybrid key the offer commits to its ML-DSA-65 key in
+ * `extensions.pq_key`, unless `options.postQuantum` is false.
+ */
 export function createSignedOffer(
   input: FiberOfferInput,
   privateKeyPem: string,
-  options?: BuildOfferOptions
+  options?: BuildOfferOptions & { postQuantum?: boolean }
 ): SignedFiberOffer;
+/** The post-quantum proof of a hybrid offer, made with the hybrid key that signed it. */
+export function createOfferProof(offer: SignedFiberOffer, privateKeyPem: string, options?: PqSigningOptions): OfferPqProof;
+export interface VerifyOfferOptions {
+  /** The offer's post-quantum proof. Required for a hybrid offer (`PQ_PROOF_REQUIRED` without it). */
+  pqProof?: OfferPqProof | null;
+  /** Refuse an offer that names no post-quantum key (`PQ_KEY_REQUIRED`). */
+  requirePostQuantum?: boolean;
+}
 /**
- * Returns `{ ok: false, code }` when the ID or signature does not check out.
+ * Returns `{ ok: false, code }` when the ID or a signature does not check out.
  * Throws `FiberOfferError` when the offer is malformed or not in canonical
- * form (`NON_CANONICAL_OFFER`, `UNKNOWN_OFFER_FIELD`, `INVALID_KEY_TYPE`, ...).
+ * form (`NON_CANONICAL_OFFER`, `UNKNOWN_OFFER_FIELD`, `INVALID_KEY_TYPE`,
+ * `INVALID_PQ_KEY`, ...).
  */
-export function verifyOffer(offer: SignedFiberOffer): OfferVerificationResult;
+export function verifyOffer(offer: SignedFiberOffer, options?: VerifyOfferOptions): OfferVerificationResult;
+/** For a hybrid offer the revocation carries `pq_signature`, and the private key must be the hybrid key. */
 export function createOfferRevocation(
   offer: SignedFiberOffer,
   privateKeyPem: string,
-  input?: { revoked_at?: IntegerLike; reason?: string }
+  input?: { revoked_at?: IntegerLike; reason?: string } & PqSigningOptions
 ): OfferRevocation;
 export function verifyOfferRevocation(
   offer: SignedFiberOffer,
