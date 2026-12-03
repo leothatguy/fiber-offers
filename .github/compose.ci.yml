@@ -1,0 +1,25 @@
+# Read by the Docker workflow only, on top of docker-compose.yml.
+#
+# The stack's services wait for one another's health checks, which run every 5
+# or 10 seconds. That suits a running stack and is slow for one that is
+# starting: the waits between checks held the job for 20 seconds. Here the
+# checks run every second while a service starts and at their usual pace
+# afterwards. The checks themselves are those of docker-compose.yml.
+#
+# start_interval needs Docker Engine 25 or newer, which is why this is not in
+# docker-compose.yml itself.
+x-while-starting: &while-starting
+  start_period: 30s
+  start_interval: 1s
+
+services:
+  postgres:
+    healthcheck: *while-starting
+  redis:
+    healthcheck: *while-starting
+  fiber-offers:
+    healthcheck: *while-starting
+  fiber-rpc-proxy:
+    healthcheck: *while-starting
+  fiber-rpc-host-relay:
+    healthcheck: *while-starting
