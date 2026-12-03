@@ -454,6 +454,44 @@ All API replicas are stateless. PostgreSQL owns offer, address, resolution,
 idempotency, recurrence-cycle, webhook, outbox, operator key and sign-in session
 state. Redis owns distributed rate-limit counters and BullMQ scheduling state.
 
+## TLS and post-quantum key exchange
+
+Serve the resolver over HTTPS. The included host configuration,
+[`deploy/nginx-host-https.conf`](../deploy/nginx-host-https.conf), terminates
+TLS in front of the Compose gateway with a Let's Encrypt certificate.
+
+It also prefers the hybrid post-quantum key exchange X25519MLKEM768
+([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024)): an X25519 exchange and
+an ML-KEM-768 encapsulation, combined, so the session keys stay secret unless
+both are broken. Anyone can record encrypted traffic today and keep it until a
+quantum computer can break X25519; what a resolver's traffic reveals (who asks
+to pay which offer, how much, and when) should not become readable then.
+
+```nginx
+ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1;
+```
+
+- **It needs OpenSSL 3.5 or newer** on the host. Check with `openssl version`.
+  With an older OpenSSL, `nginx -t` refuses the line; upgrade, or remove
+  `X25519MLKEM768:` until you can. Amazon Linux 2023 ships OpenSSL 3.5 from
+  release 2023.10.20260330. If a check below still shows X25519 there, apply
+  the system's post-quantum policy, `sudo update-crypto-policies --set DEFAULT:PQ`,
+  as [AWS describes](https://docs.aws.amazon.com/linux/al2023/ug/crypto-policies-pq.html).
+- **Clients pick it on their own.** Chrome 131, Firefox 132, Safari 26, and
+  Node.js 22.20 and 24.5 or newer (the versions this project supports) offer it
+  by default. A client without it falls back to X25519, so nothing breaks.
+- **Check what a client gets.** `openssl s_client -connect offers.merchant.example:443 -groups X25519MLKEM768 </dev/null`
+  should show `Negotiated TLS1.3 group: X25519MLKEM768`. In nginx's access log
+  the variable `$ssl_curve` names the group of each connection.
+- **The resolver's own connections** (webhooks to merchants, a remote Fiber RPC
+  over HTTPS) go out through Node.js, which offers the hybrid group by default.
+  The image runs Node.js 24, and CI checks that it does.
+- **Certificates are still classical.** No public certificate authority issues
+  post-quantum certificates yet. A certificate only has to resist forgery while
+  it is valid, so this matters once quantum computers exist, not before;
+  [Let's Encrypt plans](https://letsencrypt.org/2026/06/03/pq-certs) are the
+  thing to follow.
+
 ## Public URL and reverse proxies
 
 Set `RESOLVER_PUBLIC_URL` to the address others reach the resolver at. Every link
@@ -873,4 +911,4 @@ For a public demo:
 
 - Centralized metrics, tracing, and alerting for API, queue, database, and Fiber RPC health.
 - Managed secret rotation and encrypted backups.
-- Production TLS certificates and ingress policy; the included Nginx config is HTTP-only.
+- Post-quantum TLS certificates, once public certificate authorities issue them (see [TLS and post-quantum key exchange](#tls-and-post-quantum-key-exchange)).

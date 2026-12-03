@@ -9,10 +9,16 @@ backends, payer services, wallets, and operational tooling.
 npm install @fiber-offers/sdk
 ```
 
-The core SDK is ESM and requires Node.js 22.12 or newer. TypeScript declarations
-ship with the package; no separate `@types` package is needed, and they do not
-depend on the DOM or Node type libraries. The declarations are checked on every
-test run against the code and against what the reference resolver returns.
+The core SDK is ESM and requires Node.js 22.20 or newer (24.5 or newer on
+Node 24). Those releases offer the hybrid post-quantum key exchange
+X25519MLKEM768 on every HTTPS connection by default, as current browsers do, so
+what a wallet asks a resolver for cannot be recorded now and read later with a
+quantum computer.
+
+TypeScript declarations ship with the package; no separate `@types` package is
+needed, and they do not depend on the DOM or Node type libraries. The
+declarations are checked on every test run against the code and against what
+the reference resolver returns.
 
 ## What the SDK connects
 

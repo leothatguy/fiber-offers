@@ -29,7 +29,7 @@ network operations.
 npm install @fiber-offers/protocol
 ```
 
-The package is ESM and requires Node.js 22.12 or newer.
+The package is ESM and requires Node.js 22.20 or newer (24.5 or newer on Node 24).
 
 ## Create and encode an offer
 

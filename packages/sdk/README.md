@@ -12,7 +12,7 @@ topology, synchronize settlement, and run payer-owned recurring approvals.
 npm install @fiber-offers/sdk
 ```
 
-Node.js 22.12 or newer is required for the core cryptographic offer operations.
+Node.js 22.20 or newer (24.5 or newer on Node 24) is required for the core cryptographic offer operations.
 
 ## Resolver client
 
