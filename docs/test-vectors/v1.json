@@ -1,7 +1,7 @@
 {
   "title": "Fiber Offers v1 conformance test vectors",
   "format": "fiberoffer-v1",
-  "vectors_version": 3,
+  "vectors_version": 4,
   "notes": [
     "Every value here is fixed. An implementation conforms when it reproduces each output and refuses each invalid case.",
     "Error codes are those of the reference implementation (@fiber-offers/protocol). Another implementation must refuse the same cases; matching the code is recommended, not required.",
@@ -787,6 +787,34 @@
         "signature": {
           "scheme": "ed25519",
           "value": "jWDYROKPKAxlwb7g6jZLVGM2ag2gYzspuiu8sPqh9UW75cqAkqLdLabCTo9H_INZVzPhX5FhR0vuhgBdelM8Cw"
+        }
+      },
+      "error": "INVALID_SIGNATURE"
+    },
+    {
+      "name": "offer key of small order",
+      "note": "The key is the identity point, under which R = identity, S = 0 is a signature of every message. A verifier that does not refuse small-order keys accepts it (OpenSSL 3.0 does).",
+      "offer": {
+        "scheme": "fiberoffer-v1",
+        "version": 1,
+        "network": "testnet",
+        "node_id": "02abababababababababababababababababababababababababababababababab",
+        "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n-----END PUBLIC KEY-----",
+        "resolver_url": "https://offers.merchant.example",
+        "description": "Coffee checkout",
+        "assets": [
+          {
+            "asset_type": "ckb",
+            "symbol": "CKB"
+          }
+        ],
+        "amount_min": "100000000",
+        "amount_max": "100000000",
+        "single_use": false,
+        "offer_id": "0x2689f8f3d37baf871512881cc6775dbbef5a64b58db791a3fd18b53d92a49db2",
+        "signature": {
+          "scheme": "ed25519",
+          "value": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         }
       },
       "error": "INVALID_SIGNATURE"

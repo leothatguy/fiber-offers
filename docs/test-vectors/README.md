@@ -41,7 +41,7 @@ rules and the CKB type script hash are each a short function.
 | `type_script_hashes` | 3 | A CKB script and the `type_script_hash` an offer carries for it |
 | `valid_offers` | 14 | For each offer: the ID preimage, the ID, the signing payload, the signature, the canonical JSON, and the encoded form in lowercase and uppercase |
 | `normalization` | 1 | Loosely written input and the offer ID it must normalize to |
-| `invalid_offers` | 41 | Offers that must be refused, most of them validly signed: non-canonical spellings, a P-256 key, unknown fields, contradictory terms, content nested too deep, malformed fallback resolver lists, a malformed signature object, an unsigned `__proto__` member |
+| `invalid_offers` | 42 | Offers that must be refused, most of them validly signed: non-canonical spellings, a P-256 key, a key of small order, unknown fields, contradictory terms, content nested too deep, malformed fallback resolver lists, a malformed signature object, an unsigned `__proto__` member |
 | `invalid_encoded_offers` | 11 | Strings that must be refused: damaged, mixed case, another prefix, a body that is not the canonical JSON |
 | `resolution_requests` | 11 | A request against an offer at a given time, and what it resolves to or why it is refused |
 | `revocations` | 7 | Revocation proofs at a given time, and whether they hold |
@@ -70,7 +70,9 @@ something open, or for a part of it added since that readers may ignore;
 four cases at the nesting-depth limit and changed no earlier case.
 Revision 3 added the fallback resolvers of specification 2.8 (one valid offer,
 seven invalid ones and the `fallback_resolvers` limit) and changed no earlier
-case. `scripts/generate-test-vectors.js` documents how it was produced and
+case. Revision 4 added an offer whose key is a point of small order, carrying
+the one signature that verifies under it for every message (specification
+4.2), and changed no earlier case. `scripts/generate-test-vectors.js` documents how it was produced and
 reproduces it byte for byte. It keeps the one vector that cannot be
 regenerated identically (the P-256 signature, which is randomized) from the
 committed file.

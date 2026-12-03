@@ -204,7 +204,40 @@ def ed25519_spki_from_pem(pem, canonical_spelling):
     return der
 
 
+ED25519_P = 2 ** 255 - 19
+# The encodings of the eight points of small order. Under such a key,
+# R = identity and S = 0 is a signature of every message, so section 4.2
+# refuses them. OpenSSL 3.0 does not, which is why this is checked here.
+SMALL_ORDER_ENCODINGS = {
+    bytes.fromhex(value)
+    for value in (
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    )
+}
+
+
+def ed25519_key_usable(raw):
+    """Whether a 32-byte public key may verify anything: a canonical encoding
+    (y below p; x = 0 never written with its sign bit) of a point not of small
+    order."""
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    if y >= ED25519_P:
+        return False
+    if raw[31] & 0x80 and y in (1, ED25519_P - 1):
+        return False
+    return raw not in SMALL_ORDER_ENCODINGS
+
+
 def ed25519_verify(spki_der, message, signature):
+    if not ed25519_key_usable(spki_der[-32:]):
+        return False
     try:
         Ed25519PublicKey.from_public_bytes(spki_der[-32:]).verify(signature, message.encode("utf-8"))
         return True
