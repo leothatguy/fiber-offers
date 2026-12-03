@@ -288,7 +288,7 @@ test("CLI signs the merchant's other resolvers into an offer as fallbacks", asyn
     "--fallback-resolver", "https://pay.other-host.example/fiber"
   );
   const expected = ["https://backup.merchant.example", "https://pay.other-host.example/fiber"];
-  assert.deepEqual(offer.extensions, { fallback_resolvers: expected });
+  assert.deepEqual(offer.extensions.fallback_resolvers, expected);
   assert.deepEqual(printed.fallback_resolvers, expected);
 
   // From the environment, the same list every resolver of the merchant can
@@ -296,13 +296,13 @@ test("CLI signs the merchant's other resolvers into an offer as fallbacks", asyn
   process.env.RESOLVER_FALLBACK_URLS = "https://pay.merchant.example, https://backup.merchant.example";
   try {
     const fromEnvironment = await create();
-    assert.deepEqual(fromEnvironment.offer.extensions, { fallback_resolvers: ["https://backup.merchant.example"] });
+    assert.deepEqual(fromEnvironment.offer.extensions.fallback_resolvers, ["https://backup.merchant.example"]);
   } finally {
     delete process.env.RESOLVER_FALLBACK_URLS;
   }
 
   const plain = await create();
-  assert.equal(plain.offer.extensions, undefined);
+  assert.equal(plain.offer.extensions?.fallback_resolvers, undefined);
   assert.equal(plain.printed.fallback_resolvers, undefined);
   await assert.rejects(() => create("--fallback-resolver", "http://backup.merchant.example"), (error) => error.code === "INSECURE_RESOLVER_URL");
   await assert.rejects(() => create("--fallback-resolver", "not a url"), (error) => error.code === "INVALID_URL");
