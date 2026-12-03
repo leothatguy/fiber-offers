@@ -382,7 +382,7 @@ docker compose exec fiber-offers node scripts/running-resolver-check.js \
 ```
 
 CI runs it against the image on its own and against the whole Compose stack
-(`.github/workflows/ci.yml`).
+(`.github/workflows/docker.yml`).
 
 ### Secret encryption and key rotation
 

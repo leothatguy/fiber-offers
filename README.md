@@ -137,10 +137,13 @@ missing:
 TEST_DATABASE_URL=postgresql://... TEST_REDIS_URL=redis://... npm test
 ```
 
-The [CI workflow](.github/workflows/ci.yml) runs the suite on each supported
-Node line with all of them present and fails if any test is skipped. It also
-builds the Docker image and uses the whole Compose stack from outside. The live
-check above is not part of it: it needs funded nodes.
+The [CI workflow](.github/workflows/ci.yml) runs the suite on pull requests, on
+the oldest and the newest supported Node release, with all of them present, and
+fails if any test is skipped. A [second workflow](.github/workflows/docker.yml)
+builds the Docker image and uses the whole Compose stack from outside when a
+pull request changes what goes into them. Both also run once a week on `main`
+and can be started by hand from the Actions tab. The live check above is not
+part of either: it needs funded nodes.
 
 `dev:mock`, `dev:fiber:local`, `dev:fiber:pair` and `stack:up` start the
 resolver in demo mode (`RESOLVER_DEMO_MODE=true`), which lets the console create
