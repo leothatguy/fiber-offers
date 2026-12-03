@@ -159,6 +159,13 @@ Example output shape:
 
 ## `create`
 
+`create` makes a hybrid offer key, Ed25519 and ML-DSA-65
+([specification 2.9](spec-v1.md#29-post-quantum-key)): the offer is signed with
+both, its post-quantum proof is kept in the key file and registered with it,
+and only both keys together can revoke it. The output says `post_quantum: true`.
+Add `--classical` for an Ed25519-only key. `register` and `revoke` use whatever
+the key file holds.
+
 Fixed CKB amount:
 
 ```bash

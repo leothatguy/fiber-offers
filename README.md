@@ -366,7 +366,8 @@ GET  /pay/:offer_id
 
 Working:
 
-- Ed25519 signed static offer format.
+- Ed25519 signed static offer format, with hybrid post-quantum keys (Ed25519 and ML-DSA-65) by default in the SDK, the CLI and the demo.
+- Post-quantum TLS: the host configuration prefers the hybrid X25519MLKEM768 key exchange, and every supported Node.js release offers it.
 - Bech32m offer encoding, lowercase or uppercase, with one encoding per offer.
 - Live resolver-to-Fiber-node identity binding through `node_info`.
 - Signed offer revocation, and a merchant's switch that stops an offer without its lifecycle key and can be undone.

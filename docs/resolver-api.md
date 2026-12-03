@@ -13,6 +13,25 @@ configuration, see [Deployment](deployment.md). The wallet-facing routes are
 also described as OpenAPI, with a JSON Schema for each body, in
 [`schemas/`](schemas/README.md).
 
+## Registering a hybrid offer
+
+`POST /offers` takes the offer's post-quantum proof beside it when the offer is
+hybrid ([specification 2.9 and 4.5](spec-v1.md#29-post-quantum-key)):
+
+```json
+{ "encoded_offer": "fbroffer1…", "username": "coffee", "pq_proof": { "alg": "ML-DSA-65", "public_key": "…", "signature": "…" } }
+```
+
+A hybrid offer without a valid proof is refused with `400 PQ_PROOF_REQUIRED`,
+`INVALID_PQ_PROOF`, `PQ_KEY_MISMATCH` or `INVALID_PQ_SIGNATURE`, so the resolver
+never serves a hybrid offer a wallet cannot verify. The proof is stored
+(PostgreSQL column `pq_proof`, migration 009) and returned with the offer by
+`GET /offers/{offer_id}`, Fiber Address lookups and the lists. Registering the
+offer again without a proof is refused and keeps the stored one. A revocation of
+a hybrid offer must carry `pq_signature` (specification 12):
+`400 PQ_SIGNATURE_REQUIRED` otherwise. On the demo route, `post_quantum: false`
+makes a classical offer; hybrid is the default.
+
 ## Lists
 
 Four routes return lists, and all need a key with the `read` scope:

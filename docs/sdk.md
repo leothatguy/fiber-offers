@@ -150,6 +150,33 @@ every offer, payment and idempotency key the others know (specification 7.6).
 Register the offer once; every resolver reads it from the shared database.
 `offerResolverUrls(offer)` returns `resolver_url` followed by the fallbacks.
 
+### Post-quantum signatures
+
+`createOffer` makes a hybrid offer key by default, Ed25519 and ML-DSA-65
+([specification 2.9](spec-v1.md#29-post-quantum-key)), and returns the offer's
+post-quantum proof as `pq_proof`. Register the two together;
+`createAndRegisterOfferFromNode` and `createAndRegisterOffer` do it for you:
+
+```js
+const created = await offers.createOffer(input, options);
+await offers.registerOffer(created.offer, { username: "coffee", pqProof: created.pq_proof });
+```
+
+Pass `postQuantum: false` for a classical offer. Keep `offer_private_key_pem`:
+for a hybrid offer it holds both keys, and revoking the offer needs both.
+
+On the payer's side nothing changes in the calls:
+
+- `getOffer`, `resolveOffer` and `resolveFiberAddress` check a hybrid offer with
+  the `pq_proof` the resolver serves beside it.
+- The payment flow, given an encoded hybrid offer, fetches its proof from the
+  offer's resolvers (with the same failover as invoice requests) before it
+  requests an invoice.
+- The recurring scheduler subscribes to a hybrid offer with a hybrid key, so
+  the subscription cannot be acted for with its Ed25519 key alone.
+- `requirePostQuantum: true`, on `FiberOffersClient` or `FiberPaymentFlowClient`,
+  refuses offers that are not hybrid.
+
 ## Resolve an offer and request an invoice
 
 ```js
