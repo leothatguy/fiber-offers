@@ -30,6 +30,11 @@ npm install @fiber-offers/protocol
 ```
 
 The package is ESM and requires Node.js 22.20 or newer (24.5 or newer on Node 24).
+It also runs in browsers and React Native, with no Node polyfills: its
+cryptography is pure JavaScript from the noble libraries (`@noble/curves` for
+Ed25519, `@noble/hashes` for SHA-256 and BLAKE2b). Verification is strict
+RFC 8032 (specification 4.2). Keys are PEM strings, as before; making one needs
+`crypto.getRandomValues`.
 
 ## Create and encode an offer
 

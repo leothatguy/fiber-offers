@@ -47,11 +47,17 @@ Payment execution needs an online payer node or compatible wallet adapter.
 | `@fiber-offers/sdk/node` | Core SDK plus atomic JSON-file recurrence storage |
 | `@fiber-offers/sdk/react` | React `OfferQR` and `RecurringApproval` components |
 | `@fiber-offers/sdk/react-native` | React Native QR and recurring approval components |
-| `@fiber-offers/sdk/browser` | Browser-facing core exports for compatible toolchains |
+| `@fiber-offers/sdk/browser` | The core SDK without the Node-only file store, for browsers |
 
-Core offer signing currently depends on Node's cryptography runtime. Use the
-framework subpaths for UI components, and keep lifecycle keys and operator API
-keys in trusted backend or wallet environments.
+The SDK and `@fiber-offers/protocol` run unchanged in Node.js, in browsers and
+in React Native: their cryptography (SHA-256, Ed25519) is pure JavaScript from
+the [noble](https://paulmillr.com/noble/) libraries, and they use no Node
+module or `Buffer`. Any bundler works without Node polyfills; CI bundles the
+browser entry for the browser platform and runs every conformance vector in a
+context that has only a browser's globals. Making a key needs
+`crypto.getRandomValues`, which browsers and Node have; React Native needs a
+polyfill such as `react-native-get-random-values`. Keep lifecycle keys and
+operator API keys in trusted backend or wallet environments.
 
 ## Resolver client
 

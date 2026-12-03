@@ -174,6 +174,7 @@ signature = { "scheme": "ed25519", "value": base64url( Ed25519-sign( offer key, 
 ```
 
 - The signature is pure Ed25519 (RFC 8032), 64 bytes.
+- A verifier MUST verify strictly: `S` below the group order, `R` and the public key in their canonical encodings, and a public key that is a point of small order refused. Under such a key `R` = identity, `S` = 0 is a signature of every message, a revocation among them. RFC 8032 allows the verification equation with or without the cofactor; the two disagree only on signatures their own signer deliberately malformed. This applies to every Ed25519 signature in this document.
 - `value` is base64url (RFC 4648 section 5) without padding: exactly 86 characters, the last of which has its two unused bits set to zero.
 - The object has exactly the members `scheme` and `value`.
 

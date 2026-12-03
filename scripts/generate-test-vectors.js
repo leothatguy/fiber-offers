@@ -299,6 +299,19 @@ const p256Offer =
       "sha256"
     );
   })();
+// An offer whose key is the identity point, carrying the signature that
+// verifies under that key for every message: R is the identity, S is zero.
+function smallOrderKeyOffer() {
+  const identity = new Uint8Array(32);
+  identity[0] = 1;
+  const der = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), identity]);
+  const publicKey = `-----BEGIN PUBLIC KEY-----\n${der.toString("base64")}\n-----END PUBLIC KEY-----`;
+  const content = contentOf(fixed, { public_key: publicKey });
+  const withId = { ...content, offer_id: `0x${createHash("sha256").update(canonicalStringify(content)).digest("hex")}` };
+  const signature = Buffer.concat([Buffer.from(identity), Buffer.alloc(32)]);
+  return { ...withId, signature: { scheme: "ed25519", value: base64UrlEncode(signature) } };
+}
+
 const invalidObjects = [
   ["description changed after signing", "The ID no longer matches the content.", { ...fixed, description: "Free coffee" }],
   [
@@ -307,6 +320,11 @@ const invalidObjects = [
     { ...signAsWritten(contentOf(fixed, { description: "Free coffee" })), signature: fixed.signature }
   ],
   ["signed by another Ed25519 key", "A valid signature, but not by the key the offer names.", signAsWritten(fixedContent, strangerKey.private_key_pem)],
+  [
+    "offer key of small order",
+    "The key is the identity point, under which R = identity, S = 0 is a signature of every message. A verifier that does not refuse small-order keys accepts it (OpenSSL 3.0 does).",
+    smallOrderKeyOffer()
+  ],
   [
     P256_VECTOR,
     "The signature really is by the named key (ECDSA with SHA-256), so a verifier that does not check the key type accepts it.",
@@ -512,9 +530,9 @@ const vectors = {
   title: "Fiber Offers v1 conformance test vectors",
   format: "fiberoffer-v1",
   // Counts revisions of this file. 2 added the depth-limit cases; 3 added the
-  // fallback resolver cases and the fallback_resolvers limit. No earlier case
-  // changed.
-  vectors_version: 3,
+  // fallback resolver cases and the fallback_resolvers limit; 4 added an offer
+  // key of small order. No earlier case changed.
+  vectors_version: 4,
   notes: [
     "Every value here is fixed. An implementation conforms when it reproduces each output and refuses each invalid case.",
     "Error codes are those of the reference implementation (@fiber-offers/protocol). Another implementation must refuse the same cases; matching the code is recommended, not required.",

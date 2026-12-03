@@ -69,8 +69,8 @@ The schemas are tested, not just published. `npm test` runs:
 
 - **Against the conformance vectors** (`packages/protocol/test/schemas.test.js`).
   Every valid offer in [`../test-vectors/v1.json`](../test-vectors/README.md)
-  fits the offer schema. Of the 41 invalid offers, the schema refuses the 35
-  whose fault is in their shape, and the test names the 6 it cannot refuse and
+  fits the offer schema. Of the 42 invalid offers, the schema refuses the 35
+  whose fault is in their shape, and the test names the 7 it cannot refuse and
   the step that does (recomputing the ID, verifying the signature, comparing
   amounts, comparing a fallback resolver with `resolver_url`). Requests, revocations and cycle proofs are checked the same way.
 - **Against the reference implementation, on offers the vectors do not

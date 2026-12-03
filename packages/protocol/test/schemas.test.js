@@ -29,6 +29,7 @@ const INVALID_OFFERS_BEYOND_A_SCHEMA = {
   "description changed after signing": "recompute offer_id",
   "content and ID changed, signature kept": "verify the signature",
   "signed by another Ed25519 key": "verify the signature",
+  "offer key of small order": "verify the signature strictly: the key is a point of small order",
   "recurrence amount outside the bounds": "compare recurrence.amount with amount_min and amount_max",
   "amount_min above amount_max": "compare amount_min with amount_max",
   "fallback resolver repeating resolver_url": "compare each fallback resolver with resolver_url"
