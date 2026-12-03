@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/leothatguy/fiber-offers/main/docs/schemas/v1/invoice-request.schema.json",
   "title": "Invoice request",
-  "description": "The body of POST /offers/{offer_id}/invoice and of POST /offers/{offer_id}/check, as a wallet writes it (docs/spec-v1.md, sections 7.2 and 11.1). A cycle of a recurring offer carries all four subscription members; a request on any other offer carries none of them. The reference resolver also accepts an amount written as a number and an asset in another letter case; a wallet should not rely on that.",
+  "description": "The body of POST /offers/{offer_id}/invoice and of POST /offers/{offer_id}/check, as a wallet writes it (docs/spec-v1.md, sections 7.2 and 11.1). A cycle of a recurring offer carries all four subscription members, and the cycle of a hybrid subscription (spec 11.1) both post-quantum members as well; a request on any other offer carries none of them. The reference resolver also accepts an amount written as a number and an asset in another letter case; a wallet should not rely on that.",
   "type": "object",
   "properties": {
     "amount": { "$ref": "common.schema.json#/$defs/amount" },
@@ -24,6 +24,14 @@
       "description": "By the subscription key, over the canonical JSON of the object in recurrence-proof.schema.json.",
       "$ref": "common.schema.json#/$defs/signatureValue"
     },
+    "subscriber_pq_public_key": {
+      "description": "A hybrid subscription's ML-DSA-65 key; approval_id is then derived from both keys. Spec 11.1.",
+      "$ref": "common.schema.json#/$defs/mlDsa65PublicKey"
+    },
+    "subscriber_pq_signature": {
+      "description": "By the hybrid subscription's ML-DSA-65 key, with the context string fiberoffer-recurrence-v1, over the same bytes as subscriber_signature.",
+      "$ref": "common.schema.json#/$defs/mlDsa65Signature"
+    },
     "scheduled_for": {
       "description": "When the payer's schedule called for this cycle. Part of what the subscriber signs when present.",
       "type": "string",
@@ -35,6 +43,8 @@
     "recurrence_cycle": ["approval_id", "subscriber_public_key", "subscriber_signature"],
     "approval_id": ["recurrence_cycle", "subscriber_public_key", "subscriber_signature"],
     "subscriber_public_key": ["recurrence_cycle", "approval_id", "subscriber_signature"],
-    "subscriber_signature": ["recurrence_cycle", "approval_id", "subscriber_public_key"]
+    "subscriber_signature": ["recurrence_cycle", "approval_id", "subscriber_public_key"],
+    "subscriber_pq_public_key": ["recurrence_cycle", "approval_id", "subscriber_public_key", "subscriber_signature", "subscriber_pq_signature"],
+    "subscriber_pq_signature": ["recurrence_cycle", "approval_id", "subscriber_public_key", "subscriber_signature", "subscriber_pq_public_key"]
   }
 }

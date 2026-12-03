@@ -688,7 +688,7 @@ A resolver reports the first matching failure. Statuses are those of the referen
 
 ## 18. Conformance
 
-An implementation conforms to this document when it reproduces every output in [`test-vectors/v1.json`](test-vectors/README.md) and refuses every invalid case there. The file fixes canonical JSON, type script hashes, fourteen valid offers with every intermediate value, and the offers, encodings, requests, revocations and cycle requests that must be refused.
+An implementation conforms to this document when it reproduces every output in [`test-vectors/v1.json`](test-vectors/README.md) and refuses every invalid case there. The file fixes canonical JSON, type script hashes, fifteen valid offers with every intermediate value (one of them a hybrid offer with its post-quantum proof), the post-quantum keys, proofs, revocations and subscriptions of sections 2.9, 4.5, 11.1 and 12, and the offers, encodings, requests, revocations and cycle requests that must be refused.
 
 `test-vectors/verify.py` is a second implementation, in Python, written from this document and sharing no code with the reference implementation. It passes every vector. The two implementations are also given some 19,000 offers the vector file does not contain, each a valid offer changed in one place, and must accept and refuse the same ones.
 

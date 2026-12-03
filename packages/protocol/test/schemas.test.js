@@ -40,7 +40,8 @@ const INVALID_OFFERS_BEYOND_A_SCHEMA = {
 const REQUESTS_THE_SCHEMA_REFUSES = {
   "amount written loosely": "the schema describes what a wallet sends: a decimal string and the asset as the offer spells it",
   "a zero amount": "an amount is at least 1",
-  "without the proof": "a cycle request carries all four subscription members"
+  "without the proof": "a cycle request carries all four subscription members",
+  "hybrid subscription: post-quantum signature missing": "a hybrid cycle carries both post-quantum members"
 };
 
 const REVOCATIONS_THE_SCHEMA_REFUSES = {
@@ -110,6 +111,24 @@ test("invoice requests in the vectors fit the request schema", () => {
     if (!vector.result) continue;
     assert.ok(fits("common.schema.json#/$defs/amount", vector.result.amount), vector.name);
     assert.ok(fits("common.schema.json#/$defs/asset", vector.result.asset), vector.name);
+  }
+});
+
+test("post-quantum proofs in the vectors fit the proof schema, unless malformed", () => {
+  const refused = vectors.pq_proofs
+    .filter((vector) => vector.pq_proof !== null && !fits("common.schema.json#/$defs/pqProof", vector.pq_proof))
+    .map((vector) => vector.name);
+  // Exactly those the package refuses as malformed; a proof for another key or
+  // that does not verify has the right shape, which is all a schema can see.
+  const malformed = vectors.pq_proofs.filter((vector) => vector.error === "INVALID_PQ_PROOF").map((vector) => vector.name);
+  assert.deepEqual(refused.sort(), malformed.sort());
+  assert.ok(malformed.length >= 3);
+  for (const vector of vectors.revocations.filter((entry) => entry.revocation.pq_signature)) {
+    assert.ok(fits("common.schema.json#/$defs/pqSignature", vector.revocation.pq_signature), vector.name);
+  }
+  for (const key of Object.values(vectors.pq_keys)) {
+    assert.ok(fits("common.schema.json#/$defs/pqKey", key.pq_key), key.seed_label);
+    assert.ok(fits("common.schema.json#/$defs/mlDsa65PublicKey", key.public_key), key.seed_label);
   }
 });
 

@@ -36,10 +36,16 @@
     "single_use": { "type": "boolean" },
     "metadata": { "$ref": "#/$defs/freeFormObject" },
     "extensions": {
-      "description": "Content a reader may ignore (spec 2.5). The one member this format defines is fallback_resolvers (spec 2.8).",
+      "description": "Content a reader may ignore (spec 2.5). The members this format defines are fallback_resolvers (spec 2.8) and pq_key (spec 2.9).",
       "allOf": [
         { "$ref": "#/$defs/freeFormObject" },
-        { "type": "object", "properties": { "fallback_resolvers": { "$ref": "#/$defs/fallbackResolvers" } } }
+        {
+          "type": "object",
+          "properties": {
+            "fallback_resolvers": { "$ref": "#/$defs/fallbackResolvers" },
+            "pq_key": { "$ref": "common.schema.json#/$defs/pqKey" }
+          }
+        }
       ]
     },
     "offer_id": { "$ref": "common.schema.json#/$defs/offerId" },
