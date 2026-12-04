@@ -267,6 +267,10 @@ class Unsupported(Exception):
 def mldsa65_verify(public_key, message, signature, context):
     if MLDSA65PublicKey is None:
         raise Unsupported("ML-DSA-65 needs the cryptography package, version 48 or newer")
+    # Specification 4.5: a key whose t1 (all after the 32-byte rho) is zero
+    # verifies a forgery of any message, so it verifies nothing.
+    if not any(public_key[32:]):
+        return False
     try:
         MLDSA65PublicKey.from_public_bytes(public_key).verify(signature, message, context.encode("ascii"))
         return True
@@ -711,7 +715,7 @@ def run(vectors):
             report.accepted("invalid_encoded_offers", vector["name"] + " still decodes", lambda: decode_offer(vector["encoded"]))
 
     for vector in vectors["pq_proofs"]:
-        verify = lambda: verify_offer(offers[vector["offer_id"]], vector["pq_proof"])
+        verify = lambda: verify_offer(vector.get("offer") or offers[vector["offer_id"]], vector["pq_proof"])
         (report.accepted if vector["valid"] else report.refused)("pq_proofs", vector["name"], verify)
 
     for vector in vectors["resolution_requests"]:

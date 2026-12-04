@@ -35,6 +35,7 @@ import {
   verifyRecurrenceRequest
 } from "../packages/protocol/src/index.js";
 import { ed25519Sign, mlDsa65KeyFromSeed, mlDsa65PrivateKeyPem, mlDsa65Sign, offerPrivateKeysFromPem } from "../packages/protocol/src/crypto.js";
+import { forgeUnderWeakKey, weakMlDsa65Key } from "../packages/protocol/test/helpers/weak-ml-dsa-key.js";
 
 const outputPath = resolve(dirname(fileURLToPath(import.meta.url)), "../docs/test-vectors/v1.json");
 const NOW = 1_800_000_000; // 2027-01-15T08:00:00Z, the "current time" of every vector
@@ -538,6 +539,17 @@ const opensslProof =
 const otherHybrid = createSignedOffer(baseInput({ description: "Another offer, same keys" }), offerHybridPem, { now: NOW });
 const offerPqSecret = offerPrivateKeysFromPem(offerHybridPem, "key").mlDsa65.secretKey;
 const { signature: _hybridSignature, ...hybridSigned } = hybrid;
+// An ML-DSA-65 key whose t1 is zero, and a "signature" made under it without
+// any secret, which verifies for any message (specification 4.5).
+const weakPqKey = weakMlDsa65Key(createHash("sha256").update("fiber-offers test vector: a key whose t1 is zero").digest());
+const weakKeyOffer = sign(baseInput({ description: "Committed to a key whose t1 is zero", extensions: { pq_key: pqKeyCommitment(weakPqKey) } }));
+const { signature: _weakSignature, ...weakSigned } = weakKeyOffer;
+const weakKeyProof = {
+  alg: "ML-DSA-65",
+  public_key: base64UrlEncode(weakPqKey),
+  signature: base64UrlEncode(forgeUnderWeakKey(weakPqKey, Buffer.from(canonicalStringify(weakSigned)), "fiberoffer-v1"))
+};
+
 const pqProofs = [
   ["deterministic, as in valid_offers", hybridProof],
   [OPENSSL_PROOF, opensslProof],
@@ -558,6 +570,19 @@ const pqProofs = [
   const result = verifyOffer(hybrid, { pqProof: proof });
   return { name, offer_id: hybrid.offer_id, pq_proof: proof, ...(result.ok ? { valid: true } : { valid: false, error: result.code }) };
 });
+// This one brings its own offer: a validly signed offer that commits to the
+// key whose t1 is zero. A verifier that does not refuse such keys accepts the
+// forgery (noble and OpenSSL both verify it as a signature).
+{
+  const result = verifyOffer(weakKeyOffer, { pqProof: weakKeyProof });
+  pqProofs.push({
+    name: "forged under a committed key whose t1 is zero",
+    note: "Made without any secret: z = 0, no hints. ML-DSA verification alone accepts it for every message under such a key; specification 4.5 refuses the key.",
+    offer: weakKeyOffer,
+    pq_proof: weakKeyProof,
+    ...(result.ok ? { valid: true } : { valid: false, error: result.code })
+  });
+}
 if (!pqProofs.find((vector) => vector.name === OPENSSL_PROOF).valid) throw new Error("the OpenSSL proof does not verify");
 
 // --- Revocations ------------------------------------------------------------

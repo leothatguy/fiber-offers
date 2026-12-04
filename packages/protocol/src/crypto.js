@@ -10,6 +10,7 @@
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { sha256 } from "@noble/hashes/sha2.js";
+import { shake256 } from "@noble/hashes/sha3.js";
 import { bytesToHex, randomBytes } from "@noble/hashes/utils.js";
 import { FiberOfferError } from "./errors.js";
 
@@ -374,10 +375,21 @@ export function mlDsa65Sign(message, secretKey, context, options = {}) {
   });
 }
 
-// Lengths are checked first; a signature or key of the wrong size, or one that
-// does not decode, simply does not verify. Never throws.
+// Whether an ML-DSA-65 public key can be relied on at all. A key whose t1
+// (everything after the 32-byte seed rho) is zero makes A*z the whole
+// verification equation: a signature with z = 0 and no hints then verifies
+// for every message, made by anyone. Like an Ed25519 key of small order, it
+// is refused wherever an ML-DSA-65 key is used (specification 4.5).
+export function mlDsa65KeyUsable(publicKey) {
+  if (publicKey.length !== ML_DSA_65_LENGTHS.publicKey) return false;
+  for (let index = 32; index < publicKey.length; index += 1) if (publicKey[index] !== 0) return true;
+  return false;
+}
+
+// Lengths are checked first; a signature or key of the wrong size, one that
+// does not decode, or an unusable key simply does not verify. Never throws.
 export function mlDsa65Verify(signature, message, publicKey, context) {
-  if (signature.length !== ML_DSA_65_LENGTHS.signature || publicKey.length !== ML_DSA_65_LENGTHS.publicKey) return false;
+  if (signature.length !== ML_DSA_65_LENGTHS.signature || !mlDsa65KeyUsable(publicKey)) return false;
   try {
     return ml_dsa65.verify(signature, message, publicKey, { context: utf8Bytes(context) });
   } catch {
@@ -430,7 +442,18 @@ function mlDsa65KeyFromPrivateKeyInfo(info) {
   if (inner.tag === 0x04) {
     if (inner.value.length !== ML_DSA_65_LENGTHS.secretKey) throw new Error("expanded key length");
     const secretKey = Uint8Array.from(inner.value);
-    return { publicKey: ml_dsa65.getPublicKey(secretKey), secretKey };
+    const publicKey = ml_dsa65.getPublicKey(secretKey);
+    // Without its seed, an expanded key is checked against itself: its tr
+    // must be the hash of the public key it derives, and it must sign what
+    // that key verifies. A damaged key would otherwise sign offers whose
+    // proofs never verify.
+    const tr = shake256(publicKey, { dkLen: 64 });
+    if (!equalBytes(secretKey.subarray(64, 128), tr)) throw new Error("expanded key is inconsistent");
+    const probe = utf8Bytes("fiber-offers key check");
+    if (!ml_dsa65.verify(ml_dsa65.sign(probe, secretKey, { extraEntropy: false }), probe, publicKey)) {
+      throw new Error("expanded key does not sign for its public key");
+    }
+    return { publicKey, secretKey };
   }
   if (inner.tag === 0x30) {
     const [seed, expanded, ...rest] = readItems(inner.value);
@@ -487,8 +510,14 @@ export function offerPrivateKeysFromPem(pem, field) {
       if (mlDsa65) throw new FiberOfferError(`${field} holds two ML-DSA-65 keys`, "INVALID_PRIVATE_KEY");
       try {
         mlDsa65 = mlDsa65KeyFromPrivateKeyInfo(info);
+        // A version 2 key carries its public key too, which must be the one
+        // the private key gives.
+        if (info.publicKey && !equalBytes(info.publicKey, mlDsa65.publicKey)) throw new Error("public key mismatch");
       } catch {
         throw new FiberOfferError(`${field} is not a valid private key`, "INVALID_PRIVATE_KEY");
+      }
+      if (!mlDsa65KeyUsable(mlDsa65.publicKey)) {
+        throw new FiberOfferError(`${field} holds an ML-DSA-65 key that cannot be used`, "INVALID_PRIVATE_KEY");
       }
     } else if (info.oid === ED25519_OID) {
       if (ed25519Seed) throw new FiberOfferError(`${field} holds two Ed25519 keys`, "INVALID_PRIVATE_KEY");

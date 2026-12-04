@@ -126,7 +126,7 @@ test("every post-quantum proof is accepted or refused, for the stated reason", (
   const offers = Object.fromEntries(vectors.valid_offers.map((vector) => [vector.offer_id, vector.offer]));
   assert.ok(vectors.pq_proofs.length > 0);
   for (const vector of vectors.pq_proofs) {
-    const result = verifyOffer(offers[vector.offer_id], { pqProof: vector.pq_proof });
+    const result = verifyOffer(vector.offer ?? offers[vector.offer_id], { pqProof: vector.pq_proof });
     assert.equal(result.ok, vector.valid, vector.name);
     if (!vector.valid) assert.equal(result.code, vector.error, vector.name);
   }

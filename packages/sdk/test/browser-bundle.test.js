@@ -108,7 +108,7 @@ test("in a page's environment the protocol checks every vector and signs new off
         }
         const offers = Object.fromEntries(vectors.valid_offers.map((vector) => [vector.offer.offer_id, vector.offer]));
         for (const vector of vectors.pq_proofs) {
-          const result = P.verifyOffer(offers[vector.offer_id], { pqProof: vector.pq_proof });
+          const result = P.verifyOffer(vector.offer || offers[vector.offer_id], { pqProof: vector.pq_proof });
           if (result.ok !== vector.valid) failures.push("post-quantum proof " + vector.name);
         }
         for (const vector of vectors.revocations) {

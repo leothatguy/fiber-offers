@@ -49,7 +49,7 @@ rules and the CKB type script hash are each a short function.
 | `invalid_offers` | 48 | Offers that must be refused, most of them validly signed: non-canonical spellings, a P-256 key, a key of small order, malformed `pq_key` commitments, unknown fields, contradictory terms, content nested too deep, malformed fallback resolver lists, a malformed signature object, an unsigned `__proto__` member |
 | `invalid_encoded_offers` | 11 | Strings that must be refused: damaged, mixed case, another prefix, a body that is not the canonical JSON |
 | `resolution_requests` | 11 | A request against an offer at a given time, and what it resolves to or why it is refused |
-| `pq_proofs` | 9 | Post-quantum proofs for the hybrid offer, and whether they hold: deterministic, one made by OpenSSL, none, another key's, another offer's, one without the context string, and malformed ones |
+| `pq_proofs` | 10 | Post-quantum proofs for the hybrid offer, and whether they hold: deterministic, one made by OpenSSL, none, another key's, another offer's, one without the context string, and malformed ones. One more, with its own `offer`, is committed to an ML-DSA-65 key whose t1 is zero and carries a proof made without any secret, which FIPS 204 verification alone accepts |
 | `revocations` | 12 | Revocation proofs at a given time, and whether they hold. Five are for the hybrid offer: signed by both keys, by the Ed25519 key alone, with the post-quantum signature removed, by another ML-DSA-65 key, over other terms |
 | `recurrence_requests` | 13 | Signed cycle requests for a recurring offer, and whether they hold. Five are a hybrid subscription's |
 
@@ -81,7 +81,8 @@ the one signature that verifies under it for every message (specification
 4.2), and changed no earlier case. Revision 5 added hybrid post-quantum keys
 (specification 2.9, 4.5, 11.1 and 12): `pq_keys`, a hybrid offer, `pq_proofs`,
 six malformed `pq_key` commitments, five hybrid revocations and five hybrid
-cycle requests. Its ML-DSA-65 signatures use FIPS 204's deterministic variant,
+cycle requests, and an offer committed to an ML-DSA-65 key whose t1 is zero
+(specification 4.5). Its ML-DSA-65 signatures use FIPS 204's deterministic variant,
 so the file can be reproduced; producers sign hedged. It changed no earlier
 case. `scripts/generate-test-vectors.js` documents how it was produced and
 reproduces it byte for byte. It keeps the two vectors that cannot be
