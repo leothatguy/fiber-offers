@@ -16,7 +16,7 @@ commands can be inspected by humans or piped into scripts.
 You can also run a pinned version without a global install:
 
 ```bash
-npx @fiber-offers/cli@0.1.0 --help
+npx @fiber-offers/cli@0.2.0 --help
 ```
 
 ## What the CLI controls

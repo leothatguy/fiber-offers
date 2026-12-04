@@ -60,6 +60,9 @@ Package documentation is available directly on GitHub:
 - [Resolver API quick reference](docs/api-quick-reference.md)
 - [Independent merchant setup](docs/independent-merchant.md)
 
+What changed in each version is in [CHANGELOG.md](CHANGELOG.md), and how a
+version is published is in [Releasing](docs/releasing.md).
+
 ## Quick Start
 
 Requires Node.js 22.20 or newer (24.5 or newer on Node 24).

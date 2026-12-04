@@ -1,0 +1,121 @@
+# Publishes @fiber-offers/protocol, @fiber-offers/sdk and @fiber-offers/cli to
+# npm, in that order, with npm's trusted publishing: no token is stored
+# anywhere, and npm attaches a provenance statement saying which commit and
+# workflow built each package.
+#
+# Runs only when started by hand (Actions tab, "Release", "Run workflow"), on
+# main, with the version to publish typed in as a check. Before the first run,
+# each package needs a trusted publisher on npmjs.com (the package, Settings,
+# Trusted publishing, GitHub Actions): user leothatguy, repository
+# fiber-offers, workflow release.yml, with "npm publish" allowed. See
+# docs/releasing.md.
+#
+# Actions are pinned to a commit. The comment beside each is the release it is.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish; must equal the version in the three package.json files"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    name: Publish to npm
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      # The tag and the GitHub release made at the end.
+      contents: write
+      # The OIDC token npm exchanges for a short-lived publish credential.
+      id-token: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history, to check where the live evidence was recorded.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: The version typed in is the packages' version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          for package in packages/protocol packages/sdk apps/cli; do
+            actual="$(node -p "require('./$package/package.json').version")"
+            echo "$package: $actual"
+            test "$actual" = "$VERSION"
+          done
+
+      # A release is made only from code whose live run against real Fiber
+      # nodes passed: the evidence committed in docs/evidence must show every
+      # case passing, on a clean tree, at a commit this release contains.
+      - name: The live Fiber evidence passed on this history
+        run: |
+          sha="$(node -e '
+            const evidence = require("./docs/evidence/live-fiber-run.json");
+            const { passed, failed } = evidence.summary;
+            if (failed !== 0 || !(passed > 0)) throw new Error(`live evidence: ${passed} passed, ${failed} failed`);
+            if (evidence.git.uncommitted_changes) throw new Error("live evidence was recorded with uncommitted changes");
+            console.log(evidence.git.sha);
+          ')"
+          git merge-base --is-ancestor "$sha" HEAD
+          echo "Live evidence passed at $sha, which this release contains."
+
+      - name: npm supports trusted publishing
+        run: |
+          npm --version
+          node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$(npm --version)"
+
+      - run: npm ci
+
+      # The packages' own tests, which need no database. CI has already run
+      # the full suite on the pull request that changed main.
+      - name: Package tests
+        run: node --test packages/protocol/test/*.test.js packages/sdk/test/*.test.js apps/cli/test/*.test.js
+
+      # Each package is skipped when its version is already on npm, so a run
+      # that stopped part way can be started again.
+      - name: Publish
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          for workspace in packages/protocol packages/sdk apps/cli; do
+            name="$(node -p "require('./$workspace/package.json').name")"
+            if [ "$(npm view "$name@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+              echo "$name@$VERSION is already on npm, skipped"
+              continue
+            fi
+            npm publish --workspace "$workspace" --access public
+          done
+
+      # Tagged v<version> at the commit published, with the release notes from
+      # docs/releases. Skipped when that release exists.
+      - name: GitHub release
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "Release v$VERSION already exists, skipped"
+            exit 0
+          fi
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "Fiber Offers v$VERSION" --notes-file "docs/releases/v$VERSION.md"
