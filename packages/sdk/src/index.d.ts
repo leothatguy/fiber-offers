@@ -127,7 +127,11 @@ export function fiberNodeNetwork(
 
 export interface RegisterOfferOptions {
   username?: string;
-  /** A hybrid offer's post-quantum proof. The resolver refuses a hybrid offer without it. */
+  /**
+   * A hybrid offer's post-quantum proof. The resolver refuses a hybrid offer
+   * without it; one that predates hybrid offers drops it, which
+   * `registerOffer` reports as `PQ_PROOF_NOT_KEPT`.
+   */
   pqProof?: OfferPqProof;
 }
 
@@ -1270,6 +1274,13 @@ export class FiberPaymentFlowClient {
   allowUnboundInvoices: boolean;
   requirePostQuantum: boolean;
   constructor(options: FiberPaymentFlowClientOptions);
+  /**
+   * The signed offer, verified as a payment verifies it: a hybrid offer with
+   * its post-quantum proof, fetched from the offer's resolvers when not given.
+   * Throws `OFFER_UNAVAILABLE` when given an ID and the resolver client cannot
+   * fetch offers.
+   */
+  verifiedOffer(offer: PayableOffer): Promise<{ offer: SignedFiberOffer; pq_proof?: OfferPqProof }>;
   preparePayment(offer: PayableOffer, request: PaymentRequest, options?: FiberPaymentFlowOptions): Promise<PaymentFlowResult>;
   payOffer(offer: PayableOffer, request: PaymentRequest, options?: FiberPaymentFlowOptions): Promise<PaymentFlowResult>;
   /** The sending half of `payOffer`, for a result from `preparePayment`. */
@@ -1401,7 +1412,14 @@ export interface RecurringSchedulerStatus {
 export class FiberRecurringPaymentScheduler {
   constructor(options: {
     paymentFlow: Pick<FiberPaymentFlowClient, "payOffer"> &
-      Partial<Pick<FiberPaymentFlowClient, "preparePayment" | "executePrepared" | "confirmPayment">>;
+      Partial<
+        Pick<FiberPaymentFlowClient, "preparePayment" | "executePrepared" | "confirmPayment" | "verifiedOffer" | "requirePostQuantum">
+      >;
+    /**
+     * Approve only hybrid offers (specification 2.9). Defaults to the payment
+     * flow's `requirePostQuantum`.
+     */
+    requirePostQuantum?: boolean;
     resolverClient?: Pick<FiberOffersClient, "getOffer">;
     resolver?: Pick<FiberOffersClient, "getOffer">;
     store?: RecurringApprovalStore;

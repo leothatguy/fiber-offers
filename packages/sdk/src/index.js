@@ -136,7 +136,8 @@ export async function createOffer(input, options = {}) {
   }
   // A hybrid key, Ed25519 and ML-DSA-65 (specification 2.9), unless the caller
   // passes its own key or asks for postQuantum: false.
-  const keys = options.keyPair ?? generateOfferKeyPair({ postQuantum: options.postQuantum !== false });
+  const postQuantum = options.postQuantum !== false;
+  const keys = options.keyPair ?? generateOfferKeyPair({ postQuantum });
   const offer = createSignedOffer(
     {
       ...input,
@@ -144,7 +145,8 @@ export async function createOffer(input, options = {}) {
       node_id: nodeId.toLowerCase(),
       public_key: keys.publicKeyPem
     },
-    keys.privateKeyPem
+    keys.privateKeyPem,
+    { postQuantum }
   );
   return {
     offer,
@@ -190,10 +192,13 @@ export class FiberOffersClient {
   }
 
   // A hybrid offer is registered with its post-quantum proof, options.pqProof;
-  // the resolver refuses it without one.
+  // the resolver refuses it without one. A resolver that predates hybrid
+  // offers takes the offer and drops the proof, and would then let the
+  // Ed25519 key alone revoke it (specification 2.9): that is an error here
+  // (PQ_PROOF_NOT_KEPT), so the merchant learns it before sharing the offer.
   async registerOffer(offerOrEncoded, options = {}) {
     const encoded_offer = typeof offerOrEncoded === "string" ? offerOrEncoded : encodeOffer(offerOrEncoded);
-    return this.#request("/offers", {
+    const registered = await this.#request("/offers", {
       method: "POST",
       body: {
         encoded_offer,
@@ -201,6 +206,15 @@ export class FiberOffersClient {
         ...(options.pqProof ? { pq_proof: options.pqProof } : {})
       }
     });
+    if (options.pqProof && registered?.pq_proof?.signature !== options.pqProof.signature) {
+      const error = new Error(
+        "the resolver did not keep the offer's post-quantum proof: it predates hybrid offers. Upgrade it (every replica and fallback), or make a classical offer"
+      );
+      error.code = "PQ_PROOF_NOT_KEPT";
+      error.registered = registered;
+      throw error;
+    }
+    return registered;
   }
 
   // With a hybrid key the offer is hybrid, and its proof is made and sent too.

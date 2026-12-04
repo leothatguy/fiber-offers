@@ -37,6 +37,20 @@ export class FiberPaymentFlowClient {
     }
   }
 
+  // The signed offer behind an encoded offer, an offer object or an offer ID,
+  // verified as a payment would verify it: a hybrid offer with its
+  // post-quantum proof, fetched from the offer's resolvers when not passed.
+  // Returns { offer, pq_proof }. The recurring scheduler uses it to approve.
+  async verifiedOffer(offerOrId) {
+    const { offer, pqProof } = await this.#signedOffer(offerOrId);
+    if (!offer) {
+      const error = new Error("this resolver client cannot fetch the offer to verify it");
+      error.code = "OFFER_UNAVAILABLE";
+      throw error;
+    }
+    return { offer, ...(pqProof ? { pq_proof: pqProof } : {}) };
+  }
+
   async preparePayment(offerOrId, request, givenOptions = {}) {
     const { offerId: offerReference, offer } = await this.#signedOffer(offerOrId);
 
@@ -295,14 +309,12 @@ export class FiberPaymentFlowClient {
   // exactly one offer.
   async #signedOffer(offerOrId) {
     if (isEncodedOffer(offerOrId)) {
-      const offer = await this.#verifiedOffer(decodeOffer(offerOrId));
-      return { offerId: offer.offer_id, offer };
+      return this.#verifiedOffer(decodeOffer(offerOrId));
     }
 
     const candidate = offerOrId && typeof offerOrId === "object" ? offerOrId.offer ?? offerOrId : undefined;
     if (candidate?.scheme && candidate?.signature) {
-      const offer = await this.#verifiedOffer(candidate, offerOrId?.pq_proof);
-      return { offerId: offer.offer_id, offer };
+      return this.#verifiedOffer(candidate, offerOrId?.pq_proof);
     }
 
     const offerId = typeof offerOrId === "string" ? offerOrId : offerOrId?.offer_id;
@@ -314,7 +326,7 @@ export class FiberPaymentFlowClient {
         error.code = "RESOLVED_OFFER_MISMATCH";
         throw error;
       }
-      return { offerId, offer };
+      return { offerId, offer, pqProof: resolved?.pq_proof };
     }
 
     // A resolver client that cannot fetch offers: the flow can prepare a
@@ -340,7 +352,8 @@ export class FiberPaymentFlowClient {
       });
       proof = resolved?.offer?.offer_id === offer.offer_id ? resolved.pq_proof : undefined;
     }
-    return assertVerifiedOffer(offer, proof, this.requirePostQuantum);
+    const verified = assertVerifiedOffer(offer, proof, this.requirePostQuantum);
+    return { offerId: verified.offer_id, offer: verified, pqProof: proof };
   }
 
   // The resolvers this payment may use, in the order to try them. For an offer

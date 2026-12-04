@@ -62,6 +62,10 @@ export class FiberRecurringPaymentScheduler {
     if (!options.paymentFlow) throw new Error("FiberRecurringPaymentScheduler requires paymentFlow");
     this.paymentFlow = options.paymentFlow;
     this.resolver = options.resolverClient ?? options.resolver ?? options.paymentFlow.resolver;
+    // Approve only hybrid offers (specification 2.9). Follows the payment
+    // flow's own setting unless given, so an approval is never made for an
+    // offer every cycle of which the flow would then refuse.
+    this.requirePostQuantum = options.requirePostQuantum ?? Boolean(options.paymentFlow.requirePostQuantum);
     this.store = options.store ?? defaultApprovalStore(options);
     this.now = options.now ?? (() => new Date());
     this.intervalMs = positiveInteger(options.intervalMs, 1000);
@@ -118,9 +122,10 @@ export class FiberRecurringPaymentScheduler {
     // the resolver counts cycles and caps against the ID derived from it, so
     // nobody else can request or exhaust this subscription's cycles. It never
     // leaves the approval store and controls no funds. For a hybrid offer it
-    // is a hybrid key too (specification 11.1): the offer's resolver serves
-    // its post-quantum proof, so it accepts hybrid subscriptions.
-    const subscriber = subscriberKeyFor(offer);
+    // is a hybrid key too (specification 11.1), when the resolver serves the
+    // offer's post-quantum proof and so implements hybrid subscriptions; a
+    // resolver that predates them would refuse every cycle of one.
+    const subscriber = generateOfferKeyPair({ postQuantum: await this.#resolverServesProof(offer) });
     const approval = {
       id: options.id ?? `approval_${globalThis.crypto.randomUUID()}`,
       subscription_id: subscriptionId(subscriber.publicKeyPem, subscriber.pqPublicKey),
@@ -345,9 +350,33 @@ export class FiberRecurringPaymentScheduler {
     return { approval_id: approval.id, blocked: true, failure: approval.last_error };
   }
 
-  // A hybrid offer is checked with its post-quantum proof: the one passed
-  // with it (a resolver's answer carries pq_proof), or the resolver's.
+  // Whether the offer's resolvers serve its post-quantum proof, which shows
+  // that they accept hybrid subscriptions (specification 11.1). Asked through
+  // the payment flow, which tries each of the offer's resolvers; the offer is
+  // passed without a proof so that one is fetched. Any failure: no.
+  async #resolverServesProof(offer) {
+    if (!offer?.extensions?.pq_key) return false;
+    try {
+      if (typeof this.paymentFlow.verifiedOffer === "function") {
+        return Boolean((await this.paymentFlow.verifiedOffer(offer)).pq_proof);
+      }
+      if (typeof this.resolver?.getOffer !== "function") return false;
+      const resolved = await this.resolver.getOffer(offer.offer_id);
+      return resolved?.offer?.offer_id === offer.offer_id && Boolean(resolved.pq_proof);
+    } catch {
+      return false;
+    }
+  }
+
+  // A hybrid offer is checked with its post-quantum proof. The payment flow
+  // does it as a payment would, fetching the proof from the offer's
+  // resolvers with failover; otherwise the proof passed with the offer, or
+  // the configured resolver's, is used.
   async #resolveOffer(offerOrEncoded) {
+    if (typeof this.paymentFlow.verifiedOffer === "function") {
+      const { offer, pq_proof: pqProof } = await this.paymentFlow.verifiedOffer(offerOrEncoded);
+      return assertOffer(offer, pqProof, this.requirePostQuantum);
+    }
     let offer;
     let pqProof;
     if (typeof offerOrEncoded === "object") {
@@ -358,13 +387,13 @@ export class FiberRecurringPaymentScheduler {
     } else {
       if (!this.resolver) throw new Error("resolverClient is required when approving by offer_id");
       const resolved = await this.resolver.getOffer(offerOrEncoded);
-      return assertOffer(resolved.offer, resolved.pq_proof);
+      return assertOffer(resolved.offer, resolved.pq_proof, this.requirePostQuantum);
     }
     if (pqProof === undefined && offer?.extensions?.pq_key && typeof this.resolver?.getOffer === "function") {
       const resolved = await this.resolver.getOffer(offer.offer_id);
       if (resolved?.offer?.offer_id === offer.offer_id) pqProof = resolved.pq_proof;
     }
-    return assertOffer(offer, pqProof);
+    return assertOffer(offer, pqProof, this.requirePostQuantum);
   }
 
   #emit(event) {
@@ -383,8 +412,8 @@ function defaultApprovalStore(options) {
     : new InMemoryRecurringApprovalStore();
 }
 
-function assertOffer(offer, pqProof = undefined) {
-  const verification = verifyOffer(offer, { pqProof });
+function assertOffer(offer, pqProof = undefined, requirePostQuantum = false) {
+  const verification = verifyOffer(offer, { pqProof, requirePostQuantum });
   if (!verification.ok) throw schedulerError(verification.message, verification.code);
   return offer;
 }
@@ -398,15 +427,12 @@ function cycleIdempotencyKey(approval, cycle) {
   return approval.invoice_attempt ? `${base}:${approval.invoice_attempt}` : base;
 }
 
-// The key for a new subscription: hybrid for a hybrid offer.
-function subscriberKeyFor(offer) {
-  return generateOfferKeyPair({ postQuantum: Boolean(offer?.extensions?.pq_key) });
-}
-
 // An approval stored before subscriptions had keys gets one on its next run.
 function ensureSubscriberKey(approval) {
   if (approval.subscriber_private_key_pem) return;
-  const subscriber = subscriberKeyFor(approval.offer);
+  // Classical: an approval this old was made against a resolver that may
+  // predate hybrid subscriptions.
+  const subscriber = generateOfferKeyPair();
   approval.subscription_id = subscriptionId(subscriber.publicKeyPem, subscriber.pqPublicKey);
   approval.subscriber_public_key = subscriber.publicKeyPem;
   if (subscriber.pqPublicKey) approval.subscriber_pq_public_key = subscriber.pqPublicKey;

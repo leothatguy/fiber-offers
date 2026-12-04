@@ -78,7 +78,14 @@ test("CLI checks node ownership, creates, lists, and cryptographically revokes a
       assert.equal(options.headers.authorization, "Bearer merchant-key");
       offer = decodeOffer(body.encoded_offer);
       assert.equal(body.username, "shop");
-      return response({ offer_id: offer.offer_id, payment_link: `${resolverUrl}/pay/${offer.offer_id}`, fiber_address: "shop@resolver.example" }, 201);
+      // A hybrid offer comes with its proof, which the resolver keeps and returns.
+      assert.equal(body.pq_proof.alg, "ML-DSA-65");
+      return response({
+        offer_id: offer.offer_id,
+        pq_proof: body.pq_proof,
+        payment_link: `${resolverUrl}/pay/${offer.offer_id}`,
+        fiber_address: "shop@resolver.example"
+      }, 201);
     }
     if (url === `${resolverUrl}/offers` && (options.method ?? "GET") === "GET") {
       assert.equal(options.headers.authorization, "Bearer merchant-key");
@@ -169,6 +176,48 @@ test("CLI checks node ownership, creates, lists, and cryptographically revokes a
   await main(["revoke", created.offer_id, ...common, "--reason", "merchant test"], { cwd, stdout: revokeOutput, fetchImpl });
   assert.equal(JSON.parse(revokeOutput.value).revoked, true);
   assert.equal(verifyOfferRevocation(offer, revocation).ok, true);
+});
+
+test("CLI reports a resolver that drops a hybrid offer's post-quantum proof", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "fiber-offers-cli-old-resolver-"));
+  const resolverUrl = "https://resolver.example";
+  const fiberRpcUrl = "http://fiber.example:8227";
+  const registered = [];
+  // A resolver that predates hybrid offers: it takes the offer, which is a
+  // valid v1 offer, and ignores the proof it does not know.
+  const fetchImpl = async (url, options = {}) => {
+    const body = JSON.parse(options.body);
+    if (url === fiberRpcUrl) return response({ jsonrpc: "2.0", id: body.id, result: { pubkey: `02${"e".repeat(64)}` } });
+    if (url === `${resolverUrl}/offers` && options.method === "POST") {
+      registered.push(body);
+      const offer = decodeOffer(body.encoded_offer);
+      return response({ offer_id: offer.offer_id, offer, encoded_offer: body.encoded_offer }, 201);
+    }
+    return response({ error: { code: "NOT_FOUND", message: `unexpected ${url}` } }, 404);
+  };
+  const create = async (...flags) => {
+    const output = captureOutput();
+    await main(
+      ["create", "--resolver-url", resolverUrl, "--fiber-rpc-url", fiberRpcUrl, "--api-key", "merchant-key",
+        "--description", "Coffee", "--amount", "1000", ...flags],
+      { cwd, stdout: output, fetchImpl }
+    );
+    return JSON.parse(output.value);
+  };
+
+  await assert.rejects(() => create(), (error) => {
+    assert.equal(error.code, "PQ_PROOF_NOT_KEPT");
+    assert.match(error.message, /npm run cli -- register 0x[0-9a-f]{64}/);
+    assert.match(error.message, /--classical/);
+    return true;
+  });
+  assert.equal(registered[0].pq_proof.alg, "ML-DSA-65");
+
+  // A classical offer registers there as before.
+  const classical = await create("--classical");
+  assert.equal(classical.registered, true);
+  assert.equal(classical.post_quantum, false);
+  assert.equal(registered[1].pq_proof, undefined);
 });
 
 test("CLI signs offers for the network its Fiber node is on", async () => {
