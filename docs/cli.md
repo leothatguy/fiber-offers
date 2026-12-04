@@ -166,6 +166,12 @@ and only both keys together can revoke it. The output says `post_quantum: true`.
 Add `--classical` for an Ed25519-only key. `register` and `revoke` use whatever
 the key file holds.
 
+A resolver older than hybrid offers takes the offer but drops its proof, and
+would let the Ed25519 key alone revoke it. `create` then fails with
+`PQ_PROOF_NOT_KEPT`, keeping the key file: upgrade the resolver (every replica
+and fallback) and run `register` with the offer ID, or revoke the offer and
+make a classical one with `--classical`.
+
 Fixed CKB amount:
 
 ```bash
