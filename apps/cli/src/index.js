@@ -204,7 +204,10 @@ async function createCommand(options, config, context) {
     try {
       registered = await client.registerOffer(created.offer, { username: options.username, pqProof: created.pq_proof });
     } catch (error) {
-      error.message = `${error.message}; lifecycle key was preserved at ${keyPath}. Retry with: npm run cli -- register ${created.offer.offer_id}`;
+      error.message =
+        error.code === "PQ_PROOF_NOT_KEPT"
+          ? `${error.message}. The offer is registered without its proof; its key was preserved at ${keyPath}. After upgrading the resolver, run: npm run cli -- register ${created.offer.offer_id}. Or revoke it and create a classical offer with --classical`
+          : `${error.message}; lifecycle key was preserved at ${keyPath}. Retry with: npm run cli -- register ${created.offer.offer_id}`;
       throw error;
     }
   }
