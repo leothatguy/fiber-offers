@@ -3182,7 +3182,38 @@ async function recurrenceStatus(entry, store, approvalId = undefined) {
 }
 
 // A stored offer, with its post-quantum proof when it is a hybrid offer.
+// Every read of a stored offer verifies it again (each offer on a list page,
+// each invoice request), and a hybrid offer's ML-DSA-65 check costs about a
+// millisecond. The result depends on the offer and its proof alone, never on
+// the time, so it is kept for the most recently read offers, keyed by a hash
+// of both: a changed offer or proof is a new key, and verified afresh.
+const VERIFICATION_CACHE_LIMIT = 10_000;
+const verificationCache = new Map();
+
 function safeVerifyOffer(entry) {
+  let key;
+  try {
+    key = createHash("sha256")
+      .update(JSON.stringify([entry.offer, entry.pq_proof ?? null]))
+      .digest("hex");
+  } catch {
+    return verifyStoredOffer(entry);
+  }
+  const cached = verificationCache.get(key);
+  if (cached) {
+    verificationCache.delete(key);
+    verificationCache.set(key, cached);
+    return cached;
+  }
+  const result = Object.freeze(verifyStoredOffer(entry));
+  verificationCache.set(key, result);
+  if (verificationCache.size > VERIFICATION_CACHE_LIMIT) {
+    verificationCache.delete(verificationCache.keys().next().value);
+  }
+  return result;
+}
+
+function verifyStoredOffer(entry) {
   try {
     return verifyOffer(entry.offer, { pqProof: entry.pq_proof });
   } catch (error) {
