@@ -653,6 +653,32 @@ Recurring payment execution remains in the payer trust boundary through
 payment authority. A wallet service that needs horizontal recurrence scheduling
 should run that SDK scheduler with its own durable approval store and BullMQ queue.
 
+## Upgrading the Fiber node
+
+`docker-compose.production.yml` runs Fiber `0.10.1`, the release the live
+end-to-end checks run against, pinned by image digest. Earlier versions of this
+file ran `0.9.0-rc1`, a release candidate. To move a running node:
+
+1. Stop the node: `docker compose -f docker-compose.yml -f docker-compose.production.yml stop fiber-node`.
+2. Back up its directory, `./fiber-node`, which holds the key and the channel
+   store. Keep the copy until the node has run on the new version for a while.
+3. Take the new `docker-compose.production.yml` and `deploy/fiber/config.yml`.
+   The config now finds the channel scripts by type ID, as the `0.10.1`
+   release's own testnet config does, and lists RUSD in `udt_whitelist` so the
+   node can take token payments. Copy it over the node's `config.yml`, keeping
+   any address you changed in `announced_addrs`.
+4. Start it: `... up -d fiber-node`, and read the first minutes of its log. Since
+   `0.9.0`, Fiber migrates its own store between versions; if it refuses to
+   start, restore the backup and follow the release notes.
+5. Check it from the resolver's side: `npm run fiber:check` and the readiness
+   route.
+
+Channels: `0.10` speaks a new peer protocol. Channels opened before the upgrade
+keep working, but a `0.10` node cannot open a new channel with a node older
+than `0.10`, and Fiber asks for old channels to be closed and reopened, because
+the next major release drops them. Plan that for any channel the node depends
+on.
+
 ## Live Fiber RPC
 
 ```bash

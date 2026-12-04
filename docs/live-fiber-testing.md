@@ -41,6 +41,12 @@ npm run fiber:local -- add merchant-09 --version v0.9.1 --rpc-port 8327 --p2p-po
 Pinned releases: `v0.10.1` (default) and `v0.9.1`, x86_64 Linux. On another
 platform, install `fnn` yourself and point `FIBER_RPC_URL` at it.
 
+| Fiber | Where | Status |
+| --- | --- | --- |
+| `v0.10.1` | Local nodes, the live end-to-end check, `docker-compose.production.yml` (image `nervos/fiber:0.10.1`, pinned by digest) | Checked: the live check passes against it |
+| `v0.9.1` | `fiber:local -- add --version v0.9.1` | Installable for comparison; not checked by the live run |
+| `v0.11.0-rc2` (2026-12-02) | Not used | A release candidate; to be checked once released |
+
 ### Verified against a live node
 
 Observed on Fiber `v0.10.1`, testnet, on 2026-11-22:
