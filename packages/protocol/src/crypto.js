@@ -8,7 +8,9 @@
 // reader below only needs to recognise those structures well enough to tell
 // "not a key" from "a key of another type", which callers report differently.
 import { ed25519 } from "@noble/curves/ed25519.js";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { sha256 } from "@noble/hashes/sha2.js";
+import { shake256 } from "@noble/hashes/sha3.js";
 import { bytesToHex, randomBytes } from "@noble/hashes/utils.js";
 import { FiberOfferError } from "./errors.js";
 
@@ -341,3 +343,190 @@ export function ed25519Verify(signature, message, publicKey) {
     return false;
   }
 }
+
+// --- ML-DSA-65 (FIPS 204) -----------------------------------------------------
+//
+// The post-quantum half of a hybrid key. Keys are written as RFC 9881 says:
+// the public key as a SubjectPublicKeyInfo, the private key as PKCS #8 holding
+// the 32-byte seed. Signing is pure ML-DSA (not the pre-hash variant), hedged
+// with fresh randomness unless a caller asks for the deterministic variant,
+// always with a context string that names what is being signed.
+
+const ML_DSA_65_OID = "608648016503040312"; // 2.16.840.1.101.3.4.3.18
+const ML_DSA_65_ALGORITHM = Uint8Array.from([0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12]);
+export const ML_DSA_65_LENGTHS = Object.freeze({ publicKey: 1952, signature: 3309, seed: 32, secretKey: 4032 });
+
+export function mlDsa65KeyFromSeed(seed) {
+  const { publicKey, secretKey } = ml_dsa65.keygen(seed);
+  return { publicKey, secretKey, seed: Uint8Array.from(seed) };
+}
+
+export function mlDsa65GenerateSeed() {
+  return randomBytes(ML_DSA_65_LENGTHS.seed);
+}
+
+// `options.deterministic` selects FIPS 204's deterministic variant, which the
+// conformance vectors use so that they can be reproduced. Everything else
+// signs hedged.
+export function mlDsa65Sign(message, secretKey, context, options = {}) {
+  return ml_dsa65.sign(message, secretKey, {
+    context: utf8Bytes(context),
+    ...(options.deterministic ? { extraEntropy: false } : {})
+  });
+}
+
+// Whether an ML-DSA-65 public key can be relied on at all. A key whose t1
+// (everything after the 32-byte seed rho) is zero makes A*z the whole
+// verification equation: a signature with z = 0 and no hints then verifies
+// for every message, made by anyone. Like an Ed25519 key of small order, it
+// is refused wherever an ML-DSA-65 key is used (specification 4.5).
+export function mlDsa65KeyUsable(publicKey) {
+  if (publicKey.length !== ML_DSA_65_LENGTHS.publicKey) return false;
+  for (let index = 32; index < publicKey.length; index += 1) if (publicKey[index] !== 0) return true;
+  return false;
+}
+
+// Lengths are checked first; a signature or key of the wrong size, one that
+// does not decode, or an unusable key simply does not verify. Never throws.
+export function mlDsa65Verify(signature, message, publicKey, context) {
+  if (signature.length !== ML_DSA_65_LENGTHS.signature || !mlDsa65KeyUsable(publicKey)) return false;
+  try {
+    return ml_dsa65.verify(signature, message, publicKey, { context: utf8Bytes(context) });
+  } catch {
+    return false;
+  }
+}
+
+export function mlDsa65PublicKeyPem(publicKey) {
+  const bitString = concatBytes(Uint8Array.from([0x03, 0x82, 0x07, 0xa1, 0x00]), publicKey);
+  return pemEncode("PUBLIC KEY", concatBytes(Uint8Array.from([0x30, 0x82, 0x07, 0xb2]), ML_DSA_65_ALGORITHM, bitString));
+}
+
+// PKCS #8 with the seed only, the form RFC 9881 recommends.
+export function mlDsa65PrivateKeyPem(seed) {
+  const privateKey = concatBytes(Uint8Array.from([0x04, 0x22, 0x80, 0x20]), seed);
+  return pemEncode(
+    "PRIVATE KEY",
+    concatBytes(Uint8Array.from([0x30, 0x34, 0x02, 0x01, 0x00]), ML_DSA_65_ALGORITHM, privateKey)
+  );
+}
+
+// The raw public key in an ML-DSA-65 public key PEM.
+export function mlDsa65PublicKeyFromPem(pem, field) {
+  let info;
+  try {
+    const block = pemDecode(pem);
+    if (!block || block.label !== "PUBLIC KEY") throw new Error("not a public key");
+    info = parseSubjectPublicKeyInfo(block.der);
+  } catch {
+    throw new FiberOfferError(`${field} is not a valid public key`, "INVALID_PUBLIC_KEY");
+  }
+  if (info.oid !== ML_DSA_65_OID) throw new FiberOfferError(`${field} must be an ML-DSA-65 key`, "INVALID_KEY_TYPE");
+  if (info.hasParameters || info.key.length !== ML_DSA_65_LENGTHS.publicKey) {
+    throw new FiberOfferError(`${field} is not a valid public key`, "INVALID_PUBLIC_KEY");
+  }
+  return Uint8Array.from(info.key);
+}
+
+// An ML-DSA-65 private key from the content of a PKCS #8 private key octet
+// string, in any of RFC 9881's three forms: the seed, the expanded key, or
+// both (which must agree). Returns { publicKey, secretKey, seed? }.
+function mlDsa65KeyFromPrivateKeyInfo(info) {
+  if (info.hasParameters) throw new Error("parameters");
+  const inner = readElement(info.privateKey, 0);
+  if (inner.end !== info.privateKey.length) throw new Error("trailing bytes");
+  if (inner.tag === 0x80) {
+    if (inner.value.length !== ML_DSA_65_LENGTHS.seed) throw new Error("seed length");
+    return mlDsa65KeyFromSeed(inner.value);
+  }
+  if (inner.tag === 0x04) {
+    if (inner.value.length !== ML_DSA_65_LENGTHS.secretKey) throw new Error("expanded key length");
+    const secretKey = Uint8Array.from(inner.value);
+    const publicKey = ml_dsa65.getPublicKey(secretKey);
+    // Without its seed, an expanded key is checked against itself: its tr
+    // must be the hash of the public key it derives, and it must sign what
+    // that key verifies. A damaged key would otherwise sign offers whose
+    // proofs never verify.
+    const tr = shake256(publicKey, { dkLen: 64 });
+    if (!equalBytes(secretKey.subarray(64, 128), tr)) throw new Error("expanded key is inconsistent");
+    const probe = utf8Bytes("fiber-offers key check");
+    if (!ml_dsa65.verify(ml_dsa65.sign(probe, secretKey, { extraEntropy: false }), probe, publicKey)) {
+      throw new Error("expanded key does not sign for its public key");
+    }
+    return { publicKey, secretKey };
+  }
+  if (inner.tag === 0x30) {
+    const [seed, expanded, ...rest] = readItems(inner.value);
+    if (rest.length > 0 || seed?.tag !== 0x04 || expanded?.tag !== 0x04) throw new Error("both form");
+    if (seed.value.length !== ML_DSA_65_LENGTHS.seed) throw new Error("seed length");
+    const key = mlDsa65KeyFromSeed(seed.value);
+    if (!equalBytes(key.secretKey, expanded.value)) throw new Error("seed and expanded key disagree");
+    return key;
+  }
+  throw new Error("unknown private key form");
+}
+
+// --- Offer key bundles ------------------------------------------------------
+//
+// An offer key is an Ed25519 key, optionally paired with an ML-DSA-65 key.
+// Its private half is written as one PEM block per key, one after the other;
+// a single Ed25519 block is the classical key, exactly as before.
+
+export function pemDecodeAll(text) {
+  if (typeof text !== "string") return undefined;
+  const blocks = [];
+  const pattern = /-----BEGIN ([A-Z0-9 ]+)-----[\s\S]*?-----END \1-----/g;
+  let rest = text;
+  for (const match of text.matchAll(pattern)) {
+    const block = pemDecode(match[0]);
+    if (!block) return undefined;
+    blocks.push(block);
+    rest = rest.replace(match[0], "");
+  }
+  return blocks.length > 0 && rest.trim() === "" ? blocks : undefined;
+}
+
+// { ed25519Seed, mlDsa65?: { publicKey, secretKey, seed? } } from a private
+// key PEM: one Ed25519 PKCS #8 block, and at most one ML-DSA-65 block. Throws
+// INVALID_PRIVATE_KEY for text that is not that, INVALID_KEY_TYPE for a key of
+// another algorithm.
+export function offerPrivateKeysFromPem(pem, field) {
+  const blocks = pemDecodeAll(pem);
+  if (!blocks) throw new FiberOfferError(`${field} is not a valid private key`, "INVALID_PRIVATE_KEY");
+  let ed25519Seed;
+  let mlDsa65;
+  for (const block of blocks) {
+    if (OTHER_KEY_LABELS.has(block.label)) {
+      throw new FiberOfferError(`${field} must be an Ed25519 key`, "INVALID_KEY_TYPE");
+    }
+    let info;
+    try {
+      if (block.label !== "PRIVATE KEY") throw new Error("not a private key");
+      info = parsePrivateKeyInfo(block.der);
+    } catch {
+      throw new FiberOfferError(`${field} is not a valid private key`, "INVALID_PRIVATE_KEY");
+    }
+    if (info.oid === ML_DSA_65_OID && blocks.length > 1) {
+      if (mlDsa65) throw new FiberOfferError(`${field} holds two ML-DSA-65 keys`, "INVALID_PRIVATE_KEY");
+      try {
+        mlDsa65 = mlDsa65KeyFromPrivateKeyInfo(info);
+        // A version 2 key carries its public key too, which must be the one
+        // the private key gives.
+        if (info.publicKey && !equalBytes(info.publicKey, mlDsa65.publicKey)) throw new Error("public key mismatch");
+      } catch {
+        throw new FiberOfferError(`${field} is not a valid private key`, "INVALID_PRIVATE_KEY");
+      }
+      if (!mlDsa65KeyUsable(mlDsa65.publicKey)) {
+        throw new FiberOfferError(`${field} holds an ML-DSA-65 key that cannot be used`, "INVALID_PRIVATE_KEY");
+      }
+    } else if (info.oid === ED25519_OID) {
+      if (ed25519Seed) throw new FiberOfferError(`${field} holds two Ed25519 keys`, "INVALID_PRIVATE_KEY");
+      ed25519Seed = ed25519SeedFromPem(pemEncode(block.label, block.der), field);
+    } else {
+      throw new FiberOfferError(`${field} must be an Ed25519 key`, "INVALID_KEY_TYPE");
+    }
+  }
+  if (!ed25519Seed) throw new FiberOfferError(`${field} must include an Ed25519 key`, "INVALID_KEY_TYPE");
+  return { ed25519Seed, ...(mlDsa65 ? { mlDsa65 } : {}) };
+}
+

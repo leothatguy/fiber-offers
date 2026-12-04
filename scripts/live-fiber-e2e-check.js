@@ -34,11 +34,13 @@ import { parseArgs, promisify } from "node:util";
 import { createServer, InMemoryOfferStore, PostgresOfferStore } from "../apps/resolver/src/server.js";
 import { FiberRpcInvoiceAdapter } from "../apps/resolver/src/invoice-adapter.js";
 import {
+  canonicalStringify,
   createOfferRevocation,
   createSignedOffer,
   generateOfferKeyPair,
   signRecurrenceRequest
 } from "../packages/protocol/src/index.js";
+import { ed25519Sign, offerPrivateKeysFromPem } from "../packages/protocol/src/crypto.js";
 import {
   FiberOffersClient,
   FiberPaymentClient,
@@ -223,6 +225,42 @@ try {
     const afterwards = await statusAndCode(client.requestInvoice(created.offer.offer_id, { amount, asset: ckb }));
     expect(afterwards === "410 OFFER_REVOKED", "invoice requests are refused with 410", afterwards);
     return { offer_id: created.offer.offer_id, revoked_at: revoked.revoked_at, after_revocation: afterwards };
+  });
+
+  await runCase("post-quantum", "A hybrid offer is paid with both keys checked, and revoked only by both", async () => {
+    const created = await newOffer({ description: "E2E hybrid offer", amount_max: String(BigInt(amount) * 10n) });
+    expect(created.offer.extensions?.pq_key?.alg === "ML-DSA-65", "the SDK made a hybrid offer", created.offer.extensions);
+    expect(Boolean(created.pq_proof), "the offer has its post-quantum proof");
+    const served = await client.getOffer(created.offer.offer_id);
+    expect(served.pq_proof?.signature === created.pq_proof.signature, "the resolver serves the proof with the offer");
+
+    // A wallet that accepts only hybrid offers pays it from the encoded form
+    // alone: it fetches the proof and checks both signatures first.
+    const strict = new FiberPaymentFlowClient({ resolverClient: client, paymentClient: payer, requirePostQuantum: true });
+    const paid = await strict.payOffer(created.encoded_offer, { amount, asset: ckb }, { execute, confirm: true, ...routeOptions });
+    expect(paid.status === done, "the hybrid offer is paid", paid.status);
+
+    // Someone holding only the Ed25519 key cannot revoke it.
+    const revocation = createOfferRevocation(created.offer, created.offer_private_key_pem, { reason: "e2e" });
+    const { signature: _signature, pq_signature: _pq, ...body } = revocation;
+    const seed = offerPrivateKeysFromPem(created.offer_private_key_pem, "key").ed25519Seed;
+    const classicalOnly = {
+      ...body,
+      signature: { scheme: "ed25519", value: Buffer.from(ed25519Sign(Buffer.from(canonicalStringify(body)), seed)).toString("base64url") }
+    };
+    const refused = await statusAndCode(client.revokeOffer(created.offer.offer_id, classicalOnly));
+    expect(refused === "400 PQ_SIGNATURE_REQUIRED", "a revocation signed with Ed25519 alone is refused", refused);
+    const revoked = await client.revokeOffer(created.offer.offer_id, revocation);
+    const afterwards = await statusAndCode(client.requestInvoice(created.offer.offer_id, { amount, asset: ckb }));
+    expect(afterwards === "410 OFFER_REVOKED", "both keys together revoke it", afterwards);
+    return {
+      offer_id: created.offer.offer_id,
+      pq_key: created.offer.extensions.pq_key,
+      proof_bytes: JSON.stringify(created.pq_proof).length,
+      payment: brief(paid),
+      ed25519_only_revocation: refused,
+      revoked_at: revoked.revoked_at
+    };
   });
 
   await runCase("tamper-rejection", "The SDK refuses offers and invoices a resolver substituted", async () => {

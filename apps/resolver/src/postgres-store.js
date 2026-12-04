@@ -33,15 +33,16 @@ export class PostgresOfferStore {
   async upsertOffer(offer, encodedOffer, options = {}) {
     return this.#transaction(async (client) => {
       const result = await client.query(
-        `INSERT INTO fiber_offers (offer_id, offer, encoded_offer, ownership)
-         VALUES ($1, $2, $3, $4)
+        `INSERT INTO fiber_offers (offer_id, offer, encoded_offer, ownership, pq_proof)
+         VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (offer_id) DO UPDATE SET
            offer = EXCLUDED.offer,
            encoded_offer = EXCLUDED.encoded_offer,
            ownership = COALESCE(EXCLUDED.ownership, fiber_offers.ownership),
+           pq_proof = COALESCE(EXCLUDED.pq_proof, fiber_offers.pq_proof),
            updated_at = now()
          RETURNING *`,
-        [offer.offer_id, json(offer), encodedOffer, json(options.ownership)]
+        [offer.offer_id, json(offer), encodedOffer, json(options.ownership), json(options.pqProof)]
       );
       if (options.username) await this.#bindUsername(client, options.username, offer.offer_id);
       return offerRow(result.rows[0]);
@@ -954,6 +955,7 @@ function offerRow(row) {
     disabled: row.disabled,
     operator_disabled: row.operator_disabled ?? undefined,
     ownership: row.ownership,
+    pq_proof: row.pq_proof ?? undefined,
     revocation: row.revocation,
     revoked_at: iso(row.revoked_at),
     created_at: iso(row.created_at),

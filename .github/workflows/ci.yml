@@ -46,6 +46,7 @@ on:
       - "!deploy/**"
       - "!.github/**"
       - ".github/workflows/ci.yml"
+      - ".github/python-requirements.txt"
   schedule:
     # Mondays at 05:23 UTC.
     - cron: "23 5 * * 1"
@@ -102,10 +103,16 @@ jobs:
           package-manager-cache: false
 
       # The second implementation of the format (docs/test-vectors/verify.py)
-      # needs it. Without it those tests would skip, which the check below
-      # does not allow.
-      - name: Python cryptography package
-        run: python3 -c "import cryptography" || (sudo apt-get update -q && sudo apt-get install -y -q python3-cryptography)
+      # needs the cryptography package with ML-DSA (48 or newer), which
+      # Ubuntu 24.04 does not ship. It is installed from pinned, hash-checked
+      # wheels into an environment of its own; the tests find it through
+      # FIBER_OFFERS_PYTHON. Without it those tests would skip, which the
+      # check below does not allow.
+      - name: Python verifier dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/python"
+          "$RUNNER_TEMP/python/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary :all: -r .github/python-requirements.txt
+          echo "FIBER_OFFERS_PYTHON=$RUNNER_TEMP/python/bin/python" >> "$GITHUB_ENV"
 
       - run: npm ci
 

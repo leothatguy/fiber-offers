@@ -343,6 +343,57 @@ content of `extensions`, and uses `resolver_url` alone. List only resolvers that
 share `resolver_url`'s node and records ([specification 7.6](spec-v1.md#76-fallback-resolvers));
 the SDK's payment flow tries them in order when one is down.
 
+### Hybrid post-quantum keys
+
+A hybrid offer key pairs Ed25519 with ML-DSA-65 (FIPS 204), so that what it
+signs stays unforgeable while either algorithm holds
+([specification 2.9](spec-v1.md#29-post-quantum-key)):
+
+```js
+import {
+  createOfferProof,
+  createOfferRevocation,
+  createSignedOffer,
+  generateOfferKeyPair,
+  verifyOffer,
+  verifyOfferRevocation
+} from "@fiber-offers/protocol";
+
+const keys = generateOfferKeyPair({ postQuantum: true });
+// keys.privateKeyPem: the Ed25519 and the ML-DSA-65 PKCS #8 blocks, one after the other
+// keys.pqPublicKey:   the ML-DSA-65 public key, base64url
+
+const offer = createSignedOffer({ ...terms, public_key: keys.publicKeyPem }, keys.privateKeyPem);
+// offer.extensions.pq_key = { alg: "ML-DSA-65", hash: "..." }
+const pqProof = createOfferProof(offer, keys.privateKeyPem);
+
+verifyOffer(offer);              // { ok: false, code: "PQ_PROOF_REQUIRED" }
+verifyOffer(offer, { pqProof }); // { ok: true, post_quantum: true }
+
+const revocation = createOfferRevocation(offer, keys.privateKeyPem); // carries pq_signature
+verifyOfferRevocation(offer, revocation); // { ok: true, post_quantum: true }
+```
+
+- **The offer commits to the ML-DSA-65 key by its hash**, in `extensions.pq_key`.
+  The key (1,952 bytes) and its signature (3,309 bytes) are too large for an
+  offer or a QR code, so the proof travels beside it: register it with the
+  offer, and a resolver serves it with the offer.
+- **`verifyOffer` refuses a hybrid offer without its proof**, so a hybrid offer
+  cannot be passed off as a classical one. `{ requirePostQuantum: true }` also
+  refuses offers that are not hybrid. Readers older than this extension ignore
+  `pq_key` and check the Ed25519 signature alone.
+- **A hybrid offer is revoked only by both keys.** `createOfferRevocation` adds
+  `pq_signature` when the offer names a post-quantum key, and the Ed25519
+  signature covers it.
+- **A hybrid subscriber key** makes hybrid cycle requests: `signRecurrenceRequest`
+  adds `subscriber_pq_public_key` and `subscriber_pq_signature`, and
+  `subscriptionId(publicKeyPem, pqPublicKey)` covers both keys.
+- **Keys are RFC 9881 PEM** and interoperate with OpenSSL 3.5 and newer. Signing
+  is hedged by default; `{ deterministic: true }` gives FIPS 204's deterministic
+  variant, which the conformance vectors use.
+- `generateOfferKeyPair()` still makes a classical Ed25519 key unless asked;
+  the SDK, the CLI and the reference resolver's demo make hybrid keys by default.
+
 ### Encoded form
 
 `encodeOffer` writes lowercase Bech32m. `decodeOffer` accepts lowercase or

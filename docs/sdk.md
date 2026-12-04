@@ -150,6 +150,49 @@ every offer, payment and idempotency key the others know (specification 7.6).
 Register the offer once; every resolver reads it from the shared database.
 `offerResolverUrls(offer)` returns `resolver_url` followed by the fallbacks.
 
+### Post-quantum signatures
+
+`createOffer` makes a hybrid offer key by default, Ed25519 and ML-DSA-65
+([specification 2.9](spec-v1.md#29-post-quantum-key)), and returns the offer's
+post-quantum proof as `pq_proof`. Register the two together;
+`createAndRegisterOfferFromNode` and `createAndRegisterOffer` do it for you:
+
+```js
+const created = await offers.createOffer(input, options);
+await offers.registerOffer(created.offer, { username: "coffee", pqProof: created.pq_proof });
+```
+
+Pass `postQuantum: false` for a classical offer, also with a `keyPair` you
+supply; a classical key makes a classical offer either way. Keep
+`offer_private_key_pem`: for a hybrid offer it holds both keys, and revoking
+the offer needs both.
+
+`registerOffer` fails with `PQ_PROOF_NOT_KEPT` when the resolver answers
+without the proof it was sent. That is a resolver older than hybrid offers: it
+takes the offer, which is a valid v1 offer, but drops the proof, and would let
+the Ed25519 key alone revoke it. The offer is registered there all the same.
+Upgrade the resolver, and every replica and fallback of it, then register the
+offer again; or revoke it and make a classical offer.
+
+On the payer's side nothing changes in the calls:
+
+- `getOffer`, `resolveOffer` and `resolveFiberAddress` check a hybrid offer with
+  the `pq_proof` the resolver serves beside it.
+- The payment flow, given an encoded hybrid offer, fetches its proof from the
+  offer's resolvers (with the same failover as invoice requests) before it
+  requests an invoice.
+- `flow.verifiedOffer(offer)` returns `{ offer, pq_proof }`, checked as a
+  payment checks it, for an encoded offer, an offer object or an offer ID.
+- The recurring scheduler checks an offer the same way through its payment
+  flow, and subscribes to a hybrid offer with a hybrid key when the offer's
+  resolvers serve its proof, which shows they accept hybrid subscriptions
+  (specification 11.1); a hybrid subscription cannot be acted for with its
+  Ed25519 key alone. Otherwise it subscribes with a classical key, which every
+  resolver accepts.
+- `requirePostQuantum: true`, on `FiberOffersClient`, `FiberPaymentFlowClient`
+  or `FiberRecurringPaymentScheduler`, refuses offers that are not hybrid. The
+  scheduler follows its payment flow's setting unless given its own.
+
 ## Resolve an offer and request an invoice
 
 ```js

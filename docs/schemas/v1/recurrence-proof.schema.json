@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/leothatguy/fiber-offers/main/docs/schemas/v1/recurrence-proof.schema.json",
   "title": "What a subscriber signs for one cycle",
-  "description": "Never sent. A cycle request's subscriber_signature is an Ed25519 signature over the UTF-8 canonical JSON of this object, built from the request and the offer (docs/spec-v1.md, section 11.1). Naming the offer means a signature cannot be replayed against another offer.",
+  "description": "Never sent. A cycle request's subscriber_signature is an Ed25519 signature over the UTF-8 canonical JSON of this object, built from the request and the offer (docs/spec-v1.md, section 11.1). Naming the offer means a signature cannot be replayed against another offer. A hybrid subscription's subscriber_pq_signature is an ML-DSA-65 signature over the same bytes, with the context string fiberoffer-recurrence-v1.",
   "type": "object",
   "properties": {
     "scheme": { "const": "fiberoffer-recurrence-v1" },

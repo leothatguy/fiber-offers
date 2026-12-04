@@ -3,16 +3,23 @@ import { canonicalize, canonicalStringify } from "./canonical.js";
 import {
   base64UrlDecodeBytes,
   base64UrlEncodeBytes,
+  concatBytes,
   ed25519GenerateSeed,
   ed25519PrivateKeyPem,
   ed25519PublicKeyFromPem,
   ed25519PublicKeyOf,
   ed25519PublicKeyPem,
-  ed25519SeedFromPem,
   ed25519Sign,
   ed25519SpkiDer,
   ed25519Verify,
   hex,
+  ML_DSA_65_LENGTHS,
+  mlDsa65GenerateSeed,
+  mlDsa65KeyFromSeed,
+  mlDsa65PrivateKeyPem,
+  mlDsa65Sign,
+  mlDsa65Verify,
+  offerPrivateKeysFromPem,
   sha256Bytes,
   utf8Bytes,
   utf8Length
@@ -27,6 +34,10 @@ export const OFFER_SCHEME = "fiberoffer-v1";
 export const OFFER_HRP = "fbroffer";
 export const REVOCATION_SCHEME = "fiberoffer-revocation-v1";
 export const RECURRENCE_REQUEST_SCHEME = "fiberoffer-recurrence-v1";
+// The post-quantum signature algorithm of a hybrid offer key (specification
+// 2.9). Each signature it makes names what it signs in its FIPS 204 context
+// string: the scheme of the object signed.
+export const PQ_ALGORITHM = "ML-DSA-65";
 export const SUPPORTED_ASSET_TYPES = new Set(["ckb", "udt", "rgbpp"]);
 export const SUPPORTED_NETWORKS = new Set(["mainnet", "testnet", "dev"]);
 
@@ -77,13 +88,30 @@ const KNOWN_OFFER_FIELDS = new Set([
 ]);
 
 // A new offer key: Ed25519, as PEM (PKCS #8 for the private key, the
-// SubjectPublicKeyInfo for the public key).
-export function generateOfferKeyPair() {
+// SubjectPublicKeyInfo for the public key). With `postQuantum: true` it is a
+// hybrid key: an ML-DSA-65 key is made too, its PKCS #8 block follows the
+// Ed25519 one in `privateKeyPem`, and `pqPublicKey` is its public key in
+// base64url. Offers, revocations and subscription cycles signed with a hybrid
+// key carry both signatures.
+export function generateOfferKeyPair(options = {}) {
   const seed = ed25519GenerateSeed();
-  return {
+  const keys = {
     privateKeyPem: ed25519PrivateKeyPem(seed),
     publicKeyPem: ed25519PublicKeyPem(ed25519PublicKeyOf(seed))
   };
+  if (!options.postQuantum) return keys;
+  const pqSeed = mlDsa65GenerateSeed();
+  return {
+    privateKeyPem: keys.privateKeyPem + mlDsa65PrivateKeyPem(pqSeed),
+    publicKeyPem: keys.publicKeyPem,
+    pqPublicKey: base64UrlEncodeBytes(mlDsa65KeyFromSeed(pqSeed).publicKey)
+  };
+}
+
+// What an offer carries in `extensions.pq_key` for an ML-DSA-65 public key
+// (base64url or bytes): the algorithm and the base64url SHA-256 of the key.
+export function pqKeyCommitment(pqPublicKey) {
+  return { alg: PQ_ALGORITHM, hash: base64UrlEncodeBytes(sha256Bytes(pqPublicKeyBytes(pqPublicKey, "pq_public_key"))) };
 }
 
 // SHA-256, in hex, of a string (as UTF-8), of bytes, or of any other value's
@@ -98,10 +126,15 @@ export function base64UrlEncode(value) {
   return base64UrlEncodeBytes(toBytes(value));
 }
 
-// The bytes of a base64url string, with or without padding. Throws on any
-// character outside the base64url alphabet.
+// The bytes of a base64url string, with or without padding. Throws
+// INVALID_BASE64URL for any character outside the base64url alphabet, or a
+// length no bytes encode to.
 export function base64UrlDecode(value) {
-  return base64UrlDecodeBytes(value);
+  try {
+    return base64UrlDecodeBytes(value);
+  } catch (error) {
+    throw new FiberOfferError(`not base64url: ${error.message}`, "INVALID_BASE64URL");
+  }
 }
 
 function isBytes(value) {
@@ -206,9 +239,8 @@ export function buildUnsignedOffer(input, options = {}) {
 
 export function signOffer(unsignedOffer, privateKeyPem) {
   assertValidOffer(unsignedOffer, { requireSignature: false });
-  const seed = ed25519PrivateKey(privateKeyPem, "offer private key");
-  const payload = utf8Bytes(canonicalStringify(stripFields(unsignedOffer, ["signature"])));
-  const signature = ed25519Sign(payload, seed);
+  const seed = offerPrivateKeys(privateKeyPem, "offer private key").ed25519Seed;
+  const signature = ed25519Sign(offerSigningBytes(unsignedOffer), seed);
   return {
     ...unsignedOffer,
     signature: {
@@ -218,12 +250,77 @@ export function signOffer(unsignedOffer, privateKeyPem) {
   };
 }
 
+// With a hybrid key (one that includes an ML-DSA-65 key) the offer commits to
+// the post-quantum key in `extensions.pq_key`, unless `options.postQuantum` is
+// false. Its post-quantum proof is made by createOfferProof.
 export function createSignedOffer(input, privateKeyPem, options = {}) {
-  const unsigned = buildUnsignedOffer(input, options);
+  const keys = offerPrivateKeys(privateKeyPem, "offer private key");
+  let content = input;
+  // An absent extensions member may be written as null in loose input.
+  const extensions = input?.extensions ?? undefined;
+  if (keys.mlDsa65 && options.postQuantum !== false && (extensions === undefined || isPlainObject(extensions))) {
+    const commitment = pqKeyCommitment(keys.mlDsa65.publicKey);
+    if (extensions?.pq_key !== undefined && canonicalStringify(extensions.pq_key) !== canonicalStringify(commitment)) {
+      throw new FiberOfferError("extensions.pq_key does not name the key signing the offer", "PQ_KEY_MISMATCH");
+    }
+    content = { ...input, extensions: { ...(extensions ?? {}), pq_key: commitment } };
+  }
+  const unsigned = buildUnsignedOffer(content, options);
   return signOffer(unsigned, privateKeyPem);
 }
 
-export function verifyOffer(offer) {
+// The post-quantum proof of an offer that names a post-quantum key: the
+// ML-DSA-65 public key and its signature over the same bytes the Ed25519
+// signature covers, with the context "fiberoffer-v1". It travels beside the
+// offer (a resolver serves it with the offer), not inside it.
+// `options.deterministic` signs with FIPS 204's deterministic variant.
+export function createOfferProof(offer, privateKeyPem, options = {}) {
+  assertValidOffer(offer, { requireSignature: true });
+  const pqKey = offer.extensions?.pq_key;
+  if (!pqKey) throw new FiberOfferError("the offer names no post-quantum key", "PQ_KEY_REQUIRED");
+  const key = mlDsaKeyFor(pqKey, privateKeyPem, "offer private key");
+  const signature = mlDsa65Sign(offerSigningBytes(offer), key.secretKey, OFFER_SCHEME, options);
+  return { alg: PQ_ALGORITHM, public_key: base64UrlEncodeBytes(key.publicKey), signature: base64UrlEncodeBytes(signature) };
+}
+
+// Checks an offer: its form, its ID and its Ed25519 signature, and, when it
+// names a post-quantum key, the post-quantum proof given in `options.pqProof`.
+// An offer that names a post-quantum key does not verify without its proof,
+// so it cannot be passed off as a classical one. `options.requirePostQuantum`
+// also refuses an offer that names no post-quantum key. Returns { ok: true }
+// ({ ok: true, post_quantum: true } for a verified hybrid offer), or
+// { ok: false, code, message }.
+export function verifyOffer(offer, options = {}) {
+  const classical = verifyClassicalOffer(offer);
+  if (!classical.ok) return classical;
+  const pqKey = offer.extensions?.pq_key;
+  if (!pqKey) {
+    return options.requirePostQuantum
+      ? { ok: false, code: "PQ_KEY_REQUIRED", message: "the offer names no post-quantum key" }
+      : classical;
+  }
+  if (options.pqProof === undefined || options.pqProof === null) {
+    return { ok: false, code: "PQ_PROOF_REQUIRED", message: "the offer names a post-quantum key and needs its post-quantum proof" };
+  }
+  const proof = options.pqProof;
+  if (
+    !isPlainObject(proof) ||
+    Object.keys(proof).sort().join() !== "alg,public_key,signature" ||
+    proof.alg !== pqKey.alg ||
+    !isCanonicalBase64Url(proof.public_key, ML_DSA_65_LENGTHS.publicKey) ||
+    !isCanonicalBase64Url(proof.signature, ML_DSA_65_LENGTHS.signature)
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_PQ_PROOF",
+      message: `a post-quantum proof is exactly { alg: "${PQ_ALGORITHM}", public_key, signature }, each in base64url`
+    };
+  }
+  const failure = checkPqSignature(pqKey, proof.public_key, proof.signature, offerSigningBytes(offer), OFFER_SCHEME);
+  return failure ?? { ok: true, post_quantum: true };
+}
+
+function verifyClassicalOffer(offer) {
   assertValidOffer(offer, { requireSignature: true });
 
   const expectedId = `0x${sha256Hex(stripFields(offer, ["offer_id", "signature"]))}`;
@@ -238,9 +335,8 @@ export function verifyOffer(offer) {
   try {
     // assertValidOffer has already established that this is an Ed25519 key.
     const key = ed25519PublicKey(offer.public_key, "public_key");
-    const payload = utf8Bytes(canonicalStringify(stripFields(offer, ["signature"])));
     const signature = base64UrlDecode(offer.signature.value);
-    const ok = ed25519Verify(signature, payload, key);
+    const ok = ed25519Verify(signature, offerSigningBytes(offer), key);
     return ok
       ? { ok: true }
       : { ok: false, code: "INVALID_SIGNATURE", message: "offer signature is invalid" };
@@ -253,6 +349,11 @@ export function verifyOffer(offer) {
   }
 }
 
+// For an offer that names a post-quantum key, the revocation also carries
+// `pq_signature`: the ML-DSA-65 key and its signature over the revocation
+// without its two signatures. The Ed25519 signature then covers everything but
+// itself, `pq_signature` included, so removing the post-quantum signature
+// breaks the classical one too. The private key must be the hybrid key.
 export function createOfferRevocation(offer, privateKeyPem, input = {}) {
   assertValidOffer(offer, { requireSignature: true });
   const revocation = {
@@ -262,12 +363,22 @@ export function createOfferRevocation(offer, privateKeyPem, input = {}) {
     revoked_at: normalizeUnixTimestamp(input.revoked_at ?? Math.floor(Date.now() / 1000), "revoked_at"),
     reason: optionalString(input.reason, "reason")
   };
-  const seed = ed25519PrivateKey(privateKeyPem, "offer private key");
+  const seed = offerPrivateKeys(privateKeyPem, "offer private key").ed25519Seed;
+  let signed = revocation;
+  const pqKey = offer.extensions?.pq_key;
+  if (pqKey) {
+    const key = mlDsaKeyFor(pqKey, privateKeyPem, "offer private key");
+    const value = mlDsa65Sign(utf8Bytes(canonicalStringify(revocation)), key.secretKey, REVOCATION_SCHEME, input);
+    signed = {
+      ...revocation,
+      pq_signature: { alg: PQ_ALGORITHM, public_key: base64UrlEncodeBytes(key.publicKey), value: base64UrlEncodeBytes(value) }
+    };
+  }
   return {
-    ...revocation,
+    ...signed,
     signature: {
       scheme: "ed25519",
-      value: base64UrlEncode(ed25519Sign(utf8Bytes(canonicalStringify(revocation)), seed))
+      value: base64UrlEncode(ed25519Sign(utf8Bytes(canonicalStringify(signed)), seed))
     }
   };
 }
@@ -306,9 +417,29 @@ export function verifyOfferRevocation(offer, revocation, options = {}) {
       utf8Bytes(canonicalStringify(payload)),
       ed25519PublicKey(offer.public_key, "public_key")
     );
-    return ok
-      ? { ok: true }
-      : { ok: false, code: "INVALID_REVOCATION_SIGNATURE", message: "revocation signature is invalid" };
+    if (!ok) return { ok: false, code: "INVALID_REVOCATION_SIGNATURE", message: "revocation signature is invalid" };
+    const pqKey = offer.extensions?.pq_key;
+    if (!pqKey) return { ok: true };
+    // An offer that names a post-quantum key is revoked only by both keys.
+    const pqSignature = revocation.pq_signature;
+    if (pqSignature === undefined) {
+      return { ok: false, code: "PQ_SIGNATURE_REQUIRED", message: "revoking this offer needs a post-quantum signature as well" };
+    }
+    if (
+      !isPlainObject(pqSignature) ||
+      Object.keys(pqSignature).sort().join() !== "alg,public_key,value" ||
+      pqSignature.alg !== pqKey.alg ||
+      !isCanonicalBase64Url(pqSignature.public_key, ML_DSA_65_LENGTHS.publicKey) ||
+      !isCanonicalBase64Url(pqSignature.value, ML_DSA_65_LENGTHS.signature)
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_PQ_SIGNATURE",
+        message: `pq_signature is exactly { alg: "${PQ_ALGORITHM}", public_key, value }, each in base64url`
+      };
+    }
+    const message = utf8Bytes(canonicalStringify(stripFields(revocation, ["signature", "pq_signature"])));
+    return checkPqSignature(pqKey, pqSignature.public_key, pqSignature.value, message, REVOCATION_SCHEME) ?? { ok: true, post_quantum: true };
   } catch (error) {
     return { ok: false, code: "INVALID_REVOCATION", message: error.message };
   }
@@ -457,9 +588,16 @@ function isCanonicalSignature(signature) {
   return isCanonicalBase64Url(signature.value, 64);
 }
 
+// Whether `value` is the one base64url spelling (no padding) of `byteLength`
+// bytes. Never throws: a string of an impossible length is simply not one.
 function isCanonicalBase64Url(value, byteLength) {
   if (typeof value !== "string" || !/^[A-Za-z0-9_-]+$/.test(value)) return false;
-  const bytes = base64UrlDecode(value);
+  let bytes;
+  try {
+    bytes = base64UrlDecode(value);
+  } catch {
+    return false;
+  }
   return bytes.length === byteLength && base64UrlEncode(bytes) === value;
 }
 
@@ -558,35 +696,50 @@ function assertRecurrenceTerms(offer, request) {
 
 // The subscription's identifier: a hash of the subscriber's public key, so an
 // ID cannot be claimed by anyone who does not hold the matching private key.
-export function subscriptionId(publicKeyPem) {
+// A hybrid subscription also has an ML-DSA-65 key (base64url or bytes), and
+// its ID covers both keys, so neither key alone can act for it.
+export function subscriptionId(publicKeyPem, pqPublicKey = undefined) {
   const der = ed25519SpkiDer(ed25519PublicKey(publicKeyPem, "subscriber_public_key"));
-  return `sub_${hex(sha256Bytes(der)).slice(0, 40)}`;
+  const input = pqPublicKey === undefined ? der : concatBytes(der, pqPublicKeyBytes(pqPublicKey, "subscriber_pq_public_key"));
+  return `sub_${hex(sha256Bytes(input)).slice(0, 40)}`;
 }
 
 // Adds the subscription proof to a cycle request: `approval_id`,
 // `subscriber_public_key` and `subscriber_signature`. Send the result as the
 // invoice request.
-export function signRecurrenceRequest(offer, request, subscriberPrivateKeyPem) {
+// With a hybrid subscriber key the request also carries
+// `subscriber_pq_public_key` and `subscriber_pq_signature`, and `approval_id`
+// is the hybrid subscription ID. `options.deterministic` signs with FIPS 204's
+// deterministic variant.
+export function signRecurrenceRequest(offer, request, subscriberPrivateKeyPem, options = {}) {
   assertValidOffer(offer, { requireSignature: true });
-  const seed = ed25519PrivateKey(subscriberPrivateKeyPem, "subscriber key");
+  const keys = offerPrivateKeys(subscriberPrivateKeyPem, "subscriber key");
+  const seed = keys.ed25519Seed;
   const publicKeyPem = ed25519PublicKeyPem(ed25519PublicKeyOf(seed));
+  const pqPublicKey = keys.mlDsa65 ? base64UrlEncodeBytes(keys.mlDsa65.publicKey) : undefined;
   const validated = validateResolutionRequest(offer, request);
   const fields = {
     amount: validated.amount,
     asset: validated.asset,
     recurrence_cycle: request.recurrence_cycle,
     ...(request.scheduled_for !== undefined ? { scheduled_for: request.scheduled_for } : {}),
-    approval_id: subscriptionId(publicKeyPem)
+    approval_id: subscriptionId(publicKeyPem, pqPublicKey)
   };
   if (!Number.isSafeInteger(fields.recurrence_cycle)) {
     throw new FiberOfferError("recurrence_cycle is required on a recurring cycle request", "INVALID_RECURRENCE_CYCLE");
   }
-  const signature = ed25519Sign(recurrenceSigningPayload(offer, fields), seed);
-  return {
+  const payload = recurrenceSigningPayload(offer, fields);
+  const signed = {
     ...request,
     ...fields,
     subscriber_public_key: publicKeyPem,
-    subscriber_signature: base64UrlEncode(signature)
+    subscriber_signature: base64UrlEncode(ed25519Sign(payload, seed))
+  };
+  if (!keys.mlDsa65) return signed;
+  return {
+    ...signed,
+    subscriber_pq_public_key: pqPublicKey,
+    subscriber_pq_signature: base64UrlEncodeBytes(mlDsa65Sign(payload, keys.mlDsa65.secretKey, RECURRENCE_REQUEST_SCHEME, options))
   };
 }
 
@@ -608,10 +761,21 @@ export function verifyRecurrenceRequest(offer, request) {
     };
   }
 
+  // A hybrid cycle carries both post-quantum members; one without the other is
+  // incomplete.
+  const hybrid = request.subscriber_pq_public_key !== undefined || request.subscriber_pq_signature !== undefined;
+  if (hybrid && (request.subscriber_pq_public_key === undefined || request.subscriber_pq_signature === undefined)) {
+    return {
+      ok: false,
+      code: "SUBSCRIPTION_PROOF_REQUIRED",
+      message: "a hybrid cycle request must carry subscriber_pq_public_key and subscriber_pq_signature"
+    };
+  }
+
   try {
     const validated = validateResolutionRequest(offer, request);
     const publicKey = ed25519PublicKey(request.subscriber_public_key, "subscriber_public_key");
-    if (subscriptionId(request.subscriber_public_key) !== request.approval_id) {
+    if (subscriptionId(request.subscriber_public_key, hybrid ? request.subscriber_pq_public_key : undefined) !== request.approval_id) {
       return {
         ok: false,
         code: "SUBSCRIPTION_KEY_MISMATCH",
@@ -627,10 +791,17 @@ export function verifyRecurrenceRequest(offer, request) {
     });
     const valid =
       isCanonicalBase64Url(request.subscriber_signature, 64) &&
-      ed25519Verify(base64UrlDecode(request.subscriber_signature), payload, publicKey);
-    return valid
-      ? { ok: true }
-      : { ok: false, code: "INVALID_SUBSCRIPTION_SIGNATURE", message: "subscriber signature is invalid" };
+      ed25519Verify(base64UrlDecode(request.subscriber_signature), payload, publicKey) &&
+      (!hybrid ||
+        (isCanonicalBase64Url(request.subscriber_pq_signature, ML_DSA_65_LENGTHS.signature) &&
+          mlDsa65Verify(
+            base64UrlDecodeBytes(request.subscriber_pq_signature),
+            payload,
+            pqPublicKeyBytes(request.subscriber_pq_public_key, "subscriber_pq_public_key"),
+            RECURRENCE_REQUEST_SCHEME
+          )));
+    if (!valid) return { ok: false, code: "INVALID_SUBSCRIPTION_SIGNATURE", message: "subscriber signature is invalid" };
+    return hybrid ? { ok: true, post_quantum: true } : { ok: true };
   } catch (error) {
     if (error instanceof FiberOfferError) return { ok: false, code: error.code, message: error.message };
     return { ok: false, code: "INVALID_SUBSCRIPTION_SIGNATURE", message: error.message };
@@ -659,9 +830,49 @@ function ed25519PublicKey(publicKeyPem, field) {
   return ed25519PublicKeyFromPem(requiredString(publicKeyPem, field), field);
 }
 
-// The 32-byte seed of an Ed25519 private key given as PKCS #8 PEM.
-function ed25519PrivateKey(privateKeyPem, field) {
-  return ed25519SeedFromPem(privateKeyPem, field);
+// The keys in an offer or subscriber private key PEM: { ed25519Seed,
+// mlDsa65? }. A single Ed25519 block is a classical key.
+function offerPrivateKeys(privateKeyPem, field) {
+  return offerPrivateKeysFromPem(privateKeyPem, field);
+}
+
+// The ML-DSA-65 key in `privateKeyPem` that `pqKey` (an offer's
+// extensions.pq_key) names.
+function mlDsaKeyFor(pqKey, privateKeyPem, field) {
+  const keys = offerPrivateKeys(privateKeyPem, field);
+  if (!keys.mlDsa65) {
+    throw new FiberOfferError(`${field} holds no ML-DSA-65 key, and this offer names one`, "PQ_KEY_REQUIRED");
+  }
+  if (pqKeyCommitment(keys.mlDsa65.publicKey).hash !== pqKey.hash) {
+    throw new FiberOfferError(`${field} holds another ML-DSA-65 key than the one this offer names`, "PQ_KEY_MISMATCH");
+  }
+  return keys.mlDsa65;
+}
+
+// The raw bytes of an ML-DSA-65 public key given as canonical base64url or as
+// bytes.
+function pqPublicKeyBytes(value, field) {
+  if (isBytes(value) && value.length === ML_DSA_65_LENGTHS.publicKey) return Uint8Array.from(value);
+  if (isCanonicalBase64Url(value, ML_DSA_65_LENGTHS.publicKey)) return base64UrlDecodeBytes(value);
+  throw new FiberOfferError(`${field} must be an ML-DSA-65 public key in base64url`, "INVALID_PUBLIC_KEY", { field });
+}
+
+// Checks a post-quantum signature against the key an offer names: the key's
+// hash first (PQ_KEY_MISMATCH), then the signature (INVALID_PQ_SIGNATURE).
+// Returns undefined when it holds.
+function checkPqSignature(pqKey, publicKeyText, signatureText, message, context) {
+  const publicKey = base64UrlDecodeBytes(publicKeyText);
+  if (pqKeyCommitment(publicKey).hash !== pqKey.hash) {
+    return { ok: false, code: "PQ_KEY_MISMATCH", message: "the post-quantum key is not the one the offer names" };
+  }
+  return mlDsa65Verify(base64UrlDecodeBytes(signatureText), message, publicKey, context)
+    ? undefined
+    : { ok: false, code: "INVALID_PQ_SIGNATURE", message: "the post-quantum signature is invalid" };
+}
+
+// What both of an offer's signatures cover: the offer without `signature`.
+function offerSigningBytes(offer) {
+  return utf8Bytes(canonicalStringify(stripFields(offer, ["signature"])));
 }
 
 // The one spelling of a public key in an offer: the PEM of its
@@ -695,15 +906,19 @@ function isExtensionField(key) {
 }
 
 // Fields a reader may ignore: `extensions` and anything named `x_...`. They
-// are signed like everything else. The one member this format defines inside
-// `extensions`, `fallback_resolvers`, is brought to its canonical form here, and
-// the size limit applies to that form.
+// are signed like everything else. The members this format defines inside
+// `extensions`, `fallback_resolvers` and `pq_key`, are checked and brought to
+// their canonical form here, and the size limit applies to that form.
 function extensionFields(input, network, resolverUrl) {
   const fields = Object.fromEntries(
     Object.entries(input).filter(([key, value]) => isExtensionField(key) && value !== undefined && value !== null)
   );
   if (fields.extensions !== undefined && !isPlainObject(fields.extensions)) {
     throw new FiberOfferError("extensions must be an object", "INVALID_EXTENSIONS");
+  }
+  if (fields.extensions !== undefined && Object.hasOwn(fields.extensions, "pq_key")) {
+    const { pq_key: pqKey, ...rest } = fields.extensions;
+    fields.extensions = pqKey === undefined ? rest : { ...rest, pq_key: normalizePqKey(pqKey) };
   }
   if (fields.extensions !== undefined && Object.hasOwn(fields.extensions, "fallback_resolvers")) {
     const { fallback_resolvers: fallbacks, ...rest } = fields.extensions;
@@ -714,6 +929,22 @@ function extensionFields(input, network, resolverUrl) {
   }
   assertSignableJson(fields, "extensions", OFFER_LIMITS.extensions_bytes, { eachField: true });
   return fields;
+}
+
+// `extensions.pq_key`: the post-quantum key an offer commits to, as
+// { alg: "ML-DSA-65", hash } with `hash` the base64url SHA-256 of the raw
+// public key. A reader that does not know this member ignores it; one that
+// does needs the offer's post-quantum proof (verifyOffer).
+function normalizePqKey(value) {
+  const field = "extensions.pq_key";
+  const refuse = (message, reason) => new FiberOfferError(`${field} ${message}`, "INVALID_PQ_KEY", { field, reason });
+  if (!isPlainObject(value)) throw refuse("must be an object", "not_an_object");
+  if (Object.keys(value).sort().join() !== "alg,hash") throw refuse("has exactly the members alg and hash", "members");
+  if (value.alg !== PQ_ALGORITHM) throw refuse(`alg must be "${PQ_ALGORITHM}"`, "algorithm");
+  if (!isCanonicalBase64Url(value.hash, 32)) {
+    throw refuse("hash must be the base64url SHA-256 of the public key, without padding", "hash");
+  }
+  return { alg: value.alg, hash: value.hash };
 }
 
 // `extensions.fallback_resolvers`: 1 to 4 resolver URLs, each written as

@@ -1,0 +1,12 @@
+# What the independent Python verifier (docs/test-vectors/verify.py) needs in
+# CI. cryptography 48 or newer has ML-DSA, for hybrid offers; Ubuntu 24.04
+# ships 41. The hashes are those of the CPython 3.12 Linux x86_64 wheels the
+# ubuntu-24.04 runner installs; these cryptography wheels bundle OpenSSL 4.1.
+cryptography==51.0.0 \
+    --hash=sha256:d377381691102a232e35e8f9a2e43db430e059c62a4b39c747826e630ad694c4 \
+    --hash=sha256:8fee66fa5555fb4971c199a77ef398e36c4b38c7ecf7307d3034235a49e09d55 \
+    --hash=sha256:f757462a434cacd8ce84f669b6ff375bf4dcf15588bbba66fa8fd0ddb8b6483d
+cffi==2.1.1 \
+    --hash=sha256:c1453022f490d2459a11819d83ad1d586e9ff65a12ac3e705ffebd46d3685dcf
+pycparser==3.12 \
+    --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e

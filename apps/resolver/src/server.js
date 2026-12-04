@@ -5,6 +5,7 @@ import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { analyzePaymentReadiness, FiberTopologyClient } from "../../../packages/sdk/src/index.js";
 import {
+  createOfferProof,
   createSignedOffer,
   decodeOffer,
   encodeOffer,
@@ -881,7 +882,10 @@ function nextCursor(page) {
 async function registerOffer({ request, response, context, origin }) {
   const body = await readJsonBody(request);
   const { offer, encodedOffer } = submittedOffer(body);
-  const verification = verifyOffer(offer);
+  // A hybrid offer is registered only with its valid post-quantum proof, so
+  // that this resolver never serves one a wallet could not verify.
+  const pqProof = body.pq_proof ?? undefined;
+  const verification = verifyOffer(offer, { pqProof });
   if (!verification.ok) {
     throw httpError(400, verification.code, verification.message);
   }
@@ -892,7 +896,8 @@ async function registerOffer({ request, response, context, origin }) {
 
   const entry = await context.store.upsertOffer(offer, encodedOffer, {
     username: body.username,
-    ownership
+    ownership,
+    ...(verification.post_quantum ? { pqProof } : {})
   });
 
   sendJson(response, 201, offerResponse(entry, origin, body.username, { operator: await isOperator(request, context) }));
@@ -989,7 +994,9 @@ async function storedWebhook(context, params) {
 }
 
 async function createDemoOffer(body, origin, context) {
-  const keys = generateOfferKeyPair();
+  // A hybrid key, Ed25519 and ML-DSA-65 (specification 2.9), unless the
+  // request asks for a classical offer with post_quantum: false.
+  const keys = generateOfferKeyPair({ postQuantum: body.post_quantum !== false });
   const username = optionalUsername(body.username);
   const assets = body.assets ?? [{ asset_type: body.asset_type ?? "ckb", symbol: body.symbol ?? "CKB" }];
   const pricing = demoOfferPricing(body);
@@ -1025,9 +1032,10 @@ async function createDemoOffer(body, origin, context) {
     keys.privateKeyPem
   );
   const encodedOffer = encodeOffer(offer);
+  const pqProof = offer.extensions?.pq_key ? createOfferProof(offer, keys.privateKeyPem) : undefined;
   const ownership = await verifyOfferNodeOwnership(offer, context);
   await assertOfferAssetsSupported(offer, context);
-  const entry = await context.store.upsertOffer(offer, encodedOffer, { username, ownership });
+  const entry = await context.store.upsertOffer(offer, encodedOffer, { username, ownership, pqProof });
 
   return {
     ...offerResponse(entry, origin, username),
@@ -1075,7 +1083,7 @@ async function resolveInvoice(entry, body, context, origin, options = {}) {
     assertOfferActive(entry);
     // A stored offer can stop passing verification when the rules tighten
     // between versions. That is the offer's fault, not the payer's request.
-    const verification = safeVerifyOffer(entry.offer);
+    const verification = safeVerifyOffer(entry);
     if (!verification.ok) {
       throw httpError(
         409,
@@ -1527,7 +1535,7 @@ async function syncOfferResolutions(context, offerId, origin, options = {}) {
 
 async function checkOfferReadiness(entry, body, context, origin, options = {}) {
   const checks = [];
-  const verification = safeVerifyOffer(entry.offer);
+  const verification = safeVerifyOffer(entry);
 
   const unavailable = offerUnavailable(entry);
   if (unavailable) {
@@ -2118,7 +2126,7 @@ async function sendReconciliationCsv(response, store, offerId, origin) {
 
 function receiptResponse(entry, record, origin) {
   const resolution = publicResolution(record, origin, entry.offer.offer_id);
-  const verification = safeVerifyOffer(entry.offer);
+  const verification = safeVerifyOffer(entry);
 
   return {
     receipt_id: resolution.id,
@@ -2959,7 +2967,8 @@ function offerResponse(entry, origin, username = undefined, options = {}) {
     revoked_at: entry.revoked_at,
     ...(options.operator && entry.operator_disabled ? { operator_disabled: entry.operator_disabled } : {}),
     ownership: entry.ownership,
-    ...offerValidity(entry.offer)
+    ...(entry.pq_proof ? { pq_proof: entry.pq_proof } : {}),
+    ...offerValidity(entry)
   };
 }
 
@@ -2969,8 +2978,8 @@ function paymentLink(offer, origin) {
   return `${origin.replace(/\/$/, "")}/pay/${offer.offer_id}`;
 }
 
-function offerValidity(offer) {
-  const verification = safeVerifyOffer(offer);
+function offerValidity(entry) {
+  const verification = safeVerifyOffer(entry);
   return verification.ok
     ? { valid: true }
     : { valid: false, invalid_code: verification.code, invalid_reason: verification.message };
@@ -2994,7 +3003,7 @@ function offerListItem(entry, origin, username = undefined, options = {}) {
     payment_link: paymentLink(offer, origin),
     // False for an offer stored by an earlier version that no longer passes
     // verification. It cannot be paid and has to be issued again.
-    ...offerValidity(offer),
+    ...offerValidity(entry),
     created_at: entry.created_at,
     updated_at: entry.updated_at
   };
@@ -3172,9 +3181,41 @@ async function recurrenceStatus(entry, store, approvalId = undefined) {
   };
 }
 
-function safeVerifyOffer(offer) {
+// A stored offer, with its post-quantum proof when it is a hybrid offer.
+// Every read of a stored offer verifies it again (each offer on a list page,
+// each invoice request), and a hybrid offer's ML-DSA-65 check costs about a
+// millisecond. The result depends on the offer and its proof alone, never on
+// the time, so it is kept for the most recently read offers, keyed by a hash
+// of both: a changed offer or proof is a new key, and verified afresh.
+const VERIFICATION_CACHE_LIMIT = 10_000;
+const verificationCache = new Map();
+
+function safeVerifyOffer(entry) {
+  let key;
   try {
-    return verifyOffer(offer);
+    key = createHash("sha256")
+      .update(JSON.stringify([entry.offer, entry.pq_proof ?? null]))
+      .digest("hex");
+  } catch {
+    return verifyStoredOffer(entry);
+  }
+  const cached = verificationCache.get(key);
+  if (cached) {
+    verificationCache.delete(key);
+    verificationCache.set(key, cached);
+    return cached;
+  }
+  const result = Object.freeze(verifyStoredOffer(entry));
+  verificationCache.set(key, result);
+  if (verificationCache.size > VERIFICATION_CACHE_LIMIT) {
+    verificationCache.delete(verificationCache.keys().next().value);
+  }
+  return result;
+}
+
+function verifyStoredOffer(entry) {
+  try {
+    return verifyOffer(entry.offer, { pqProof: entry.pq_proof });
   } catch (error) {
     return {
       ok: false,

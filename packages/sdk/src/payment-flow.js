@@ -28,10 +28,27 @@ export class FiberPaymentFlowClient {
     // For paying through a resolver that predates invoice binding. Such an
     // invoice cannot be told apart from one issued for another order.
     this.allowUnboundInvoices = Boolean(options.allowUnboundInvoices);
+    // Pay only hybrid offers, verified with both of their keys
+    // (specification 2.9). Hybrid offers are always verified that way.
+    this.requirePostQuantum = Boolean(options.requirePostQuantum);
 
     if (!this.resolver) {
       throw new Error("FiberPaymentFlowClient requires a resolverClient");
     }
+  }
+
+  // The signed offer behind an encoded offer, an offer object or an offer ID,
+  // verified as a payment would verify it: a hybrid offer with its
+  // post-quantum proof, fetched from the offer's resolvers when not passed.
+  // Returns { offer, pq_proof }. The recurring scheduler uses it to approve.
+  async verifiedOffer(offerOrId) {
+    const { offer, pqProof } = await this.#signedOffer(offerOrId);
+    if (!offer) {
+      const error = new Error("this resolver client cannot fetch the offer to verify it");
+      error.code = "OFFER_UNAVAILABLE";
+      throw error;
+    }
+    return { offer, ...(pqProof ? { pq_proof: pqProof } : {}) };
   }
 
   async preparePayment(offerOrId, request, givenOptions = {}) {
@@ -284,36 +301,59 @@ export class FiberPaymentFlowClient {
   }
 
   // The signed offer behind whatever the caller passed: an encoded offer, a
-  // signed offer object, or an offer ID (fetched from the resolver). Whichever
-  // way it arrives its signature is checked here. An offer's ID is the hash of
-  // its contents, so an ID alone still pins down exactly one offer.
+  // signed offer object (or a resolver's answer, with its pq_proof), or an
+  // offer ID (fetched from the resolver). Whichever way it arrives its
+  // signatures are checked here: a hybrid offer's with its post-quantum proof,
+  // fetched from the offer's resolvers when the caller did not pass it. An
+  // offer's ID is the hash of its contents, so an ID alone still pins down
+  // exactly one offer.
   async #signedOffer(offerOrId) {
     if (isEncodedOffer(offerOrId)) {
-      const offer = assertVerifiedOffer(decodeOffer(offerOrId));
-      return { offerId: offer.offer_id, offer };
+      return this.#verifiedOffer(decodeOffer(offerOrId));
     }
 
     const candidate = offerOrId && typeof offerOrId === "object" ? offerOrId.offer ?? offerOrId : undefined;
     if (candidate?.scheme && candidate?.signature) {
-      const offer = assertVerifiedOffer(candidate);
-      return { offerId: offer.offer_id, offer };
+      return this.#verifiedOffer(candidate, offerOrId?.pq_proof);
     }
 
     const offerId = typeof offerOrId === "string" ? offerOrId : offerOrId?.offer_id;
     if (offerId && typeof this.resolver.getOffer === "function") {
       const resolved = await this.resolver.getOffer(offerId);
-      const offer = assertVerifiedOffer(resolved?.offer);
+      const offer = assertVerifiedOffer(resolved?.offer, resolved?.pq_proof, this.requirePostQuantum);
       if (offer.offer_id !== offerId) {
         const error = new Error("resolver returned a different offer than the one requested");
         error.code = "RESOLVED_OFFER_MISMATCH";
         throw error;
       }
-      return { offerId, offer };
+      return { offerId, offer, pqProof: resolved?.pq_proof };
     }
 
     // A resolver client that cannot fetch offers: the flow can prepare a
     // payment but has nothing to verify the invoice against.
     return { offerId: offerOrId, offer: undefined };
+  }
+
+  // An offer the caller holds. Its post-quantum proof, when it is a hybrid
+  // offer and the caller did not pass one, comes from the offer's resolvers,
+  // which serve it with the offer (specification 7.1), tried as invoice
+  // requests are. A resolver's getOffer verifies what it returns.
+  async #verifiedOffer(offer, pqProof = undefined) {
+    let proof = pqProof;
+    if (proof === undefined && needsProof(offer)) {
+      const resolvers = this.#resolversFor(offer);
+      const resolved = await resolvers.run(async (client) => {
+        if (typeof client.getOffer !== "function") {
+          const error = new Error("a hybrid offer needs its post-quantum proof, and this resolver client cannot fetch it");
+          error.code = "PQ_PROOF_REQUIRED";
+          throw error;
+        }
+        return client.getOffer(offer.offer_id);
+      });
+      proof = resolved?.offer?.offer_id === offer.offer_id ? resolved.pq_proof : undefined;
+    }
+    const verified = assertVerifiedOffer(offer, proof, this.requirePostQuantum);
+    return { offerId: verified.offer_id, offer: verified, pqProof: proof };
   }
 
   // The resolvers this payment may use, in the order to try them. For an offer
@@ -471,10 +511,20 @@ function settledResult(paymentHash, payment, status) {
   return { ok: true, status: "payment_pending", payment, payment_hash: paymentHash, next_action: "poll_payment_status" };
 }
 
-function assertVerifiedOffer(offer) {
+// Whether an offer, sound in every other way, is a hybrid offer whose
+// post-quantum proof has yet to be obtained.
+function needsProof(offer) {
+  try {
+    return verifyOffer(offer).code === "PQ_PROOF_REQUIRED";
+  } catch {
+    return false;
+  }
+}
+
+function assertVerifiedOffer(offer, pqProof = undefined, requirePostQuantum = false) {
   let verification;
   try {
-    verification = verifyOffer(offer);
+    verification = verifyOffer(offer, { pqProof, requirePostQuantum });
   } catch (error) {
     verification = { ok: false, code: error.code ?? "INVALID_OFFER", message: error.message };
   }

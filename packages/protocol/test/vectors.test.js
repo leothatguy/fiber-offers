@@ -5,10 +5,14 @@ import assert from "node:assert/strict";
 import { createHash, createPublicKey, verify as cryptoVerify } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import {
   base64UrlDecode,
+  base64UrlEncode,
   canonicalStringify,
   ckbScriptHash,
+  createOfferProof,
+  createOfferRevocation,
   createSignedOffer,
   decodeOffer,
   encodeOffer,
@@ -22,6 +26,8 @@ import {
 } from "../src/index.js";
 
 const vectors = JSON.parse(await readFile(new URL("../../../docs/test-vectors/v1.json", import.meta.url), "utf8"));
+// The offer key as a hybrid key: its Ed25519 block, then its ML-DSA-65 block.
+const hybridOfferKey = vectors.keys.offer.private_key_pem + vectors.pq_keys.offer.private_key_pem;
 const sha256 = (text) => `0x${createHash("sha256").update(text).digest("hex")}`;
 
 // What an implementation reports for an offer: "valid", or the code it refused with.
@@ -75,7 +81,7 @@ test("every valid offer reproduces its ID, signature and encoding", () => {
     assert.ok(cryptoVerify(null, Buffer.from(vector.signing_payload), publicKey, base64UrlDecode(vector.signature)), vector.name);
     assert.equal(canonicalStringify(offer), vector.canonical_json, vector.name);
 
-    assert.equal(outcome(() => verifyOffer(offer)), "valid", vector.name);
+    assert.equal(outcome(() => verifyOffer(offer, { pqProof: vector.pq_proof })), "valid", vector.name);
     assert.equal(encodeOffer(offer), vector.encoded, vector.name);
     assert.equal(vector.encoded_uppercase, vector.encoded.toUpperCase(), vector.name);
     assert.deepEqual(decodeOffer(vector.encoded), offer, vector.name);
@@ -84,6 +90,45 @@ test("every valid offer reproduces its ID, signature and encoding", () => {
     // Ed25519 is deterministic: signing the same content again with the
     // published key gives the same offer.
     assert.deepEqual(createSignedOffer(content, vectors.keys.offer.private_key_pem, { now: vectors.now }), offer, vector.name);
+
+    if (vector.pq_proof) {
+      // A hybrid offer: its proof is reproduced by the deterministic variant,
+      // and is an ML-DSA-65 signature of the signing payload under its context.
+      assert.equal(vector.pq_signing_context, "fiberoffer-v1", vector.name);
+      assert.equal(offer.extensions.pq_key.hash, vectors.pq_keys.offer.pq_key.hash, vector.name);
+      assert.deepEqual(createOfferProof(offer, hybridOfferKey, { deterministic: true }), vector.pq_proof, vector.name);
+      assert.ok(
+        ml_dsa65.verify(base64UrlDecode(vector.pq_proof.signature), Buffer.from(vector.signing_payload), base64UrlDecode(vector.pq_proof.public_key), {
+          context: Buffer.from(vector.pq_signing_context)
+        }),
+        vector.name
+      );
+      // Without its proof it does not verify.
+      assert.equal(outcome(() => verifyOffer(offer)), "PQ_PROOF_REQUIRED", vector.name);
+    }
+  }
+});
+
+test("the ML-DSA-65 keys come from their published seeds", () => {
+  for (const key of Object.values(vectors.pq_keys)) {
+    const seed = createHash("sha256").update(key.seed_label).digest();
+    assert.equal(seed.toString("hex"), key.seed_hex, key.seed_label);
+    assert.equal(base64UrlEncode(ml_dsa65.keygen(seed).publicKey), key.public_key, key.seed_label);
+    assert.deepEqual(key.pq_key, { alg: "ML-DSA-65", hash: base64UrlEncode(createHash("sha256").update(base64UrlDecode(key.public_key)).digest()) });
+  }
+  assert.equal(
+    subscriptionId(vectors.keys.subscriber.public_key_pem, vectors.pq_keys.subscriber.public_key),
+    vectors.pq_keys.subscriber.hybrid_subscription_id
+  );
+});
+
+test("every post-quantum proof is accepted or refused, for the stated reason", () => {
+  const offers = Object.fromEntries(vectors.valid_offers.map((vector) => [vector.offer_id, vector.offer]));
+  assert.ok(vectors.pq_proofs.length > 0);
+  for (const vector of vectors.pq_proofs) {
+    const result = verifyOffer(vector.offer ?? offers[vector.offer_id], { pqProof: vector.pq_proof });
+    assert.equal(result.ok, vector.valid, vector.name);
+    if (!vector.valid) assert.equal(result.code, vector.error, vector.name);
   }
 });
 
@@ -134,12 +179,16 @@ test("requests against an offer match every vector", () => {
 });
 
 test("revocations match every vector", () => {
-  const offer = vectors.valid_offers.find((vector) => vector.offer_id === vectors.revocations[0].offer_id).offer;
+  const offers = Object.fromEntries(vectors.valid_offers.map((vector) => [vector.offer_id, vector.offer]));
   for (const vector of vectors.revocations) {
-    const result = verifyOfferRevocation(offer, vector.revocation, { now: vector.now });
+    const result = verifyOfferRevocation(offers[vector.offer_id], vector.revocation, { now: vector.now });
     assert.equal(result.ok, vector.valid, vector.name);
     if (!vector.valid) assert.equal(result.code, vector.error, vector.name);
   }
+  // The hybrid revocation is reproduced by the deterministic variant.
+  const hybrid = vectors.revocations.find((vector) => vector.revocation.pq_signature && vector.valid);
+  const { revoked_at, reason } = hybrid.revocation;
+  assert.deepEqual(createOfferRevocation(offers[hybrid.offer_id], hybridOfferKey, { revoked_at, reason, deterministic: true }), hybrid.revocation);
 
   const { revocation, signing_payload: payload } = vectors.revocation_signing_payload;
   const { signature, ...signed } = revocation;
@@ -157,7 +206,12 @@ test("recurring cycle requests match every vector", () => {
       assert.equal(result.code, vector.error, vector.name);
       continue;
     }
-    assert.equal(vector.request.approval_id, vectors.keys.subscriber.subscription_id, vector.name);
+    const hybrid = vector.request.subscriber_pq_public_key !== undefined;
+    assert.equal(
+      vector.request.approval_id,
+      hybrid ? vectors.pq_keys.subscriber.hybrid_subscription_id : vectors.keys.subscriber.subscription_id,
+      vector.name
+    );
     assert.ok(
       cryptoVerify(null, Buffer.from(vector.signing_payload), subscriber, base64UrlDecode(vector.request.subscriber_signature)),
       vector.name
@@ -167,8 +221,10 @@ test("recurring cycle requests match every vector", () => {
     const again = signRecurrenceRequest(
       offer,
       { amount, recurrence_cycle, ...(scheduled_for ? { scheduled_for } : {}) },
-      vectors.keys.subscriber.private_key_pem
+      hybrid ? vectors.keys.subscriber.private_key_pem + vectors.pq_keys.subscriber.private_key_pem : vectors.keys.subscriber.private_key_pem,
+      { deterministic: true }
     );
     assert.equal(again.subscriber_signature, vector.request.subscriber_signature, vector.name);
+    assert.equal(again.subscriber_pq_signature, vector.request.subscriber_pq_signature, vector.name);
   }
 });

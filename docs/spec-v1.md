@@ -64,7 +64,7 @@ Each field has exactly one valid spelling, its *canonical form*. A verifier MUST
 | `expiry` | no | A JSON integer of unix seconds, from 1 to 2^53 − 1. Invoice requests are refused once the current time is greater than it |
 | `single_use` | yes | A JSON boolean. See section 10 |
 | `metadata` | no | A JSON object of free-form content (2.5) |
-| `extensions`, `x_…` | no | Extension fields (2.5). `extensions.fallback_resolvers` is defined in 2.8 |
+| `extensions`, `x_…` | no | Extension fields (2.5). `extensions.fallback_resolvers` is defined in 2.8, `extensions.pq_key` in 2.9 |
 | `offer_id` | yes | See 4.1 |
 | `signature` | yes | See 4.2 |
 
@@ -114,7 +114,7 @@ With neither bound, a payer may pay any amount. With `amount_min` equal to `amou
 
 `metadata`, `extensions` and any field whose name begins `x_` carry content this format does not define. They are part of the signed offer.
 
-- Apart from the one member this document defines inside `extensions` (2.8), a reader MAY ignore them, and nothing in them changes the meaning of the fields above. This is the only place for additions a reader may ignore.
+- Apart from the two members this document defines inside `extensions` (2.8 and 2.9), a reader MAY ignore them, and nothing in them changes the meaning of the fields above. This is the only place for additions a reader may ignore.
 - `metadata` and `extensions` are JSON objects. A field named `x_…` may hold any JSON value except `null`.
 - Numbers in them MUST be integers with absolute value at most 2^53 − 1. Write a decimal as a string.
 - Nothing in them is deeper than depth 8. The value of `metadata`, of `extensions` or of an `x_…` field is at depth 0; a member of an object, or an element of an array, is one deeper than the object or array that holds it. An empty object or array at depth 8 is therefore allowed, and one that holds anything is not.
@@ -133,7 +133,7 @@ A reader of this document MUST refuse an offer whose `scheme` is not `fiberoffer
 
 ### 2.8 Fallback resolvers
 
-`extensions.fallback_resolvers` is the one member of `extensions` this document defines. It names more resolvers for the offer, for a payer to use when `resolver_url` cannot be reached.
+`extensions.fallback_resolvers` is one of the two members of `extensions` this document defines. It names more resolvers for the offer, for a payer to use when `resolver_url` cannot be reached.
 
 - When present, it is a JSON array of 1 to 4 strings. Each is written as `resolver_url` must be (2.2), with the same rule for `http` on the offer's `network`.
 - No entry is the offer's `resolver_url`, and no entry appears twice. Entries are compared as strings, which is exact because each has one spelling. An entry that is not in canonical form is refused either way; a verifier may report it as not canonical, or, when its canonical form repeats `resolver_url` or another entry, as `INVALID_FALLBACK_RESOLVERS`.
@@ -142,6 +142,26 @@ A reader of this document MUST refuse an offer whose `scheme` is not `fiberoffer
 A verifier MUST refuse an offer whose `fallback_resolvers` breaks these rules, as it refuses a malformed `resolver_url`: they are rules of this section, which 4.3 applies. A reader written before this member was defined ignores it, like any other content of `extensions`, and uses `resolver_url` alone. It may accept an offer with a malformed list, which a current verifier refuses, and refuses no offer a current verifier accepts. The list adds addresses that may serve the offer; it does not change what `resolver_url` means.
 
 Listing a resolver is the merchant's claim that it is equivalent to `resolver_url`. Section 7.6 states what that requires of the resolvers, and section 9 how a payer uses the list.
+
+### 2.9 Post-quantum key
+
+`extensions.pq_key` commits the offer to a second offer key, for the post-quantum signature algorithm ML-DSA-65 (FIPS 204). An offer that has it is a *hybrid offer*: it is signed twice, by the Ed25519 offer key in `signature` (4.2) and by the ML-DSA-65 key in a post-quantum proof that travels beside the offer (4.5). Forging it needs both algorithms broken.
+
+```json
+"extensions": { "pq_key": { "alg": "ML-DSA-65", "hash": "…" } }
+```
+
+- It is a JSON object with exactly the members `alg` and `hash`.
+- `alg` is the string `ML-DSA-65`.
+- `hash` is the SHA-256 of the raw 1,952-byte ML-DSA-65 public key, in base64url (RFC 4648 section 5) without padding: 43 characters, the last with its two unused bits set to zero.
+
+A verifier MUST refuse an offer whose `pq_key` breaks these rules (`INVALID_PQ_KEY`). A reader that implements this section MUST NOT treat a hybrid offer as verified without a valid post-quantum proof (4.5), so a hybrid offer cannot be passed off as a classical one by leaving its proof out. A reader written before this member was defined ignores it and checks the Ed25519 signature alone: for that reader a hybrid offer is exactly as safe as a classical one.
+
+The Ed25519 half of a hybrid key is still a complete classical offer key: whoever breaks Ed25519 can sign new classical offers with the same `public_key`, without `pq_key`. Each is a different offer, with its own ID, so a payer holding the merchant's offer or offer ID is not misled. A wallet that recognises a merchant by its offer key, however, MUST record the key's `pq_key` with it once it has seen a hybrid offer from that key, and from then on refuse offers from that key that lack the same `pq_key`.
+
+The protections of this section hold only at resolvers that implement it. A resolver written before it registers a hybrid offer without its proof, and accepts a revocation signed with the Ed25519 key alone. A merchant MUST NOT register a hybrid offer at a resolver, nor list one in its `fallback_resolvers`, unless that resolver and every resolver sharing its records (7.6) implements this section. A producer can check: a resolver that implements it returns the offer's `pq_proof` when the offer is registered and fetched (7.1).
+
+The key is committed to by its hash, not carried, because the key is 1,952 bytes and its signature 3,309: together nearly four times a typical offer, and too large for a QR code. The commitment adds about 90 bytes.
 
 ## 3. Canonical JSON
 
@@ -185,12 +205,29 @@ To verify an offer a reader MUST, in any order that refuses the same offers:
 1. Check every rule of section 2, including canonical form and the absence of unknown fields.
 2. Recompute `offer_id` and compare.
 3. Check that `public_key` is an Ed25519 key and verify `signature` with it.
+4. If the offer has `extensions.pq_key`, verify its post-quantum proof (4.5).
 
-An offer that fails any step MUST NOT be paid.
+An offer that fails any step MUST NOT be paid. A reader that does not implement section 2.9 omits step 4. A wallet MAY refuse offers that have no `pq_key`.
 
 ### 4.4 Producing an offer
 
 A producer MAY accept loosely written input (an uppercase node ID, a number for an amount, a resolver URL with a trailing slash, any PEM spelling of the key) and MUST bring every field to canonical form before computing `offer_id`. A producer MUST NOT create an offer whose `expiry` is not in the future.
+
+### 4.5 Post-quantum proof
+
+The post-quantum proof of a hybrid offer is:
+
+```json
+{ "alg": "ML-DSA-65", "public_key": "…", "signature": "…" }
+```
+
+- `alg` is the `alg` of the offer's `pq_key`.
+- `public_key` is the raw ML-DSA-65 public key, 1,952 bytes, in base64url without padding. Its SHA-256, in base64url, MUST equal `pq_key.hash` (`PQ_KEY_MISMATCH`).
+- `signature` is an ML-DSA-65 signature, 3,309 bytes, in base64url without padding, over the same bytes `signature` signs: the UTF-8 canonical JSON of the offer without its `signature` member. It is pure ML-DSA (FIPS 204 algorithm 2, not HashML-DSA), with the context string `fiberoffer-v1`.
+- The object has exactly these three members, each in its one base64url spelling (`INVALID_PQ_PROOF`). A signature that does not verify is `INVALID_PQ_SIGNATURE`.
+- A verifier MUST refuse, wherever this document uses an ML-DSA-65 key (proofs, revocations, subscriptions), a public key whose last 1,920 bytes (its `t1`, everything after the 32-byte seed) are zero: under it a signature with no secret behind it verifies for every message. It is reported as a signature that does not verify. Like an Ed25519 key of small order (4.2), no honest key generation produces one.
+
+A producer SHOULD sign hedged, FIPS 204's default with fresh randomness, so an offer has many valid proofs; any of them serves. A proof is not part of the offer, its ID or its encoded form. A resolver serves it with the offer (7.1), and a wallet that holds an offer from elsewhere obtains it there, as it obtains invoices.
 
 ## 5. Encoded form
 
@@ -253,7 +290,9 @@ General rules:
 { "offer_id": "0x…", "offer": { }, "encoded_offer": "fbroffer1…" }
 ```
 
-The wallet MUST verify the offer and MUST check that its `offer_id` is the one requested. An unknown ID is `404 OFFER_NOT_FOUND`.
+For a hybrid offer (2.9) the answer also has `pq_proof`, the offer's post-quantum proof (4.5). A resolver that implements section 2.9 MUST serve it, and MUST NOT accept a hybrid offer for registration without a valid proof.
+
+The wallet MUST verify the offer, with its proof when the offer is hybrid (4.3), and MUST check that its `offer_id` is the one requested. An unknown ID is `404 OFFER_NOT_FOUND`.
 
 ### 7.2 Request an invoice
 
@@ -319,7 +358,7 @@ Each resolver an offer lists in `extensions.fallback_resolvers` (2.8) serves the
 - MUST be operated by the offer's merchant, and MUST obtain invoices from the node `node_id` names;
 - MUST read and write the same records as `resolver_url`: offers, resolutions, idempotency keys, single-use state (section 10), subscriptions and cycles (section 11), revocations and switches (section 12). A request made at one resolver is then known to all of them: a key repeated at another resolver replays the original response, a single-use offer paid through one is used up at all, and a revocation sent to one is in force at all.
 
-A resolver that cannot meet both MUST NOT be listed. In the reference resolver, these are replicas that share one PostgreSQL database and one node.
+A resolver that cannot meet both MUST NOT be listed. In the reference resolver, these are replicas that share one PostgreSQL database and one node. For a hybrid offer (2.9), each of them, and any other replica sharing their records, MUST also implement section 2.9: a revocation accepted by one is in force at all, so one resolver that predates it would let the Ed25519 key alone revoke the offer. Upgrade every replica before registering hybrid offers.
 
 ## 8. Readiness
 
@@ -329,7 +368,7 @@ A resolver MAY offer `POST /offers/{offer_id}/check`, which takes the same body 
 
 A resolver can return any offer and any invoice string. Before paying, a payer MUST establish all of the following. The reference SDK refuses to pay when any of them cannot be established.
 
-1. **The offer.** It verifies (4.3). If it was fetched by ID, it has that ID.
+1. **The offer.** It verifies (4.3), with its post-quantum proof when it is a hybrid offer. If it was fetched by ID, it has that ID.
 2. **The resolver.** The address the invoice was requested from is the offer's `resolver_url`, or one of its fallback resolvers (2.8).
 3. **The invoice, as the payer's own node parses it** (`parse_invoice`), not as the resolver describes it:
    - its payee public key is the offer's `node_id`;
@@ -432,6 +471,21 @@ with `scheduled_for` left out when the request has none, and `amount` and `asset
 
 A resolver MUST refuse a cycle request with no proof (`400 SUBSCRIPTION_PROOF_REQUIRED`), an `approval_id` that is not the ID of the key presented (`403 SUBSCRIPTION_KEY_MISMATCH`), or a signature that does not verify (`403 INVALID_SUBSCRIPTION_SIGNATURE`). Nobody but the payer can then request, advance or exhaust a subscription.
 
+**Hybrid subscriptions.** A subscription key MAY be hybrid: an Ed25519 key and an ML-DSA-65 key. Its identifier covers both:
+
+```text
+subscription_id = "sub_" + first 40 hex characters of SHA-256( DER SubjectPublicKeyInfo of the Ed25519 key || raw ML-DSA-65 public key )
+```
+
+and each of its cycle requests also carries:
+
+| Member | Meaning |
+| --- | --- |
+| `subscriber_pq_public_key` | The raw ML-DSA-65 public key, 1,952 bytes, in base64url without padding, in its one spelling |
+| `subscriber_pq_signature` | An ML-DSA-65 signature, with the context string `fiberoffer-recurrence-v1`, over the same bytes `subscriber_signature` signs, in base64url without padding, in its one spelling |
+
+A request with one of the two and not the other is `400 SUBSCRIPTION_PROOF_REQUIRED`, and one whose `subscriber_pq_public_key` is not such a key is `400 INVALID_PUBLIC_KEY`. When they are present the resolver computes the identifier from both keys, so the `approval_id` of a hybrid subscription is refused with the Ed25519 key alone (`403 SUBSCRIPTION_KEY_MISMATCH`), and a post-quantum signature that does not verify is `403 INVALID_SUBSCRIPTION_SIGNATURE`. A resolver that implements section 2.9 MUST accept both kinds of subscription on any recurring offer. A wallet SHOULD subscribe with a hybrid key when the resolver serves the offer's post-quantum proof, which shows that it implements section 2.9.
+
 ### 11.2 Cycles
 
 Within one subscription:
@@ -472,6 +526,14 @@ A revocation is a statement by the offer key that an offer should no longer be p
 
 `reason` is optional. `signature` is as in 4.2, over the UTF-8 canonical JSON of the object without `signature`, made with the offer key.
 
+A revocation of a hybrid offer (2.9) also carries `pq_signature`:
+
+```json
+"pq_signature": { "alg": "ML-DSA-65", "public_key": "…", "value": "…" }
+```
+
+`public_key` is the offer's ML-DSA-65 public key, whose hash is `pq_key.hash`, and `value` its signature, each in base64url without padding, in its one spelling. The signature is made with the context string `fiberoffer-revocation-v1`, over the UTF-8 canonical JSON of the revocation without `signature` and without `pq_signature`. `signature` is made last, over the revocation without `signature` only: it covers `pq_signature`, so removing the post-quantum signature breaks the classical one, and a resolver written before section 2.9 accepts the revocation unchanged. A resolver that implements section 2.9 MUST refuse a revocation of a hybrid offer without a valid `pq_signature` (`400 PQ_SIGNATURE_REQUIRED`, `400 PQ_KEY_MISMATCH`, `400 INVALID_PQ_SIGNATURE`). A revocation is permanent, so this is what keeps an offer from being stopped by whoever breaks Ed25519 alone.
+
 A resolver accepts a revocation when `offer_id` and `node_id` are the offer's, the signature verifies, and `revoked_at` is within 300 seconds of the resolver's clock. From then on it MUST refuse invoice requests for the offer with `410 OFFER_REVOKED`. A second revocation of the same offer changes nothing and is answered `409 OFFER_REVOKED`.
 
 Revocation reaches payers through the resolver. An offer that has already been copied cannot be recalled; what revocation stops is the issuing of invoices for it.
@@ -509,6 +571,10 @@ A resolver reports the first matching failure. Statuses are those of the referen
 | `INVALID_AMOUNT`, `INVALID_INTEGER`, `INTEGER_TOO_LARGE`, `INVALID_AMOUNT_BOUNDS` | An amount or integer |
 | `INVALID_RECURRENCE`, `INVALID_RECURRENCE_INTERVAL`, `RECURRENCE_CAP_REQUIRED`, `RECURRENCE_AMOUNT_OUT_OF_BOUNDS`, `SINGLE_USE_RECURRENCE_CONFLICT` | The recurrence terms |
 | `INVALID_METADATA`, `INVALID_EXTENSIONS`, `INVALID_SIGNED_JSON`, `INVALID_CANONICAL_VALUE` | Free-form content, or text that is not well-formed Unicode |
+| `INVALID_PQ_KEY` | `extensions.pq_key` breaks the rules of 2.9. `details.reason`: `not_an_object`, `members`, `algorithm`, `hash` |
+| `PQ_PROOF_REQUIRED`, `INVALID_PQ_PROOF`, `PQ_KEY_MISMATCH`, `INVALID_PQ_SIGNATURE` | A hybrid offer's post-quantum proof is missing, is malformed, is for another key, or does not verify (4.5) |
+| `INVALID_BASE64URL` | A value that must be base64url is not (reported by `base64UrlDecode`) |
+| `PQ_KEY_REQUIRED` | An offer has no `pq_key` and the verifier was asked to require one, or a producer was asked for a post-quantum proof or signature without the ML-DSA-65 key |
 | `INVALID_FALLBACK_RESOLVERS` | `extensions.fallback_resolvers` is not a list of 1 to 4 resolvers, lists one twice, or lists `resolver_url` (2.8). `details.reason`: `not_a_list`, `empty`, `too_many`, `duplicate`, `same_as_resolver_url`. A malformed entry is reported as `INVALID_URL` or `INSECURE_RESOLVER_URL`, with `details.field` naming it, such as `extensions.fallback_resolvers[0]` |
 | `DESCRIPTION_TOO_LONG`, `OFFER_FIELD_TOO_LARGE`, `OFFER_TOO_LARGE` | A size limit |
 | `OFFER_ID_MISMATCH`, `INVALID_SIGNATURE`, `SIGNATURE_VERIFICATION_FAILED` | The ID or signature does not check out, or the signature could not be checked at all |
@@ -536,9 +602,9 @@ A resolver reports the first matching failure. Statuses are those of the referen
 | `502` | `FIBER_INVOICE_REJECTED`, `FIBER_RPC_UNAUTHORIZED`, `FIBER_RPC_REJECTED`, `FIBER_RPC_INVALID_RESPONSE` | The merchant node refused. Not retryable |
 | `503` | `RECIPIENT_UNAVAILABLE`, `RATE_LIMITER_UNAVAILABLE` | Try again |
 
-**Registering an offer with a resolver:** `403 OFFER_NODE_MISMATCH` (the offer names another node), `422 OFFER_NETWORK_MISMATCH`, `422 ASSET_SCRIPT_NOT_CONFIGURED`, `401 UNAUTHORIZED`, and `403 INSUFFICIENT_SCOPE` for a key that may only read.
+**Registering an offer with a resolver:** `400 PQ_PROOF_REQUIRED`, `400 INVALID_PQ_PROOF`, `400 PQ_KEY_MISMATCH` or `400 INVALID_PQ_SIGNATURE` for a hybrid offer without its valid post-quantum proof, `403 OFFER_NODE_MISMATCH` (the offer names another node), `422 OFFER_NETWORK_MISMATCH`, `422 ASSET_SCRIPT_NOT_CONFIGURED`, `401 UNAUTHORIZED`, and `403 INSUFFICIENT_SCOPE` for a key that may only read.
 
-**A revocation:** `400 INVALID_REVOCATION`, `400 REVOCATION_EXPIRED`, `400 INVALID_REVOCATION_SIGNATURE`, and `409 OFFER_REVOKED` when the offer is already revoked.
+**A revocation:** `400 INVALID_REVOCATION`, `400 REVOCATION_EXPIRED`, `400 INVALID_REVOCATION_SIGNATURE`, `400 PQ_SIGNATURE_REQUIRED`, `400 PQ_KEY_MISMATCH` and `400 INVALID_PQ_SIGNATURE` for a hybrid offer's revocation (12), and `409 OFFER_REVOKED` when the offer is already revoked.
 
 **Resolving a Fiber Address:** `400 INVALID_USERNAME` for a name that is not written as section 6 requires, `404 FIBER_ADDRESS_NOT_FOUND` for one that leads to no offer.
 
@@ -549,6 +615,7 @@ A resolver reports the first matching failure. Statuses are those of the referen
 | Check | Needs | Done by |
 | --- | --- | --- |
 | The offer is well formed, canonical and signed | The offer | Anyone, offline |
+| A hybrid offer's post-quantum proof | The offer and its proof | Anyone, offline, once the proof is obtained |
 | A request's asset and amount fit the offer; the offer has not expired | The offer and a clock | Wallet offline, and resolver |
 | A cycle's amount and number fit the signed caps | The offer | Wallet offline, and resolver |
 | The subscription proof | The request | Resolver |
@@ -580,6 +647,12 @@ A resolver reports the first matching failure. Statuses are those of the referen
 - Only the holder of the offer key can revoke through the protocol. A resolver operator can always stop serving an offer, and can switch one off (12.1); neither needs the offer key, and neither is signed.
 - A revocation is accepted only within 300 seconds of its timestamp, and applying it again changes nothing.
 - A fallback resolver is chosen by the merchant and signed into the offer, so it can be no worse for the payer than `resolver_url`: the payer checks everything it returns in the same way. If the merchant lists a resolver that does not share `resolver_url`'s records (7.6), the merchant's own limits suffer: a single-use offer could be paid once at each resolver, and a cycle cap counted separately at each. The payer's funds still go only to `node_id`, for an invoice bound to the offer.
+
+**Quantum computers.** A large enough quantum computer would break Ed25519, the X25519 of TLS, and the secp256k1 keys of Fiber and CKB.
+
+- *Recorded traffic.* What a payer asks a resolver can be recorded today and read once the key exchange is broken. Section 16 recommends the hybrid key exchange that prevents this.
+- *What this format's keys sign.* Whoever breaks Ed25519 alone can sign as a classical offer key, forging revocations (which are permanent) and offers that seem to come from a key a wallet already trusts, and as a classical subscription key. A hybrid offer (2.9) is verified, and revoked (12), only with both of its keys, and a hybrid subscription (11.1) acts only with both. These hold while either ML-DSA-65 or Ed25519 holds, at resolvers that all implement section 2.9 (7.6). The Ed25519 half alone can still sign new classical offers under the same key, so a wallet that trusts a merchant's key must also hold it to its `pq_key` (2.9). A reader written before section 2.9 has Ed25519's security, as before.
+- *What this format cannot change.* Funds move over Fiber, whose node identities, invoices and channels are secp256k1, and settle on CKB. Breaking those keys lets an attacker take channel funds, or sign invoices as the merchant's node, whatever this format does. Their migration (CKB offers an opt-in SLH-DSA lock) is outside this document.
 
 **Out of scope.** The security of the merchant's node and its RPC, of the offer key's storage, and of the payer's node. A resolver that holds an RPC credential able to send payments is a risk to the merchant; see the deployment guide for a credential that cannot.
 
@@ -615,11 +688,13 @@ A resolver reports the first matching failure. Statuses are those of the referen
 
 **Why JSON and PEM.** They are readable and need no new parser, at the cost of size: a typical offer is about 700 bytes, most of it the PEM key and field names. A binary encoding with a raw 32-byte key would be roughly a third of that. It would be a different format (2.7), and is deferred until this one has been reviewed.
 
+**Why hybrid post-quantum signatures, and why this way.** Signed offers can stay in use for years, printed as QR codes, and NIST plans to deprecate Ed25519 after 2030. A hybrid key adds ML-DSA-65 (FIPS 204) beside Ed25519 rather than replacing it: Germany's BSI and France's ANSSI accept ML-DSA only in combination with a classical algorithm, the JavaScript implementations of ML-DSA are young, and a forgery then needs both broken. ML-DSA-65 is the parameter set the UK's NCSC and BSI recommend by default. The key is added inside `extensions`, so every v1 reader keeps working, and committed to by its hash, because the key and its signature would not fit in an offer. The proof is a separate object so the encoded offer and its QR code stay small. A revocation carries its post-quantum signature inside it, covered by the Ed25519 signature, because it is small enough and is checked by one party. A subscription's identifier covers both keys, so it cannot be taken over with one.
+
 **Why a fixed list of resolvers.** An offer names `resolver_url` and up to four fallback resolvers (2.8), so no one host or domain is a single point of failure, and a payer can tell from the signed offer alone which resolvers may serve it. The list is fixed when the offer is signed: moving to new resolvers means a new offer, and an offer whose resolvers are all gone cannot be paid. It is an extension of `extensions` rather than a change to `resolver_url`, so readers written before it still accept the offer and use `resolver_url`. Paying without any resolver, and changing an offer's resolvers after it is signed, are open questions (Appendix A).
 
 ## 18. Conformance
 
-An implementation conforms to this document when it reproduces every output in [`test-vectors/v1.json`](test-vectors/README.md) and refuses every invalid case there. The file fixes canonical JSON, type script hashes, fourteen valid offers with every intermediate value, and the offers, encodings, requests, revocations and cycle requests that must be refused.
+An implementation conforms to this document when it reproduces every output in [`test-vectors/v1.json`](test-vectors/README.md) and refuses every invalid case there. The file fixes canonical JSON, type script hashes, fifteen valid offers with every intermediate value (one of them a hybrid offer with its post-quantum proof), the post-quantum keys, proofs, revocations and subscriptions of sections 2.9, 4.5, 11.1 and 12, and the offers, encodings, requests, revocations and cycle requests that must be refused.
 
 `test-vectors/verify.py` is a second implementation, in Python, written from this document and sharing no code with the reference implementation. It passes every vector. The two implementations are also given some 19,000 offers the vector file does not contain, each a valid offer changed in one place, and must accept and refuse the same ones.
 

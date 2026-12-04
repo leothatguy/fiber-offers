@@ -87,8 +87,55 @@
       "minimum": 1,
       "maximum": 9007199254740991
     },
+    "pqKeyHash": {
+      "description": "The base64url SHA-256 of a raw ML-DSA-65 public key, without padding: 43 characters, the last carrying two zero bits. Spec 2.9.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+    },
+    "mlDsa65PublicKey": {
+      "description": "A raw 1,952-byte ML-DSA-65 public key (FIPS 204) in base64url without padding: 2,603 characters, the last carrying two zero bits.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{2602}[AEIMQUYcgkosw048]$"
+    },
+    "mlDsa65Signature": {
+      "description": "A 3,309-byte ML-DSA-65 signature (FIPS 204) in base64url without padding: 4,412 characters.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{4412}$"
+    },
+    "pqKey": {
+      "description": "extensions.pq_key: the post-quantum key a hybrid offer commits to, by hash. Spec 2.9.",
+      "type": "object",
+      "properties": {
+        "alg": { "const": "ML-DSA-65" },
+        "hash": { "$ref": "#/$defs/pqKeyHash" }
+      },
+      "required": ["alg", "hash"],
+      "additionalProperties": false
+    },
+    "pqProof": {
+      "description": "A hybrid offer's post-quantum proof: its ML-DSA-65 key and a signature, with the context string fiberoffer-v1, over the same bytes as the offer's Ed25519 signature. Spec 4.5. That the key's hash is the offer's pq_key.hash, and that the signature verifies, is beyond a schema.",
+      "type": "object",
+      "properties": {
+        "alg": { "const": "ML-DSA-65" },
+        "public_key": { "$ref": "#/$defs/mlDsa65PublicKey" },
+        "signature": { "$ref": "#/$defs/mlDsa65Signature" }
+      },
+      "required": ["alg", "public_key", "signature"],
+      "additionalProperties": false
+    },
+    "pqSignature": {
+      "description": "Carried by a hybrid offer's revocation: the offer's ML-DSA-65 key and a signature, with the context string fiberoffer-revocation-v1, over the revocation without signature and pq_signature. Spec 12.",
+      "type": "object",
+      "properties": {
+        "alg": { "const": "ML-DSA-65" },
+        "public_key": { "$ref": "#/$defs/mlDsa65PublicKey" },
+        "value": { "$ref": "#/$defs/mlDsa65Signature" }
+      },
+      "required": ["alg", "public_key", "value"],
+      "additionalProperties": false
+    },
     "subscriptionId": {
-      "description": "sub_ and the first 40 hex characters of the SHA-256 of the subscriber key's DER SubjectPublicKeyInfo. Spec 11.1.",
+      "description": "sub_ and the first 40 hex characters of the SHA-256 of the subscriber key's DER SubjectPublicKeyInfo, followed for a hybrid subscription by its raw ML-DSA-65 public key. Spec 11.1.",
       "type": "string",
       "pattern": "^sub_[0-9a-f]{40}$"
     },

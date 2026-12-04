@@ -17,6 +17,8 @@ const optionDefinitions = {
   "amount-min": { type: "string" },
   "cap-cycles": { type: "string" },
   "custom-seconds": { type: "string" },
+  // A classical Ed25519 offer key instead of the default hybrid one.
+  classical: { type: "boolean", default: false },
   description: { type: "string" },
   "env-file": { type: "string", default: ".env" },
   expiry: { type: "string" },
@@ -176,7 +178,12 @@ async function createCommand(options, config, context) {
       ...(options.expiry ? { expiry: positiveInteger(options.expiry, "expiry") } : {}),
       single_use: options["single-use"]
     },
-    { fiberRpcUrl: config.fiberRpcUrl, fiberRpcToken: config.fiberRpcToken, fetchImpl: context.fetchImpl }
+    {
+      fiberRpcUrl: config.fiberRpcUrl,
+      fiberRpcToken: config.fiberRpcToken,
+      fetchImpl: context.fetchImpl,
+      postQuantum: !options.classical
+    }
   );
   const keyPath = keyFile(config.keysDir, created.offer.offer_id);
   await writePrivateJson(keyPath, {
@@ -184,6 +191,8 @@ async function createCommand(options, config, context) {
     offer_id: created.offer.offer_id,
     offer: created.offer,
     encoded_offer: created.encoded_offer,
+    // A hybrid offer's post-quantum proof, sent whenever the offer is registered.
+    ...(created.pq_proof ? { pq_proof: created.pq_proof } : {}),
     offer_private_key_pem: created.offer_private_key_pem,
     username: options.username,
     resolver_url: config.resolverUrl,
@@ -193,9 +202,12 @@ async function createCommand(options, config, context) {
   let registered;
   if (!options["local-only"]) {
     try {
-      registered = await client.registerOffer(created.offer, { username: options.username });
+      registered = await client.registerOffer(created.offer, { username: options.username, pqProof: created.pq_proof });
     } catch (error) {
-      error.message = `${error.message}; lifecycle key was preserved at ${keyPath}. Retry with: npm run cli -- register ${created.offer.offer_id}`;
+      error.message =
+        error.code === "PQ_PROOF_NOT_KEPT"
+          ? `${error.message}. The offer is registered without its proof; its key was preserved at ${keyPath}. After upgrading the resolver, run: npm run cli -- register ${created.offer.offer_id}. Or revoke it and create a classical offer with --classical`
+          : `${error.message}; lifecycle key was preserved at ${keyPath}. Retry with: npm run cli -- register ${created.offer.offer_id}`;
       throw error;
     }
   }
@@ -205,6 +217,7 @@ async function createCommand(options, config, context) {
     node_id: created.offer.node_id,
     network: created.offer.network,
     ...(fallbacks.length > 0 ? { fallback_resolvers: created.offer.extensions.fallback_resolvers } : {}),
+    post_quantum: Boolean(created.pq_proof),
     key_file: keyPath,
     registered: Boolean(registered),
     payment_link: registered?.payment_link,
@@ -214,7 +227,10 @@ async function createCommand(options, config, context) {
 
 async function registerCommand(offerId, config, context) {
   const record = await readKeyRecord(config.keysDir, offerId);
-  const registered = await resolverClient(config, context.fetchImpl).registerOffer(record.offer, { username: record.username });
+  const registered = await resolverClient(config, context.fetchImpl).registerOffer(record.offer, {
+    username: record.username,
+    pqProof: record.pq_proof
+  });
   print(context.stdout, {
     ok: true,
     offer_id: offerId,
@@ -518,7 +534,7 @@ Usage:
   fiber-offers create --description TEXT (--amount N | --amount-min N [--amount-max N]) [--username NAME]
       [--asset-type udt|rgbpp --symbol SYMBOL (--type-script-hash HASH | --type-script JSON)]
       [--recurrence-interval daily|weekly|monthly|custom_seconds (--cap-cycles N | --spending-cap-total N)]
-      [--fallback-resolver URL]...
+      [--fallback-resolver URL]... [--classical]
   fiber-offers register OFFER_ID
   fiber-offers list
   fiber-offers revoke OFFER_ID [--reason TEXT]
@@ -531,6 +547,11 @@ Usage:
   revoke   is signed with the offer's own key and is permanent.
   disable  needs only a resolver key with the manage scope, and enable undoes it.
   keys     manages named resolver keys; it needs an admin key.
+
+  create   makes a hybrid offer key, Ed25519 and ML-DSA-65, unless --classical
+           is given: the offer and its revocation are then signed with both,
+           and only both together can revoke it. Wallets that know the
+           post-quantum extension check both; older ones check Ed25519.
 
   --fallback-resolver names another of your resolvers, on the same Fiber node
   and the same database, for payers to use when the resolver URL is down. Up

@@ -48,7 +48,9 @@ export class InMemoryOfferStore {
       ...(previous?.revocation !== undefined ? { revocation: previous.revocation } : {}),
       // Nor does it lift an operator's switch-off.
       ...(previous?.operator_disabled !== undefined ? { operator_disabled: previous.operator_disabled } : {}),
-      ownership: options.ownership ?? previous?.ownership
+      ownership: options.ownership ?? previous?.ownership,
+      // A hybrid offer's post-quantum proof (specification 4.5), served with it.
+      ...((options.pqProof ?? previous?.pq_proof) !== undefined ? { pq_proof: options.pqProof ?? previous.pq_proof } : {})
     };
 
     this.state.offers[offer.offer_id] = entry;
