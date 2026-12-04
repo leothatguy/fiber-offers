@@ -126,10 +126,15 @@ export function base64UrlEncode(value) {
   return base64UrlEncodeBytes(toBytes(value));
 }
 
-// The bytes of a base64url string, with or without padding. Throws on any
-// character outside the base64url alphabet.
+// The bytes of a base64url string, with or without padding. Throws
+// INVALID_BASE64URL for any character outside the base64url alphabet, or a
+// length no bytes encode to.
 export function base64UrlDecode(value) {
-  return base64UrlDecodeBytes(value);
+  try {
+    return base64UrlDecodeBytes(value);
+  } catch (error) {
+    throw new FiberOfferError(`not base64url: ${error.message}`, "INVALID_BASE64URL");
+  }
 }
 
 function isBytes(value) {
@@ -251,7 +256,8 @@ export function signOffer(unsignedOffer, privateKeyPem) {
 export function createSignedOffer(input, privateKeyPem, options = {}) {
   const keys = offerPrivateKeys(privateKeyPem, "offer private key");
   let content = input;
-  const extensions = input?.extensions;
+  // An absent extensions member may be written as null in loose input.
+  const extensions = input?.extensions ?? undefined;
   if (keys.mlDsa65 && options.postQuantum !== false && (extensions === undefined || isPlainObject(extensions))) {
     const commitment = pqKeyCommitment(keys.mlDsa65.publicKey);
     if (extensions?.pq_key !== undefined && canonicalStringify(extensions.pq_key) !== canonicalStringify(commitment)) {
@@ -582,9 +588,16 @@ function isCanonicalSignature(signature) {
   return isCanonicalBase64Url(signature.value, 64);
 }
 
+// Whether `value` is the one base64url spelling (no padding) of `byteLength`
+// bytes. Never throws: a string of an impossible length is simply not one.
 function isCanonicalBase64Url(value, byteLength) {
   if (typeof value !== "string" || !/^[A-Za-z0-9_-]+$/.test(value)) return false;
-  const bytes = base64UrlDecode(value);
+  let bytes;
+  try {
+    bytes = base64UrlDecode(value);
+  } catch {
+    return false;
+  }
   return bytes.length === byteLength && base64UrlEncode(bytes) === value;
 }
 
