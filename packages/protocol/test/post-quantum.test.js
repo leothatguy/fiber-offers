@@ -26,9 +26,11 @@ import {
   verifyOfferRevocation,
   verifyRecurrenceRequest
 } from "../src/index.js";
-import { offerPrivateKeysFromPem, pemDecodeAll, pemEncode } from "../src/crypto.js";
+import { mlDsa65Verify, offerPrivateKeysFromPem, pemDecodeAll, pemEncode } from "../src/crypto.js";
+import { forgeUnderWeakKey, weakExpandedSecretKey, weakMlDsa65Key } from "./helpers/weak-ml-dsa-key.js";
 
 const NODE_ID = `02${"ab".repeat(32)}`;
+const OFFER_CONTEXT = "fiberoffer-v1";
 const CKB = { asset_type: "ckb", symbol: "CKB" };
 
 function input(keys, overrides = {}) {
@@ -62,6 +64,25 @@ function ed25519Half(keys) {
 function ed25519Seed(keys) {
   return offerPrivateKeysFromPem(keys.privateKeyPem, "key").ed25519Seed;
 }
+
+const utf8 = (text) => new TextEncoder().encode(text);
+
+// A PKCS #8 ML-DSA-65 private key (RFC 9881) holding `inner`, the content of
+// its private key octet string; version 2 when `publicKey` is given.
+function mlDsaPrivateKeyPem(inner, publicKey = undefined) {
+  const length = (n) => (n < 128 ? [n] : n < 256 ? [0x81, n] : [0x82, n >> 8, n & 255]);
+  const tlv = (tag, bytes) => [tag, ...length(bytes.length), ...bytes];
+  const content = [
+    ...[0x02, 0x01, publicKey ? 0x01 : 0x00],
+    ...[0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12],
+    ...tlv(0x04, inner),
+    ...(publicKey ? tlv(0x81, [0x00, ...publicKey]) : [])
+  ];
+  return pemEncode("PRIVATE KEY", Uint8Array.from(tlv(0x30, content)));
+}
+
+// The expanded form's octet string around a FIPS 204 secret key.
+const expandedForm = (secretKey) => Uint8Array.from([0x04, 0x82, 0x0f, 0xc0, ...secretKey]);
 
 const codeOf = (run) => {
   try {
@@ -137,6 +158,9 @@ test("a proof that is not the offer's own is refused, each for its reason", () =
     "another algorithm": { ...proof, alg: "ML-DSA-44" },
     "a padded signature": { ...proof, signature: `${proof.signature}=` },
     "a truncated key": { ...proof, public_key: proof.public_key.slice(0, -4) },
+    // Lengths no bytes encode to.
+    "a signature one character long": { ...proof, signature: `${proof.signature}A` },
+    "a key two characters long": { ...proof, public_key: `${proof.public_key}AA` },
     "a list": [proof]
   };
   for (const [label, candidate] of Object.entries(malformed)) {
@@ -179,6 +203,7 @@ test("extensions.pq_key has one form", () => {
   assert.equal(reasonOf({ alg: "ML-DSA-87", hash }), "INVALID_PQ_KEY:algorithm");
   assert.equal(reasonOf({ alg: "ML-DSA-65", hash: `${hash}=` }), "INVALID_PQ_KEY:hash");
   assert.equal(reasonOf({ alg: "ML-DSA-65", hash: hash.slice(0, 42) }), "INVALID_PQ_KEY:hash");
+  assert.equal(reasonOf({ alg: "ML-DSA-65", hash: `${hash}AA` }), "INVALID_PQ_KEY:hash");
   // The last character carries two unused bits, which must be zero.
   const last = hash.at(-1);
   const respelled = `${hash.slice(0, 42)}${"AEIMQUYcgkosw048".includes(last) ? String.fromCharCode(last.charCodeAt(0) + 1) : "A"}`;
@@ -212,6 +237,7 @@ test("whoever holds only the Ed25519 half cannot revoke a hybrid offer", () => {
   assert.equal(codeOf(() => verifyOfferRevocation(offer, sign({ ...classical, reason: "forged", pq_signature: pqSignature }), { now })), "INVALID_PQ_SIGNATURE");
   // ...or a malformed one.
   assert.equal(codeOf(() => verifyOfferRevocation(offer, sign({ ...classical, pq_signature: { ...pqSignature, note: "x" } }), { now })), "INVALID_PQ_SIGNATURE");
+  assert.equal(codeOf(() => verifyOfferRevocation(offer, sign({ ...classical, pq_signature: { ...pqSignature, value: `${pqSignature.value}A` } }), { now })), "INVALID_PQ_SIGNATURE");
   // Removing the post-quantum signature from a genuine revocation breaks the
   // Ed25519 signature, which covered it.
   const { pq_signature: _removed, ...stripped } = revocation;
@@ -249,6 +275,8 @@ test("a hybrid subscription acts only with both of its keys", () => {
   const second = signRecurrenceRequest(offer, { amount: "2000", asset: CKB, recurrence_cycle: 2 }, subscriber.privateKeyPem);
   assert.equal(codeOf(() => verifyRecurrenceRequest(offer, { ...cycle, subscriber_pq_signature: second.subscriber_pq_signature })), "INVALID_SUBSCRIPTION_SIGNATURE");
   assert.equal(codeOf(() => verifyRecurrenceRequest(offer, { ...cycle, subscriber_pq_public_key: "not a key" })), "INVALID_PUBLIC_KEY");
+  assert.equal(codeOf(() => verifyRecurrenceRequest(offer, { ...cycle, subscriber_pq_public_key: `${pqKey}AA` })), "INVALID_PUBLIC_KEY");
+  assert.equal(codeOf(() => verifyRecurrenceRequest(offer, { ...cycle, subscriber_pq_signature: `${pqSignature}A` })), "INVALID_SUBSCRIPTION_SIGNATURE");
 
   // Classical subscriptions work on hybrid offers too.
   const classicalSubscriber = generateOfferKeyPair();
@@ -298,8 +326,103 @@ test("a hybrid private key is two PEM blocks, and every other arrangement is ref
   disagreeing[disagreeing.length - 1] ^= 1;
   assert.equal(codeOf(() => offerPrivateKeysFromPem(ed + pemEncode("PRIVATE KEY", der(disagreeing)), "key")), "INVALID_PRIVATE_KEY");
 
+  // An expanded key, which has no seed to check it against, is checked
+  // against itself: a changed tr, or a changed s1 (which gives another public
+  // key, of which tr is not the hash), is refused.
+  const importExpanded = (secret, publicKey = undefined) =>
+    codeOf(() => offerPrivateKeysFromPem(ed + mlDsaPrivateKeyPem(expandedForm(secret), publicKey), "key"));
+  for (const [label, offset] of [["tr", 64], ["s1", 128]]) {
+    const damaged = Uint8Array.from(secretKey);
+    damaged[offset] ^= 1;
+    assert.equal(importExpanded(damaged), "INVALID_PRIVATE_KEY", label);
+  }
+  // A version 2 key carries its public key, which must be the key's own.
+  const ownPublicKey = base64UrlDecode(hybrid.pqPublicKey);
+  assert.equal(importExpanded(secretKey, ownPublicKey), "ok");
+  const strangerPublicKey = base64UrlDecode(generateOfferKeyPair({ postQuantum: true }).pqPublicKey);
+  assert.equal(importExpanded(secretKey, strangerPublicKey), "INVALID_PRIVATE_KEY");
+  const seedForm = Uint8Array.from([0x80, 0x20, ...seed]);
+  assert.equal(codeOf(() => offerPrivateKeysFromPem(ed + mlDsaPrivateKeyPem(seedForm, ownPublicKey), "key")), "ok");
+  assert.equal(codeOf(() => offerPrivateKeysFromPem(ed + mlDsaPrivateKeyPem(seedForm, strangerPublicKey), "key")), "INVALID_PRIVATE_KEY");
+
   // Signing with a hybrid key keeps the classical functions working: an
   // existing unsigned offer is signed by its Ed25519 half.
   const unsigned = buildUnsignedOffer(input(hybrid));
   assert.deepEqual(verifyOffer(signOffer(unsigned, hybrid.privateKeyPem)), { ok: true });
+});
+
+test("an ML-DSA-65 key whose t1 is zero is refused wherever it appears", () => {
+  // Anyone can sign anything under such a key (specification 4.5).
+  const weak = weakMlDsa65Key();
+  const anything = utf8("any message at all");
+  const forged = forgeUnderWeakKey(weak, anything, OFFER_CONTEXT);
+  assert.equal(ml_dsa65.verify(forged, anything, weak, { context: utf8(OFFER_CONTEXT) }), true, "FIPS 204 alone accepts it");
+  assert.equal(mlDsa65Verify(forged, anything, weak, OFFER_CONTEXT), false);
+
+  // An offer committed to one, as a careless or dishonest merchant could
+  // make, with a "proof" nobody needed the key for.
+  const merchant = generateOfferKeyPair();
+  const offer = createSignedOffer(input(merchant, { extensions: { pq_key: pqKeyCommitment(weak) } }), merchant.privateKeyPem);
+  const { signature: _signature, ...signed } = offer;
+  const proof = {
+    alg: PQ_ALGORITHM,
+    public_key: base64UrlEncode(weak),
+    signature: base64UrlEncode(forgeUnderWeakKey(weak, utf8(canonicalStringify(signed)), OFFER_CONTEXT))
+  };
+  assert.equal(codeOf(() => verifyOffer(offer, { pqProof: proof })), "INVALID_PQ_SIGNATURE");
+
+  // Its revocation, which then needs only the Ed25519 key.
+  const now = 2_000_000_000;
+  const body = { scheme: "fiberoffer-revocation-v1", offer_id: offer.offer_id, node_id: offer.node_id, revoked_at: now };
+  const pqSigned = {
+    ...body,
+    pq_signature: {
+      alg: PQ_ALGORITHM,
+      public_key: base64UrlEncode(weak),
+      value: base64UrlEncode(forgeUnderWeakKey(weak, utf8(canonicalStringify(body)), "fiberoffer-revocation-v1"))
+    }
+  };
+  const revocation = {
+    ...pqSigned,
+    signature: { scheme: "ed25519", value: base64UrlEncode(ed25519.sign(utf8(canonicalStringify(pqSigned)), ed25519Seed(merchant))) }
+  };
+  assert.equal(codeOf(() => verifyOfferRevocation(offer, revocation, { now })), "INVALID_PQ_SIGNATURE");
+
+  // A subscription key.
+  const recurring = createSignedOffer(input(merchant, { recurrence: { interval: "monthly", amount: "2000", cap_cycles: 12 } }), merchant.privateKeyPem);
+  const subscriber = generateOfferKeyPair();
+  const template = signRecurrenceRequest(recurring, { amount: "2000", asset: CKB, recurrence_cycle: 1 }, subscriber.privateKeyPem);
+  const approvalId = subscriptionId(subscriber.publicKeyPem, base64UrlEncode(weak));
+  const payload = utf8(
+    canonicalStringify({
+      scheme: "fiberoffer-recurrence-v1",
+      offer_id: recurring.offer_id,
+      approval_id: approvalId,
+      recurrence_cycle: 1,
+      amount: template.amount,
+      asset: template.asset
+    })
+  );
+  const cycle = {
+    ...template,
+    approval_id: approvalId,
+    subscriber_signature: base64UrlEncode(ed25519.sign(payload, ed25519Seed(subscriber))),
+    subscriber_pq_public_key: base64UrlEncode(weak),
+    subscriber_pq_signature: base64UrlEncode(forgeUnderWeakKey(weak, payload, "fiberoffer-recurrence-v1"))
+  };
+  assert.equal(codeOf(() => verifyRecurrenceRequest(recurring, cycle)), "INVALID_SUBSCRIPTION_SIGNATURE");
+
+  // A private key that holds one: its expanded form, s1 = s2 = 0.
+  const [edBlock] = pemDecodeAll(merchant.privateKeyPem);
+  const weakPrivate = pemEncode(edBlock.label, edBlock.der) + mlDsaPrivateKeyPem(expandedForm(weakExpandedSecretKey(weak)));
+  assert.equal(codeOf(() => offerPrivateKeysFromPem(weakPrivate, "key")), "INVALID_PRIVATE_KEY");
+});
+
+test("extensions written as null in loose input are absent, and a hybrid key still commits", () => {
+  const keys = generateOfferKeyPair({ postQuantum: true });
+  const offer = createSignedOffer(input(keys, { extensions: null }), keys.privateKeyPem);
+  assert.deepEqual(offer.extensions, { pq_key: pqKeyCommitment(keys.pqPublicKey) });
+  assert.equal(verifyOffer(offer, { pqProof: createOfferProof(offer, keys.privateKeyPem) }).post_quantum, true);
+  const classical = generateOfferKeyPair();
+  assert.equal(createSignedOffer(input(classical, { extensions: null }), classical.privateKeyPem).extensions, undefined);
 });

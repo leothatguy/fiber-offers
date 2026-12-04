@@ -451,6 +451,10 @@ test("a signature has one spelling and nothing unsigned beside it", () => {
   if (standard !== value) assert.equal(verify({ scheme: "ed25519", value: standard }), "INVALID_SIGNATURE");
   assert.equal(verify({ scheme: "ed25519", value: `${value} ` }), "INVALID_SIGNATURE");
   assert.equal(verify({ scheme: "ed25519", value: value.slice(0, -2) }), "INVALID_SIGNATURE");
+  // 89 characters: a length no bytes encode to is one more wrong spelling.
+  assert.equal(verify({ scheme: "ed25519", value: `${value}AAA` }), "INVALID_SIGNATURE");
+  assert.equal(codeOf(() => base64UrlDecode(`${value}AAA`)), "INVALID_BASE64URL");
+  assert.equal(codeOf(() => base64UrlDecode("a+b/")), "INVALID_BASE64URL");
   assert.equal(verify({ scheme: "rsa", value }), "INVALID_SIGNATURE");
   assert.equal(verify([]), "INVALID_SIGNATURE");
 
@@ -471,19 +475,23 @@ test("a signature has one spelling and nothing unsigned beside it", () => {
     verifyOfferRevocation(offer, { ...revocation, signature: { ...revocation.signature, note: "x" } }, { now: revoked_at }).code,
     "INVALID_REVOCATION_SIGNATURE"
   );
-  assert.equal(
-    verifyOfferRevocation(offer, { ...revocation, signature: { scheme: "ed25519", value: `${revocation.signature.value}=` } }, { now: revoked_at }).code,
-    "INVALID_REVOCATION_SIGNATURE"
-  );
+  for (const value of [`${revocation.signature.value}=`, `${revocation.signature.value}AAA`]) {
+    assert.equal(
+      verifyOfferRevocation(offer, { ...revocation, signature: { scheme: "ed25519", value } }, { now: revoked_at }).code,
+      "INVALID_REVOCATION_SIGNATURE"
+    );
+  }
 
   const recurring = makeOffer({ recurrence: { interval: "monthly", amount: "2000", cap_cycles: 3 } }).offer;
   const subscriber = generateOfferKeyPair();
   const cycle = signRecurrenceRequest(recurring, { amount: "2000", recurrence_cycle: 1 }, subscriber.privateKeyPem);
   assert.equal(verifyRecurrenceRequest(recurring, cycle).ok, true);
-  assert.equal(
-    verifyRecurrenceRequest(recurring, { ...cycle, subscriber_signature: `${cycle.subscriber_signature}=` }).code,
-    "INVALID_SUBSCRIPTION_SIGNATURE"
-  );
+  for (const subscriberSignature of [`${cycle.subscriber_signature}=`, `${cycle.subscriber_signature}AAA`]) {
+    assert.equal(
+      verifyRecurrenceRequest(recurring, { ...cycle, subscriber_signature: subscriberSignature }).code,
+      "INVALID_SUBSCRIPTION_SIGNATURE"
+    );
+  }
 });
 
 // --- C4: encoding -------------------------------------------------------------
