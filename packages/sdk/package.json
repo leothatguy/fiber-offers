@@ -1,6 +1,6 @@
 {
   "name": "@fiber-offers/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "JavaScript SDK for creating, resolving, and paying Nervos Fiber Offers.",
   "license": "MIT",
   "type": "module",
@@ -10,7 +10,7 @@
     "src"
   ],
   "dependencies": {
-    "@fiber-offers/protocol": "0.1.0"
+    "@fiber-offers/protocol": "0.2.0"
   },
   "exports": {
     ".": {
