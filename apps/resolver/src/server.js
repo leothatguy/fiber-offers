@@ -218,7 +218,9 @@ export function createServer(options = {}) {
   // Read at each scrape of GET /metrics: the dependencies' health and what
   // waits in the store. A store that cannot answer leaves its gauges empty.
   metrics.registry.beforeRender(async () => {
-    metrics.setDependencies(await dependencyHealthForMetrics(context));
+    const dependencies = await dependencyHealthForMetrics(context);
+    metrics.setDependencies(dependencies);
+    metrics.setInboundLiquidity(dependencies?.invoice_source);
     try {
       metrics.setBacklog(await store.backlogSnapshot?.());
     } catch (error) {

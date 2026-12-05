@@ -56,6 +56,26 @@ export function createResolverMetrics({ invoiceMode }) {
     "Whether a dependency passed its last health check: 1 or 0.",
     ["dependency"]
   );
+  const readyChannels = registry.gauge(
+    "fiber_offers_fiber_ready_channels",
+    "The merchant node's ready, enabled channels, by asset (CKB, or a token's name or type script hash).",
+    ["asset"]
+  );
+  const inbound = registry.gauge(
+    "fiber_offers_fiber_inbound_liquidity",
+    "What the merchant's node can receive over those channels, by asset, in the asset's smallest unit (shannons for CKB).",
+    ["asset"]
+  );
+  const largestInbound = registry.gauge(
+    "fiber_offers_fiber_inbound_liquidity_largest_channel",
+    "What the merchant's node can receive over its best single channel, by asset: the largest payment one path can bring.",
+    ["asset"]
+  );
+  const inboundMinimum = registry.gauge(
+    "fiber_offers_fiber_inbound_liquidity_minimum",
+    "FIBER_MIN_INBOUND_CKB in shannons, when it is set.",
+    ["asset"]
+  );
   const openInvoices = registry.gauge("fiber_offers_open_invoices", "Invoices issued and still awaiting an outcome.");
   const settlementLag = registry.gauge(
     "fiber_offers_settlement_lag_seconds",
@@ -111,6 +131,26 @@ export function createResolverMetrics({ invoiceMode }) {
       for (const [name, status] of Object.entries(dependencies ?? {})) {
         dependencyUp.set({ dependency: name }, status?.ok ? 1 : 0);
       }
+    },
+
+    // From the health check's invoice_source: its per-asset `inbound` and
+    // `inbound_minimum`. A check that did not see the channels leaves these
+    // gauges without a sample rather than with an old one.
+    setInboundLiquidity(source) {
+      for (const gauge of [readyChannels, inbound, largestInbound, inboundMinimum]) gauge.clear();
+      if (!Array.isArray(source?.inbound)) return;
+      for (const entry of source.inbound) {
+        readyChannels.set({ asset: entry.asset }, entry.channels);
+        inbound.set({ asset: entry.asset }, Number(entry.total));
+        largestInbound.set({ asset: entry.asset }, Number(entry.largest));
+      }
+      // No CKB channel is no CKB inbound, which the minimum must be compared with.
+      if (!source.inbound.some((entry) => entry.asset === "CKB")) {
+        readyChannels.set({ asset: "CKB" }, 0);
+        inbound.set({ asset: "CKB" }, 0);
+        largestInbound.set({ asset: "CKB" }, 0);
+      }
+      if (source.inbound_minimum) inboundMinimum.set({ asset: "CKB" }, Number(source.inbound_minimum.minimum));
     },
 
     // From the store's backlogSnapshot(); undefined when it could not be read,
