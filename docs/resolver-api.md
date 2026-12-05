@@ -13,6 +13,21 @@ configuration, see [Deployment](deployment.md). The wallet-facing routes are
 also described as OpenAPI, with a JSON Schema for each body, in
 [`schemas/`](schemas/README.md).
 
+## Request IDs
+
+Every response carries an `x-request-id` header, errors included, and the
+resolver logs everything it does for that request under the same ID (see
+[Logs](deployment.md#logs)). Quoting it to the resolver's operator identifies
+the request exactly. Browsers on other sites may read the header: CORS exposes
+it. The SDK puts it on errors as `request_id`, the CLI prints it when a command
+fails, and the workspace shows it with server errors.
+
+The resolver makes a new UUID for each request. When a trusted proxy in front
+of it, within `RESOLVER_TRUSTED_PROXY_HOPS`, sends `X-Request-Id` with 8 to 128
+characters from `A-Z a-z 0-9 . _ : = + / -`, the resolver uses that ID instead,
+so the proxy's log and the resolver's share it. The Nginx configurations in
+`deploy/` send one.
+
 ## Registering a hybrid offer
 
 `POST /offers` takes the offer's post-quantum proof beside it when the offer is
