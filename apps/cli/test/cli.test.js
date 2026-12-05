@@ -15,7 +15,7 @@ import {
 } from "../../../packages/protocol/src/index.js";
 import { MockInvoiceAdapter } from "../../resolver/src/invoice-adapter.js";
 import { createServer, InMemoryOfferStore } from "../../resolver/src/server.js";
-import { main } from "../src/index.js";
+import { failureReport, main } from "../src/index.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -427,6 +427,42 @@ function captureOutput() {
     }
   };
 }
+
+test("CLI reports the request ID of a request the resolver refused", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "fiber-offers-cli-request-id-"));
+  const resolverUrl = "https://offers.merchant.example";
+  const fiberRpcUrl = "http://127.0.0.1:9227";
+  const requestId = "0f9e8d7c-6b5a-4c3d-8e1f-2a3b4c5d6e7f";
+  const fetchImpl = async (url) => {
+    if (url === fiberRpcUrl) {
+      return response({ jsonrpc: "2.0", id: "1", result: { pubkey: `02${"a".repeat(64)}` } });
+    }
+    return new Response(JSON.stringify({ error: { code: "INTERNAL_ERROR", message: "internal server error" } }), {
+      status: 500,
+      headers: { "content-type": "application/json", "x-request-id": requestId }
+    });
+  };
+  const run = (command) =>
+    main([command, "--resolver-url", resolverUrl, "--fiber-rpc-url", fiberRpcUrl, "--api-key", "merchant-key", "--env-file", join(cwd, "none.env")], {
+      cwd,
+      stdout: captureOutput(),
+      fetchImpl
+    });
+  const expected = { ok: false, error: { code: "INTERNAL_ERROR", message: "internal server error", request_id: requestId } };
+
+  // doctor uses the CLI's own request helper; list goes through the SDK.
+  for (const command of ["doctor", "list"]) {
+    await assert.rejects(() => run(command), (error) => {
+      assert.deepEqual(failureReport(error), expected, command);
+      return true;
+    });
+  }
+  // A failure the resolver had no part in has no request ID to report.
+  assert.deepEqual(failureReport(Object.assign(new Error("bad URL"), { code: "INVALID_URL" })), {
+    ok: false,
+    error: { code: "INVALID_URL", message: "bad URL" }
+  });
+});
 
 function response(body, status = 200) {
   return new Response(JSON.stringify(body), {
