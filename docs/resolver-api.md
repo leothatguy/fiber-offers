@@ -410,6 +410,7 @@ removed.
 GET /health
 GET /diagnostics      (read)
 GET /topology         (read)
+GET /metrics          (read)
 ```
 
 `/health` answers `200` when the store, the rate limiter and the merchant node
@@ -425,6 +426,12 @@ state of the background workers.
 `PAYER_FIBER_RPC_URL` is configured: direct channels, shared counterparties,
 blockers and next actions. It is for controlled test setups. A merchant's
 resolver has no payer node.
+
+`/metrics` serves request counts and times, the Fiber node's invoice latency
+and failures, the sync lag and the webhook backlog in the Prometheus text
+format (`text/plain; version=0.0.4`), for a scraper with a `read` key. The
+metrics and how to scrape them are listed under
+[Metrics](deployment.md#metrics).
 
 ## Operator keys and sessions
 

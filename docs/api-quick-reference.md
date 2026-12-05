@@ -55,6 +55,7 @@ What the rest return is described in [Resolver API](resolver-api.md).
 GET /health
 GET /diagnostics                      read
 GET /topology                         read
+GET /metrics                          read
 ```
 
 `GET /health` tells anonymous callers only whether the resolver is up
