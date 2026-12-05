@@ -23,6 +23,7 @@ import { PostgresOfferStore } from "./postgres-store.js";
 import { assertProductionConfiguration } from "./production-guard.js";
 import { renderOfferQrSvg } from "./qr.js";
 import { RedisRateLimiter } from "./redis-rate-limiter.js";
+import { requestIdFor, withRequestId } from "./request-id.js";
 import {
   assertSingleUseCapacity,
   canTransition,
@@ -202,12 +203,17 @@ export function createServer(options = {}) {
   });
   context.backgroundWorkers = backgroundWorkers;
 
-  const server = createHttpServer(async (request, response) => {
-    try {
-      await handleRequest(request, response, context);
-    } catch (error) {
-      sendError(response, error, logger);
-    }
+  const server = createHttpServer((request, response) => {
+    // Sent back on every response, errors included, so a caller can quote it.
+    const requestId = requestIdFor(request, context);
+    response.setHeader("x-request-id", requestId);
+    return withRequestId(requestId, async () => {
+      try {
+        await handleRequest(request, response, context);
+      } catch (error) {
+        sendError(response, error, logger);
+      }
+    });
   });
 
   server.store = store;
@@ -3428,6 +3434,8 @@ function setCorsHeaders(response) {
   response.setHeader("access-control-allow-origin", "*");
   response.setHeader("access-control-allow-methods", "GET,POST,PATCH,DELETE,OPTIONS");
   response.setHeader("access-control-allow-headers", "content-type,authorization,x-api-key,idempotency-key");
+  // So a wallet on another site can read the ID of a request that failed.
+  response.setHeader("access-control-expose-headers", "x-request-id");
 }
 
 // The origin used in every link this response contains.
