@@ -146,6 +146,11 @@ Read this before upgrading. Each item says who it affects.
   invoice latency and failures, dependency health, open invoices with the
   settlement lag, and the webhook backlog with its lag. The deployment guide
   has a scrape configuration and alerting rules to start from.
+- **Inbound liquidity.** The resolver measures what the merchant's node can
+  receive, per asset. With `FIBER_MIN_INBOUND_CKB` set, it reports
+  `LOW_INBOUND_LIQUIDITY` below that minimum, logs the change, and exports
+  gauges for an alert. `npm run fiber:inbound-check` lets a timer or a cron
+  job alert on it without Prometheus.
 - **Encrypted backups.** `scripts/database-backup.sh` backs up the PostgreSQL
   database straight into age, encrypted to a post-quantum key (ML-KEM-768 with
   X25519), and restores a backup in one transaction. The tests and the image
