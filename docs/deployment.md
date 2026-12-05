@@ -313,6 +313,21 @@ and add the production overrides:
 docker compose -f docker-compose.yml -f docker-compose.production.yml up -d --build
 ```
 
+### Published images
+
+`.github/workflows/image.yml` builds the image from a commit, when started by
+hand, and publishes it to `ghcr.io/leothatguy/fiber-offers`, tagged with that
+commit's SHA. GitHub signs a build provenance attestation for it, saying which
+workflow built it from which commit. To use a published image instead of
+building one, pin its digest, never a tag, and check where it came from first:
+
+```bash
+gh attestation verify oci://ghcr.io/leothatguy/fiber-offers@sha256:<digest> --repo leothatguy/fiber-offers
+```
+
+The public demo at <https://fiber-offers.leothatguy.me> runs a published image,
+pulled by digest.
+
 ### Production startup checks
 
 With `NODE_ENV=production` the resolver and the queue worker refuse to start,
