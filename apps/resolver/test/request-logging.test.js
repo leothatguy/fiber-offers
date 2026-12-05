@@ -123,6 +123,66 @@ test("a log line whose fields cannot be written as JSON is still written", async
   logEvent({}, "warn", "nowhere");
 });
 
+test("each API request is logged once by its route pattern, never by its path", async () => {
+  const lines = [];
+  const logger = { info: (line) => lines.push(line), warn() {}, error() {} };
+  let resolutionId;
+  await withResolver({ demoMode: true, logger }, async ({ baseUrl }) => {
+    const created = await postJson(`${baseUrl}/demo/offers`, { amount: "1000" });
+    const invoice = await postJson(`${baseUrl}/offers/${created.body.offer_id}/invoice`, {
+      amount: "1000",
+      asset: { asset_type: "ckb", symbol: "CKB" }
+    });
+    resolutionId = invoice.body.resolution_id;
+    const read = await fetch(`${baseUrl}/offers/${created.body.offer_id}/resolutions/${resolutionId}`);
+    await read.arrayBuffer();
+    // Left out unless they fail: pages, preflights and health checks.
+    for (const path of ["/", "/health"]) await (await fetch(`${baseUrl}${path}`)).arrayBuffer();
+    await (await fetch(`${baseUrl}/offers`, { method: "OPTIONS" })).arrayBuffer();
+    await (await fetch(`${baseUrl}/no-such-route`)).arrayBuffer();
+
+    const requests = await settledRequestLines(lines, 4);
+    assert.deepEqual(
+      requests.map(({ method, route, status }) => `${method} ${route} ${status}`),
+      [
+        "POST POST /demo/offers 201",
+        "POST POST /offers/:offerId/invoice 201",
+        "GET GET /offers/:offerId/resolutions/:resolutionId 200",
+        "GET unmatched 404"
+      ]
+    );
+    const readLine = requests[2];
+    assert.equal(readLine.request_id, read.headers.get("x-request-id"));
+    assert.equal(readLine.level, "info");
+    assert.ok(Number.isInteger(readLine.duration_ms) && readLine.duration_ms >= 0);
+  });
+  // The resolution ID in the path works as a password: no access line holds it.
+  assert.ok(resolutionId);
+  const accessLines = lines.filter((line) => JSON.parse(line).event === "http_request");
+  assert.equal(accessLines.filter((line) => line.includes(resolutionId)).length, 0);
+});
+
+test("the access log can be turned off", async () => {
+  const lines = [];
+  const logger = { info: (line) => lines.push(line), warn() {}, error() {} };
+  await withResolver({ accessLog: false, logger }, async ({ baseUrl }) => {
+    await (await fetch(`${baseUrl}/no-such-route`)).arrayBuffer();
+    await (await fetch(`${baseUrl}/offers`)).arrayBuffer();
+  });
+  assert.equal(lines.filter((line) => JSON.parse(line).event === "http_request").length, 0);
+});
+
+// The line is written when the response closes, which can be just after the
+// client has read it.
+async function settledRequestLines(lines, expected) {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const requests = lines.map((line) => JSON.parse(line)).filter((entry) => entry.event === "http_request");
+    if (requests.length >= expected) return requests;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return lines.map((line) => JSON.parse(line)).filter((entry) => entry.event === "http_request");
+}
+
 async function postJson(url, body) {
   const response = await fetch(url, {
     method: "POST",
