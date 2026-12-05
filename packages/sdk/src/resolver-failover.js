@@ -27,7 +27,7 @@ export class ResolverFailover {
     this.entries = entries;
     this.current = 0;
     this.failed = new Set();
-    // What each skipped resolver answered: { resolver_url, code, status? }.
+    // What each skipped resolver answered: { resolver_url, code, status?, request_id? }.
     this.failures = [];
   }
 
@@ -66,7 +66,8 @@ export class ResolverFailover {
         this.failures.push({
           resolver_url: entry.url,
           code: error.code ?? "RESOLVER_ERROR",
-          ...(Number.isInteger(error.status) ? { status: error.status } : {})
+          ...(Number.isInteger(error.status) ? { status: error.status } : {}),
+          ...(error.request_id ? { request_id: error.request_id } : {})
         });
         outage = error;
       }

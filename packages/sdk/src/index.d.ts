@@ -362,6 +362,29 @@ export interface FiberAddressParts {
 }
 
 /**
+ * Shape of the errors `FiberOffersClient` throws when a resolver cannot be
+ * reached or refuses a request.
+ */
+export interface FiberOffersRequestError extends Error {
+  /** The resolver's error code, or `RESOLVER_UNREACHABLE`, `RESOLVER_TIMEOUT`, `RESOLVER_INVALID_RESPONSE`. */
+  code?: string;
+  /** The HTTP status, when the resolver answered. */
+  status?: number;
+  details?: Record<string, unknown>;
+  /** Whether repeating the same request may succeed. */
+  retryable?: boolean;
+  /** `timeout` or `transport` when the resolver did not answer. */
+  kind?: "timeout" | "transport";
+  /**
+   * The resolver's ID for the request (its `x-request-id` header): the
+   * `request_id` its log lines carry. Quote it when reporting a failure.
+   */
+  request_id?: string;
+  /** Resolvers skipped before this error, when the request failed over. */
+  resolver_failures?: ResolverFailure[];
+}
+
+/**
  * Methods marked "operator only" call routes that need the resolver's API key
  * (`apiKey` option). Everything else is the payment path and needs no key.
  */
@@ -1151,6 +1174,8 @@ export interface ResolverFailure {
   /** `RESOLVER_UNREACHABLE`, `RESOLVER_TIMEOUT`, or the code of the 5xx. */
   code: string;
   status?: number;
+  /** That resolver's ID for the request, when it answered. */
+  request_id?: string;
 }
 
 /**

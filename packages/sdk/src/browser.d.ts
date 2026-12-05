@@ -67,6 +67,7 @@ export type {
   FiberOfferNetwork,
   FiberOfferRecurrence,
   FiberOffersClientOptions,
+  FiberOffersRequestError,
   FiberParsedInvoice,
   FiberPaymentClientOptions,
   FiberPaymentFailure,
