@@ -157,6 +157,7 @@ test("Fiber RPC adapter reports failed probe diagnostics", async () => {
       async call() {
         const error = new Error("method not found");
         error.code = -32601;
+        error.kind = "rpc";
         error.details = { method: "node_info" };
         throw error;
       }
@@ -168,6 +169,8 @@ test("Fiber RPC adapter reports failed probe diagnostics", async () => {
   assert.equal(probe.reachable, false);
   assert.equal(probe.status, "error");
   assert.equal(probe.error.code, -32601);
+  // How it failed, as the RPC client classified it.
+  assert.equal(probe.error.kind, "rpc");
 });
 
 test("Fiber RPC adapter creates invoices using Fiber JSON-RPC shape", async () => {
