@@ -27,6 +27,7 @@ on:
       - "apps/resolver/migrations/**"
       - "packages/*/src/**"
       - "scripts/running-resolver-check.js"
+      - "scripts/database-backup.sh"
       - "packages/sdk/test/post-quantum-tls.test.js"
       - "packages/sdk/test/helpers/self-signed-certificate.js"
       - ".github/workflows/docker.yml"
@@ -159,6 +160,28 @@ jobs:
             echo "$(docker inspect --format '{{.Name}}' "$container") exited with $code"
             test "$code" = "0"
           done
+
+      # The backup procedure in docs/deployment.md, through the Compose
+      # service as an operator runs it, with the resolvers and the worker
+      # stopped (the step above stops them): back up, lose the data, restore,
+      # start again and read the offer the stack check registered.
+      - name: Back up and restore the stack's database
+        env:
+          COMPOSE_FILE: docker-compose.yml:.github/compose.ci.yml
+          NODE_ENV: development
+          FIBER_INVOICE_MODE: mock
+          BACKUP_DIR: ${{ runner.temp }}/backups
+        run: |
+          scripts/database-backup.sh backup --unencrypted
+          backup="$(ls "$BACKUP_DIR"/fiber-offers-*.dump)"
+          offer_id="$(jq -r .offer_id stack-check.json)"
+          docker compose exec -T postgres psql --username fiber_offers --dbname fiber_offers \
+            --set ON_ERROR_STOP=1 --command "TRUNCATE fiber_offers CASCADE"
+          test "$(docker compose exec -T postgres psql --username fiber_offers --dbname fiber_offers --tuples-only --no-align --command 'SELECT count(*) FROM fiber_offers')" = "0"
+          scripts/database-backup.sh restore --yes "$backup"
+          docker compose up --detach fiber-offers worker
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors \
+            "http://127.0.0.1:8787/offers/$offer_id" | jq --exit-status '.offer.offer_id == $id' --arg id "$offer_id"
 
       - name: Logs of the stack
         if: always()

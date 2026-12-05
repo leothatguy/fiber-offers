@@ -114,6 +114,21 @@ jobs:
           "$RUNNER_TEMP/python/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary :all: -r .github/python-requirements.txt
           echo "FIBER_OFFERS_PYTHON=$RUNNER_TEMP/python/bin/python" >> "$GITHUB_ENV"
 
+      # The backup tests encrypt to a post-quantum key, which needs age 1.3 or
+      # newer; Ubuntu 24.04 ships 1.1. The release is checked against the
+      # SHA-256 GitHub recorded for it when it was published. When the hash
+      # was pinned, "gh attestation verify --repo FiloSottile/age" showed the
+      # file was built by age's own build.yml at the v1.3.2 tag. The tests
+      # find it through FIBER_OFFERS_AGE_DIR.
+      - name: age for the backup tests
+        run: |
+          curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/age.tar.gz" \
+            https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-linux-amd64.tar.gz
+          echo "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10  $RUNNER_TEMP/age.tar.gz" | sha256sum --check --strict
+          tar --extract --gzip --file "$RUNNER_TEMP/age.tar.gz" --directory "$RUNNER_TEMP"
+          "$RUNNER_TEMP/age/age" --version
+          echo "FIBER_OFFERS_AGE_DIR=$RUNNER_TEMP/age" >> "$GITHUB_ENV"
+
       - run: npm ci
 
       - name: PostgreSQL and Redis are ready
