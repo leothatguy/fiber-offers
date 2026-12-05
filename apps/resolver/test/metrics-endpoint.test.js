@@ -153,6 +153,82 @@ test("a node that does not answer its health check does not hold up a scrape", a
 
 // A mock node whose next invoice requests fail with the queued errors, and
 // whose probe gives `probeAnswer` when one is set.
+test("the node's inbound liquidity is a gauge per asset, beside its minimum", async () => {
+  const adapter = new ScriptedAdapter();
+  adapter.probeAnswer = reachableNode({
+    inbound: [
+      { asset: "CKB", channels: 2, total: "105000000000", largest: "90000000000" },
+      { asset: "RUSD", type_script_hash: "0x" + "ab".repeat(32), channels: 1, total: "1000", largest: "1000" }
+    ],
+    inbound_minimum: { asset: "CKB", ok: true, total: "105000000000", minimum: "20000000000" }
+  });
+  await withResolver({ invoiceAdapter: adapter }, async ({ baseUrl }) => {
+    const samples = await scrape(baseUrl);
+    assert.equal(samples.get('fiber_offers_fiber_ready_channels{asset="CKB"}'), 2);
+    assert.equal(samples.get('fiber_offers_fiber_inbound_liquidity{asset="CKB"}'), 105000000000);
+    assert.equal(samples.get('fiber_offers_fiber_inbound_liquidity_largest_channel{asset="CKB"}'), 90000000000);
+    assert.equal(samples.get('fiber_offers_fiber_inbound_liquidity_minimum{asset="CKB"}'), 20000000000);
+    assert.equal(samples.get('fiber_offers_fiber_inbound_liquidity{asset="RUSD"}'), 1000);
+    assert.equal(samples.has('fiber_offers_fiber_inbound_liquidity_minimum{asset="RUSD"}'), false);
+  });
+});
+
+test("a node with no channel reports no CKB inbound; one that cannot be asked reports nothing", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const adapter = new ScriptedAdapter();
+  adapter.probeAnswer = reachableNode({ inbound: [] });
+  await withResolver({ invoiceAdapter: adapter }, async ({ baseUrl }) => {
+    let samples = await scrape(baseUrl);
+    assert.equal(samples.get('fiber_offers_fiber_ready_channels{asset="CKB"}'), 0);
+    assert.equal(samples.get('fiber_offers_fiber_inbound_liquidity{asset="CKB"}'), 0);
+    assert.equal(samples.has('fiber_offers_fiber_inbound_liquidity_minimum{asset="CKB"}'), false);
+
+    adapter.probeAnswer = { mode: "fiber-rpc", reachable: false, status: "error", error: { code: "FIBER_RPC_UNREACHABLE", kind: "transport" } };
+    t.mock.timers.tick(10_000);
+    samples = await scrape(baseUrl);
+    assert.equal([...samples.keys()].some((name) => name.startsWith("fiber_offers_fiber_inbound_liquidity")), false);
+  });
+});
+
+test("inbound liquidity under the minimum is logged once when it falls and once when it recovers", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const lines = [];
+  const capture = (line) => lines.push(JSON.parse(line));
+  const adapter = new ScriptedAdapter();
+  const minimumAt = (total) =>
+    reachableNode({
+      inbound: [{ asset: "CKB", channels: 1, total, largest: total }],
+      inbound_minimum: { asset: "CKB", ok: BigInt(total) >= 20_000_000_000n, total, minimum: "20000000000" }
+    });
+  const check = async (total) => {
+    adapter.probeAnswer = minimumAt(total);
+    t.mock.timers.tick(10_000);
+    await (await fetch(`${baseUrlOf.value}/health`)).arrayBuffer();
+  };
+  const baseUrlOf = {};
+  await withResolver({ invoiceAdapter: adapter, logger: { info: capture, warn: capture, error() {} } }, async ({ baseUrl }) => {
+    baseUrlOf.value = baseUrl;
+    await check("90000000000"); // above: nothing to say on the first check
+    await check("15000000000"); // falls under
+    await check("10000000000"); // still under: said already
+    await check("20000000000"); // back at the minimum
+    await check("30000000000");
+  });
+
+  const events = lines.filter((line) => line.event?.startsWith("inbound_liquidity"));
+  assert.deepEqual(
+    events.map(({ level, event, asset, inbound_ckb, minimum_ckb }) => ({ level, event, asset, inbound_ckb, minimum_ckb })),
+    [
+      { level: "warn", event: "inbound_liquidity_low", asset: "CKB", inbound_ckb: "150", minimum_ckb: "200" },
+      { level: "info", event: "inbound_liquidity_restored", asset: "CKB", inbound_ckb: "200", minimum_ckb: "200" }
+    ]
+  );
+});
+
+function reachableNode(fields) {
+  return { mode: "fiber-rpc", configured: true, reachable: true, status: "ok", node: { pubkey: "02merchant" }, ...fields };
+}
+
 class ScriptedAdapter extends MockInvoiceAdapter {
   constructor() {
     super();
