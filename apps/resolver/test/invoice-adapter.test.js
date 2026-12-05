@@ -74,6 +74,56 @@ test("Fiber RPC adapter reports reachable probe diagnostics", async () => {
   assert.deepEqual(calls[0], { method: "node_info", params: [] });
 });
 
+test("the probe warns when the node can receive less CKB than FIBER_MIN_INBOUND_CKB", async () => {
+  const channels = (remote) => ({
+    channels: [
+      {
+        pubkey: "02peer1",
+        is_public: true,
+        funding_udt_type_script: null,
+        state: { state_name: "ChannelReady" },
+        enabled: true,
+        local_balance: "0x5f5e100",
+        remote_balance: remote,
+        pending_tlcs: []
+      }
+    ]
+  });
+  let remote = "0x37e11d600"; // 150 CKB
+  const adapter = createInvoiceAdapter(
+    { FIBER_RPC_URL: "http://fiber.test", FIBER_MIN_INBOUND_CKB: "200" },
+    {
+      fetchImpl: async (_url, init) => {
+        const { id, method } = JSON.parse(init.body);
+        const result =
+          method === "list_channels" ? channels(remote)
+          : method === "list_peers" ? { peers: [{ pubkey: "02peer1", address: "/ip4/127.0.0.1/tcp/8228" }] }
+          : { pubkey: "02merchant", version: "0.10.1", peers_count: "0x1", channel_count: "0x1" };
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), { headers: { "content-type": "application/json" } });
+      }
+    }
+  );
+
+  const low = await adapter.probe();
+  assert.equal(low.status, "degraded");
+  assert.deepEqual(low.inbound_minimum, { asset: "CKB", ok: false, total: "15000000000", minimum: "20000000000" });
+  const warning = low.warnings.find((entry) => entry.code === "LOW_INBOUND_LIQUIDITY");
+  assert.equal(warning.message, "Channels can receive 150 CKB, under the minimum of 200 CKB (FIBER_MIN_INBOUND_CKB)");
+
+  remote = "0x4a817c800"; // 200 CKB
+  const enough = await adapter.probe();
+  assert.equal(enough.inbound_minimum.ok, true);
+  assert.equal(enough.warnings.some((entry) => entry.code === "LOW_INBOUND_LIQUIDITY"), false);
+});
+
+test("without FIBER_MIN_INBOUND_CKB there is no minimum, and a bad one stops the adapter", () => {
+  assert.equal(createInvoiceAdapter({ FIBER_RPC_URL: "http://fiber.test" }).minimumInbound, undefined);
+  assert.throws(
+    () => createInvoiceAdapter({ FIBER_RPC_URL: "http://fiber.test", FIBER_MIN_INBOUND_CKB: "lots" }),
+    { code: "INVALID_MIN_INBOUND_CKB" }
+  );
+});
+
 test("Fiber RPC adapter summarizes peer and channel diagnostics", async () => {
   const adapter = new FiberRpcInvoiceAdapter({
     probeMethod: "node_info",
