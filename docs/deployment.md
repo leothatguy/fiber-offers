@@ -827,6 +827,67 @@ The resolver reads the node's network from `node_info` on mainnet and testnet an
 
 One resolver serves one merchant node. The resolver is part of the merchant's own node stack, and its node is set in its configuration, never in a request. Hosting several merchants on one resolver is not a goal: it would put RPC access to each merchant's node in the hands of one operator. [Named keys](#operator-keys) are for the people and systems of that one merchant, not for tenants.
 
+### Inbound liquidity
+
+A payment reaches the merchant only if one of its node's channel partners
+holds enough on its side of a channel. That balance is the node's inbound
+liquidity, and every payment received uses some of it up. When it runs out,
+the resolver still issues invoices, but no payer can complete them.
+
+Set `FIBER_MIN_INBOUND_CKB` to the CKB the node should always be able to
+receive, such as `200`. Below it, counting the node's ready, enabled CKB
+channels, the resolver:
+
+- reports `LOW_INBOUND_LIQUIDITY` in its health check and in
+  `GET /diagnostics`;
+- logs `inbound_liquidity_low` once, and `inbound_liquidity_restored` once
+  when the node is back at the minimum ([Logs](#logs));
+- exports the figures beside the minimum as [Metrics](#metrics), for the
+  `FiberOffersInboundLiquidityLow` alert.
+
+The resolver looks at the node's channels when `GET /health` is asked or the
+metrics are scraped, at most every five seconds. To be alerted without
+Prometheus, run the check from a timer or a cron job, where the resolver runs,
+so it uses the resolver's own settings:
+
+```bash
+docker compose exec -T fiber-offers node scripts/inbound-liquidity-check.js
+```
+
+It prints one line of JSON and exits `0` when the node can receive the
+minimum, `1` when it cannot, and `2` when it could not tell: no minimum set,
+mock invoices, or a node or channel list that could not be read. With systemd,
+for example:
+
+```ini
+# /etc/systemd/system/fiber-offers-inbound-check.service
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/fiber-offers
+ExecStart=/usr/bin/docker compose exec -T fiber-offers node scripts/inbound-liquidity-check.js
+
+# /etc/systemd/system/fiber-offers-inbound-check.timer
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+A run that exits non-zero leaves the service failed, which
+`systemctl --failed` and any unit monitor show.
+
+Only CKB has a minimum. Token channels are measured too, per token, in the
+metrics and in `GET /diagnostics`.
+
+To add inbound liquidity, have another node open a channel to the merchant's
+node; the node accepts channels funded with at least its
+`open_channel_auto_accept_min_ckb_funding_amount`. Or open a channel to a
+public node that adds funds of its own: Fiber's official testnet nodes add
+250 CKB. Paying out through the node also frees inbound on the channels it
+pays through.
+
 ### Token (UDT and RGB++) offers
 
 An offer names a token by `type_script_hash`. To mint a token invoice the
@@ -906,6 +967,7 @@ and the `cause` when there is one.
 | `rate_limiter_unavailable` | error | Redis could not be asked; `fail_open` says whether requests went on unlimited or were refused |
 | `credential_lookup_failed` | error | The store could not check a key or session, so the request was treated as signed out |
 | `api_key_touch_failed` | error | A key's last-use time could not be recorded; the request itself went on |
+| `inbound_liquidity_low`, `inbound_liquidity_restored` | warn, info | The node's CKB inbound liquidity fell under `FIBER_MIN_INBOUND_CKB`, or is back at it: `inbound_ckb`, `minimum_ckb`. Each is written once per change ([Inbound liquidity](#inbound-liquidity)) |
 | `resolver_started`, `demo_mode_enabled`, `setting_ignored`, `startup_refused`, `shutdown_started`, `shutdown_failed` | | The resolver process started, warned about its settings, refused unsafe production settings, or stopped |
 | `queue_worker_started`, `maintenance_job_completed`, `maintenance_job_failed`, `queue_worker_error`, `queue_worker_stopping` | | The worker's own life and each job it ran |
 
@@ -993,9 +1055,15 @@ lags) are the same on every replica; aggregate them with `max`.
 | `fiber_offers_webhook_delivery_lag_seconds` | gauge | How long the delivery due longest has been due |
 | `fiber_offers_background_passes_total{worker, outcome}` | counter | Settlement and webhook passes this process ran, `ok` or `failed`. With `npm run worker`, the passes run in the worker, which serves no metrics; the lag gauges show whether it keeps up |
 | `fiber_offers_rate_limiter_errors_total` | counter | Times Redis could not be asked, so requests went on unlimited or were refused (`RESOLVER_RATE_LIMIT_FAIL_OPEN`) |
+| `fiber_offers_fiber_ready_channels{asset}` | gauge | The node's ready, enabled channels, by asset: `CKB`, or a token's name from `FIBER_UDT_SCRIPTS` or the node's whitelist, otherwise its type script hash |
+| `fiber_offers_fiber_inbound_liquidity{asset}` | gauge | What the node can receive over those channels, in the asset's smallest unit (shannons for CKB); see [Inbound liquidity](#inbound-liquidity) |
+| `fiber_offers_fiber_inbound_liquidity_largest_channel{asset}` | gauge | What the node's best single channel can receive: the largest payment one path can bring |
+| `fiber_offers_fiber_inbound_liquidity_minimum{asset}` | gauge | `FIBER_MIN_INBOUND_CKB` in shannons, when it is set (`asset="CKB"`) |
 
 No label holds a path, an ID or a client address, so the number of series
-stays fixed however many offers and payers there are. If the store cannot be
+stays fixed however many offers and payers there are. The `asset` label takes
+only the assets the node has channels in, which its token whitelist bounds.
+Every replica reports the same node's channels; aggregate them with `max`. If the store cannot be
 read, its gauges are left out of that scrape rather than kept at old values,
 and the resolver logs `metrics_collect_failed`.
 
@@ -1046,6 +1114,18 @@ groups:
       - alert: FiberOffersServerErrors
         expr: sum(rate(fiber_offers_http_requests_total{code=~"5.."}[5m])) > 0.05
         for: 10m
+      - alert: FiberOffersInboundLiquidityLow
+        expr: >
+          max(fiber_offers_fiber_inbound_liquidity{asset="CKB"})
+            < max(fiber_offers_fiber_inbound_liquidity_minimum{asset="CKB"})
+        for: 15m
+        annotations:
+          summary: The merchant's node can receive less CKB than FIBER_MIN_INBOUND_CKB, so payments will soon fail.
+      - alert: FiberOffersNoReadyChannels
+        expr: max(fiber_offers_fiber_ready_channels{asset="CKB"}) == 0
+        for: 15m
+        annotations:
+          summary: The merchant's node has no ready CKB channel, so it cannot be paid.
 ```
 
 ## Response Headers
@@ -1228,6 +1308,7 @@ For a public demo:
 - set `RESOLVER_SECRET_ENCRYPTION_KEY` so webhook secrets are encrypted with AES-256-GCM on disk;
 - keep `RESOLVER_ALLOW_PRIVATE_WEBHOOKS=false` so webhooks can reach public addresses only (see [Webhook Targets](#webhook-targets));
 - keep the Fiber RPC endpoint private and continuously monitored;
+- set `FIBER_MIN_INBOUND_CKB` and watch it ([Inbound liquidity](#inbound-liquidity)), so the demo does not quietly become unpayable;
 - treat an unreachable Fiber node as an operational failure rather than silently switching to mock invoices;
 - use managed PostgreSQL, or back up the database daily ([Backup and Restore](#backup-and-restore)); Redis holds nothing that needs a backup;
 - terminate TLS at the ingress and restrict direct database, Redis, and Fiber RPC access.
