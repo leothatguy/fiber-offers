@@ -640,7 +640,6 @@ async function handleRequest(request, response, context) {
 
   const url = new URL(request.url, requestOrigin(request));
   if (request.method === "GET" && (await serveStatic(url.pathname, request, response, context.staticRoot))) {
-    request.routeLabel = "static";
     return;
   }
 
@@ -3365,6 +3364,9 @@ async function serveStatic(pathname, request, response, staticRoot) {
     return false;
   }
 
+  // Named before anything is written: the access log reads it when the
+  // response closes, which can be before this function's caller resumes.
+  request.routeLabel = "static";
   const body = await readFile(filePath);
   const type = STATIC_CONTENT_TYPES[extname(filePath)];
   response.writeHead(200, {
