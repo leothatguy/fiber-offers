@@ -470,7 +470,10 @@ async function jsonRequest(fetchImpl, url, options = {}) {
   const text = await response.text();
   const body = text ? JSON.parse(text) : undefined;
   if (!response.ok || body?.error) {
-    throw cliError(body?.error?.message ?? `request failed with HTTP ${response.status}`, body?.error?.code ?? "REQUEST_FAILED");
+    const error = cliError(body?.error?.message ?? `request failed with HTTP ${response.status}`, body?.error?.code ?? "REQUEST_FAILED");
+    const requestId = response.headers?.get?.("x-request-id");
+    if (requestId) error.request_id = requestId;
+    throw error;
   }
   return body;
 }
@@ -572,9 +575,23 @@ Environment:
 `;
 }
 
+// What the CLI prints when a command fails. When a resolver refused the
+// request, its request ID is included, so the failure can be reported to the
+// resolver's operator, who finds it in the resolver's log.
+export function failureReport(error) {
+  return {
+    ok: false,
+    error: {
+      code: error.code ?? "CLI_ERROR",
+      message: error.message,
+      ...(error.request_id ? { request_id: error.request_id } : {})
+    }
+  };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main().catch((error) => {
-    console.error(JSON.stringify({ ok: false, error: { code: error.code ?? "CLI_ERROR", message: error.message } }, null, 2));
+    console.error(JSON.stringify(failureReport(error), null, 2));
     process.exitCode = 1;
   });
 }
