@@ -170,6 +170,10 @@ export function createServer(options = {}) {
         ? true
         : booleanEnv(process.env.RESOLVER_RATE_LIMIT_FAIL_OPEN)),
     webhookDeliveryTimeoutMs,
+    // One log line per request answered; RESOLVER_ACCESS_LOG=false turns it off.
+    accessLog:
+      options.accessLog ??
+      (process.env.RESOLVER_ACCESS_LOG === undefined ? true : booleanEnv(process.env.RESOLVER_ACCESS_LOG)),
     // A DNS lookup to use for webhook targets in place of the system's (tests).
     webhookLookup: options.webhookLookup,
     allowPrivateWebhookTargets:
@@ -211,6 +215,7 @@ export function createServer(options = {}) {
     // Sent back on every response, errors included, so a caller can quote it.
     const requestId = requestIdFor(request, context);
     response.setHeader("x-request-id", requestId);
+    if (context.accessLog) logWhenAnswered(request, response, context, requestId);
     return withRequestId(requestId, async () => {
       try {
         await handleRequest(request, response, context);
@@ -563,12 +568,17 @@ const ROUTES = [
 
 // The route table without its handlers, for the access test and for documentation.
 export function describeRoutes() {
-  return ROUTES.map(({ method, path, query, access, demo }) => ({
-    method,
-    path: query ? `${path}?${query}=:${query}` : path,
-    access,
-    demo
+  return ROUTES.map((route) => ({
+    method: route.method,
+    path: routePath(route),
+    access: route.access,
+    demo: route.demo
   }));
+}
+
+// A route's path pattern, with the query parameter that narrows it.
+function routePath({ path, query }) {
+  return query ? `${path}?${query}=:${query}` : path;
 }
 
 function route(method, path, options, handler) {
@@ -622,6 +632,7 @@ async function handleRequest(request, response, context) {
   setCorsHeaders(response);
   setSecurityHeaders(response, request);
   if (request.method === "OPTIONS") {
+    request.routeLabel = "preflight";
     response.writeHead(204);
     response.end();
     return;
@@ -629,6 +640,7 @@ async function handleRequest(request, response, context) {
 
   const url = new URL(request.url, requestOrigin(request));
   if (request.method === "GET" && (await serveStatic(url.pathname, request, response, context.staticRoot))) {
+    request.routeLabel = "static";
     return;
   }
 
@@ -639,6 +651,7 @@ async function handleRequest(request, response, context) {
   }
 
   const { route: selected, params } = matched;
+  request.routeLabel = `${selected.method} ${routePath(selected)}`;
   if (sessionCookieOf(request) && (await operatorOf(request, context)).stale_cookie) {
     response.setHeader("set-cookie", sessionCookieHeader("", 0, isSecureRequest(request)));
   }
@@ -2690,6 +2703,34 @@ async function enforceRateLimit(request, context, scope, limits = {}) {
       retry_after_seconds: Math.max(1, Math.ceil((result.resetAt - Date.now()) / 1000))
     });
   }
+}
+
+// Requests the access log leaves out unless they fail: the site's own files,
+// CORS preflights and health checks, which a load balancer makes every few
+// seconds.
+const QUIET_ROUTES = new Set(["static", "preflight", "GET /health"]);
+
+// One line per request once it is answered or abandoned: the route it matched,
+// as its pattern, never the path itself, which can hold a resolution ID that
+// works as a password; the status; and how long it took. A request that
+// matched no route is "unmatched". The client's address is not logged: a
+// proxy in front of the resolver logs it, under the same request ID, if the
+// operator wants it.
+function logWhenAnswered(request, response, context, requestId) {
+  const startedAt = performance.now();
+  response.once("close", () => {
+    const route = request.routeLabel ?? "unmatched";
+    const status = response.statusCode;
+    if (QUIET_ROUTES.has(route) && status < 500) return;
+    logEvent(context.logger, "info", "http_request", {
+      request_id: requestId,
+      method: request.method,
+      route,
+      status,
+      duration_ms: Math.round(performance.now() - startedAt),
+      ...(response.writableFinished ? {} : { aborted: true })
+    });
+  });
 }
 
 function logResolution(logger, event) {
