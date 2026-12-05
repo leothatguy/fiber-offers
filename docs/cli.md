@@ -419,7 +419,9 @@ Default layout:
 
 Each key record contains the signed offer, encoded offer, lifecycle private key,
 username, resolver URL, and creation time. Back up these records together with
-the resolver database and deployment secrets.
+the resolver database and deployment secrets. The database's backups are made
+and restored with `scripts/database-backup.sh`; see
+[Backup and Restore](deployment.md#backup-and-restore).
 
 Losing a lifecycle record does not lose received Fiber funds, but it removes the
 merchant's ability to produce the signed revocation proof for that offer. The
@@ -493,7 +495,7 @@ inventory, not unregistered local key records.
 - Give each person or system its own named key with the lowest scope it needs,
   and revoke a key as soon as it is no longer used.
 - Keep Fiber RPC on loopback, a private network, or behind strong authentication.
-- Back up database state, resolver secrets, and lifecycle keys together.
+- Back up database state ([Backup and Restore](deployment.md#backup-and-restore)), resolver secrets, and lifecycle keys together.
 - Run `doctor` after changing node, resolver, proxy, or deployment configuration.
 - Review amount base units before signing an offer.
 
