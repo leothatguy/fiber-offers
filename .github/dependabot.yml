@@ -1,0 +1,88 @@
+# Dependency updates: once a month, in as few pull requests as possible.
+#
+# Every pull request runs the checks (ci.yml, docker.yml), so updates come
+# grouped: one pull request a month for each kind of dependency, with major
+# versions of npm packages in a pull request of their own. A release must be
+# two weeks old before it is proposed, so that a broken or compromised release
+# has time to be noticed and withdrawn. Security updates are separate: they
+# come as soon as an advisory is published.
+#
+# Left to people, on purpose:
+#   - the Fiber node image (nervos/fiber), which moves only after a live run
+#     against the new release (docs/live-fiber-testing.md);
+#   - major versions of Node.js, PostgreSQL and Redis: a new Node.js major is a
+#     support decision, and PostgreSQL and Redis majors need their data moved;
+#   - age in ci.yml, pinned by hash (see CONTRIBUTING.md).
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14
+    groups:
+      npm:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      npm-major:
+        patterns: ["*"]
+        update-types: [major]
+    commit-message:
+      prefix: build(deps)
+
+  # Actions are pinned to a commit; updates move the pin and its comment.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci(actions)
+
+  # The independent verifier's packages, pinned by hash.
+  - package-ecosystem: pip
+    directory: /.github
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14
+    groups:
+      python:
+        patterns: ["*"]
+    commit-message:
+      prefix: build(python)
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14
+    ignore:
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: build(docker)
+
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14
+    groups:
+      compose:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: nervos/fiber
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
+      - dependency-name: redis
+        update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: build(compose)
