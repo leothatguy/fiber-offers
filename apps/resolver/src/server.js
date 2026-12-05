@@ -19,6 +19,7 @@ import {
 } from "../../../packages/protocol/src/index.js";
 import { createInvoiceAdapter } from "./invoice-adapter.js";
 import { classifyInvoiceFailure } from "./invoice-errors.js";
+import { logError, logEvent } from "./log.js";
 import { PostgresOfferStore } from "./postgres-store.js";
 import { assertProductionConfiguration } from "./production-guard.js";
 import { renderOfferQrSvg } from "./qr.js";
@@ -119,7 +120,10 @@ export function createServer(options = {}) {
   const publicOperatorAccessRequested =
     options.publicOperatorAccess ?? booleanEnv(process.env.RESOLVER_PUBLIC_OPERATOR_ACCESS);
   if (publicOperatorAccessRequested && !demoMode) {
-    logger.warn?.("RESOLVER_PUBLIC_OPERATOR_ACCESS is ignored because RESOLVER_DEMO_MODE is not enabled");
+    logEvent(logger, "warn", "setting_ignored", {
+      setting: "RESOLVER_PUBLIC_OPERATOR_ACCESS",
+      message: "RESOLVER_PUBLIC_OPERATOR_ACCESS is ignored because RESOLVER_DEMO_MODE is not enabled"
+    });
   }
   const publicOperatorAccess = Boolean(demoMode && publicOperatorAccessRequested);
   const operatorSessionTtlSeconds = positiveInteger(
@@ -231,7 +235,9 @@ export function createServer(options = {}) {
       backgroundWorkers.stop();
       await backgroundWorkers.idle();
       const results = await Promise.allSettled([context.rateLimiter.close?.(), store.close?.()]);
-      for (const result of results) if (result.status === "rejected") logger.error?.(result.reason);
+      for (const result of results) {
+        if (result.status === "rejected") logError(logger, result.reason, { event: "shutdown_failed" });
+      }
     })());
   server.on("close", closeResources);
 
@@ -1145,7 +1151,9 @@ async function resolveInvoice(entry, body, context, origin, options = {}) {
         retryable: failure.retryable,
         duration_ms: Date.now() - startedAt
       });
-      if (failure.unclassified) context.logger.error?.(error);
+      if (failure.unclassified) {
+        logError(context.logger, error, { event: "invoice_request_failed", offer_id: entry.offer.offer_id });
+      }
       throw httpError(failure.status, failure.code, failure.message, {
         ...(failure.details ?? {}),
         retryable: failure.retryable,
@@ -2279,9 +2287,10 @@ function createBackgroundWorkers(context, options = {}) {
   // Passes in progress, so shutdown can wait for them before closing the store.
   const inFlight = new Set();
 
-  async function runTask(task, fn) {
+  async function runTask(name, fn) {
+    const task = state[name];
     if (task.running) return task.last_result ?? { skipped: true, reason: "already_running" };
-    const pass = executeTask(task, fn);
+    const pass = executeTask(name, task, fn);
     inFlight.add(pass);
     try {
       return await pass;
@@ -2290,7 +2299,7 @@ function createBackgroundWorkers(context, options = {}) {
     }
   }
 
-  async function executeTask(task, fn) {
+  async function executeTask(name, task, fn) {
     task.running = true;
     task.last_started_at = new Date().toISOString();
     task.last_error = undefined;
@@ -2309,7 +2318,7 @@ function createBackgroundWorkers(context, options = {}) {
         details: error.details
       };
       task.last_finished_at = new Date().toISOString();
-      context.logger?.error?.(error);
+      logError(context.logger, error, { event: "background_pass_failed", worker: name });
       return {
         failed: true,
         error: task.last_error
@@ -2369,10 +2378,10 @@ function createBackgroundWorkers(context, options = {}) {
       };
     },
     async runSettlementSyncPass() {
-      return runTask(state.settlement_sync, () => runSettlementPass(context, config));
+      return runTask("settlement_sync", () => runSettlementPass(context, config));
     },
     async runWebhookDeliveryPass() {
-      return runTask(state.webhook_delivery, () => runWebhookPass(context, config));
+      return runTask("webhook_delivery", () => runWebhookPass(context, config));
     }
   };
 
@@ -2670,7 +2679,7 @@ async function enforceRateLimit(request, context, scope, limits = {}) {
   } catch (error) {
     // The limiter's backing store is down. Payments stay available by default;
     // set RESOLVER_RATE_LIMIT_FAIL_OPEN=false to refuse requests instead.
-    context.logger.error?.(error);
+    logError(context.logger, error, { event: "rate_limiter_unavailable", scope, fail_open: context.rateLimitFailOpen });
     if (context.rateLimitFailOpen) return;
     throw httpError(503, "RATE_LIMITER_UNAVAILABLE", "request limiting is temporarily unavailable, try again", {
       retryable: true
@@ -2684,11 +2693,7 @@ async function enforceRateLimit(request, context, scope, limits = {}) {
 }
 
 function logResolution(logger, event) {
-  logger.info?.(JSON.stringify({
-    event: "fiber_offer_resolution",
-    at: new Date().toISOString(),
-    ...event
-  }));
+  logEvent(logger, "info", "fiber_offer_resolution", event);
 }
 
 function positiveInteger(value, fallback) {
@@ -2783,7 +2788,9 @@ async function identifyKey(context, value) {
   const stored = await context.store.getApiKey(parsed.id);
   if (!keyUsable(stored) || !safeSecretEqual(stored.secret_hash, parsed.hash)) return undefined;
   // Last use is a hint for rotation, never a reason to fail the request.
-  Promise.resolve(context.store.touchApiKey?.(stored.id)).catch((error) => context.logger.error?.(error));
+  Promise.resolve(context.store.touchApiKey?.(stored.id)).catch((error) =>
+    logError(context.logger, error, { event: "api_key_touch_failed", key_id: stored.id })
+  );
   return { authRequired: true, scope: stored.scope, via: "key", key_id: stored.id, key_name: stored.name };
 }
 
@@ -2829,7 +2836,7 @@ async function lookUpCredential(request, context, anonymous, fingerprint, identi
   try {
     identity = await identify();
   } catch (error) {
-    context.logger.error?.(error);
+    logError(context.logger, error, { event: "credential_lookup_failed" });
     return { ...anonymous, invalid: true, unavailable: true };
   }
   if (identity) {
@@ -2846,7 +2853,8 @@ async function noteAuthFailure(context, address) {
   try {
     result = await context.rateLimiter.take(`operator-auth:${address}`, Date.now(), { max: authFailureLimit });
   } catch (error) {
-    context.logger.error?.(error);
+    // Failed sign-ins go uncounted until it is back.
+    logError(context.logger, error, { event: "rate_limiter_unavailable", scope: "operator-auth", fail_open: true });
     return;
   }
   if (result.allowed) return;
@@ -2907,18 +2915,14 @@ function clientAddressOf(request) {
 // One line per change an operator makes, with the key that made it. Kept in
 // the resolver's log, beside the records the change itself leaves.
 function logOperatorAction(context, request, operator, action, details = {}) {
-  context.logger.info?.(
-    JSON.stringify({
-      event: "operator_action",
-      at: new Date().toISOString(),
-      action,
-      key_id: operator.key_id,
-      key_name: operator.key_name,
-      via: operator.via,
-      client: clientAddressOf(request),
-      ...details
-    })
-  );
+  logEvent(context.logger, "info", "operator_action", {
+    action,
+    key_id: operator.key_id,
+    key_name: operator.key_name,
+    via: operator.via,
+    client: clientAddressOf(request),
+    ...details
+  });
 }
 
 async function probeInvoiceSource(invoiceAdapter) {
@@ -3354,7 +3358,7 @@ function sendError(response, error, logger) {
   const code = error.code ?? "INTERNAL_ERROR";
   const message = status >= 500 && !error.expose ? "internal server error" : error.message;
 
-  if (status >= 500) logger.error(error);
+  if (status >= 500) logError(logger, error, { event: "request_failed", status, code });
   // The standard way to say when to come back, beside the same number in the body.
   if (Number.isFinite(error.details?.retry_after_seconds)) {
     response.setHeader("retry-after", String(error.details.retry_after_seconds));
