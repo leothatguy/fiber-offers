@@ -315,7 +315,12 @@ test("SIGTERM stops a running resolver cleanly, with its data on disk", async ()
       clearTimeout(timer);
 
       assert.deepEqual(result, { code: 0, signal: null }, output);
-      assert.match(output, /SIGTERM received/);
+      // The process says why it stopped, in its JSON log.
+      const lines = output.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
+      assert.ok(
+        lines.some((line) => line.event === "shutdown_started" && line.signal === "SIGTERM"),
+        output
+      );
       const stored = JSON.parse(await readFile(dataPath, "utf8"));
       assert.equal(stored.offers[created.offer_id].offer.description, "Written before SIGTERM");
       assert.deepEqual(await readdir(directory), ["offers.json"]);
