@@ -9,6 +9,7 @@ import {
   udtScriptsFromNodeInfo
 } from "./asset-registry.js";
 import { FiberRpcClient, toHexQuantity } from "./fiber-rpc.js";
+import { inboundLiquidity } from "./inbound-liquidity.js";
 import { invoiceRequestError } from "./invoice-errors.js";
 
 export const DEFAULT_INVOICE_TTL_SECONDS = 900;
@@ -208,6 +209,10 @@ export class FiberRpcInvoiceAdapter {
       ]);
       const peers = peersProbe.ok ? summarizePeers(peersProbe.result) : undefined;
       const channels = channelsProbe.ok ? summarizeChannels(channelsProbe.result, peers?.pubkeys ?? []) : undefined;
+      const udtScripts = new Map([...udtScriptsFromNodeInfo(result), ...this.udtScripts]);
+      // What the node can receive, per asset; `channels` adds every asset's
+      // balances together, so it cannot say this for any one of them.
+      const inbound = channelsProbe.ok ? inboundLiquidity(channelsProbe.result, udtScripts) : undefined;
       const warnings = fiberReadinessWarnings({ peersProbe, channelsProbe, peers, channels });
 
       return {
@@ -220,10 +225,11 @@ export class FiberRpcInvoiceAdapter {
         node: summarizeNodeInfo(result),
         // Token assets this resolver can mint invoices for.
         assets: {
-          udt: publicRegistryEntries(new Map([...udtScriptsFromNodeInfo(result), ...this.udtScripts]))
+          udt: publicRegistryEntries(udtScripts)
         },
         peers,
         channels,
+        inbound,
         warnings
       };
     } catch (error) {
