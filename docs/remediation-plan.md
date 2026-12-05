@@ -4,7 +4,7 @@
 
 - **Baseline commit:** `730f113` (`main`)
 - **Pinned Fiber node image:** `nervos/fiber:0.10.1`, by digest, in `docker-compose.production.yml`: the release the local nodes and the live checks run on (`F-040`, fixed 2026-12-04).
-- **Last updated:** 2026-12-04
+- **Last updated:** 2026-12-05
 - **Audit passes:** #1 2026-11-22 (critique validation → Phases A–F, `F-001`..`F-009`) · #2 2026-11-22 (full repo re-audit → amendments marked *(audit #2)*, new Phases G–H, `D-5`..`D-9`, `F-010`..`F-038`)
 - **Status legend:** `[ ]` Not started · `[~]` In progress · `[x]` Done · `[!]` Blocked / Needs decision
 
@@ -671,11 +671,18 @@ Phases are ordered by user impact and dependency: fix broken payment/security be
     - One `FiberRpcClient` implementation (the resolver and SDK each carry their own today). *Done with `A6`.*
     - Dependency update automation and a contribution guide that points at the spec, vectors and this plan.
 
-- [ ] **H3. Observability and recovery**
+- [~] **H3. Observability and recovery** — *request IDs and structured logs done 2026-12-05; the metrics endpoint and the backup and restore procedure are next*
   - **Problem:** `docs/deployment.md` lists metrics, alerting and backups as still needed; none of it is in Phases A–F.
   - **Files:** `apps/resolver/src/server.js`, `docs/deployment.md`
   - **Acceptance criteria:**
     - A metrics endpoint (invoice latency, RPC errors, sync lag, webhook backlog), request IDs in structured logs, and a documented, tested PostgreSQL backup and restore procedure.
+  - **Outcome so far (2026-12-05), request IDs and logs:**
+    - Every response carries `x-request-id`: a UUID the resolver makes, or the ID a trusted proxy set (within `RESOLVER_TRUSTED_PROXY_HOPS`, 8 to 128 plain characters). The request is handled inside an `AsyncLocalStorage` scope, so every line logged for it carries the ID as `request_id`, however deep the code that writes it. CORS exposes the header.
+    - The resolver and the worker write only JSON lines, each starting `at`, `level`, `event`, `request_id`. Errors that were bare stack traces are named events with an `error` object; startup, demo-mode, refusal and shutdown messages are lines too.
+    - One `http_request` line per answered request: method, the route's pattern (never the path, which can hold a resolution ID that works as a password), status, duration, and `aborted`. No client address; pages, preflights and health checks only when they fail. `RESOLVER_ACCESS_LOG=false` turns it off.
+    - The SDK's errors carry `request_id` (declared as `FiberOffersRequestError`), as do failover records; the CLI prints it; the workspace shows it with `5xx` errors.
+    - The host Nginx sets `X-Request-Id` to `$request_id`, replacing the client's, and the gateway passes it on, so Nginx's log and the resolver's share IDs. Every container's log is rotated (five files of 10 MB).
+    - Documented in `docs/deployment.md` (Logs), `docs/resolver-api.md`, `docs/sdk.md`, `docs/cli.md` and the changelog.
 
 ---
 
@@ -821,3 +828,4 @@ Phases are ordered by user impact and dependency: fix broken payment/security be
 | 2026-12-04 | `F-040` fixed, `F-028` and `F1` partly | `chore(deploy): run the production Fiber node on 0.10.1, pinned by digest`, `docs(deployment): explain upgrading the Fiber node to 0.10.1` | The production Compose file ran `0.9.0-rc1`, which no live check had run against. Its config's nine channel script hashes now match the `0.10.1` release's own testnet config; it keeps `testnet.ckb.dev` for CKB, which answered at the same tip as the release's default. The deployment guide says how to upgrade a running node, and the live testing guide tracks Fiber versions. The hosted node itself still has to be upgraded on the server (`F6`). Branch `chore/run-production-fiber-node-on-v0-10-1-pinned-by-digest`. |
 | 2026-12-04 | `H1` prepared, `F-036` in progress | `chore(release): set version 0.2.0 across every package`, `docs(release): write the 0.2.0 changelog and its release notes`, `ci(release): publish to npm from Actions with trusted publishing` | `0.2.0` is ready to publish. The workflow's checks were run locally: the version check, the evidence gate, the npm version, and the publish loop with publishing replaced by `echo`, which skips `0.1.0` as already published. The owner's npm setup is in `docs/releasing.md`. Branch `chore/prepare-0-2-0-release-published-from-github-actions`. |
 | 2026-12-04 | `D6` submitted, `F-024` in progress | `docs(plan): record the spec's review request to Fiber's developers` | With the owner's go-ahead, the specification was posted for review in the Fiber repository's discussions, [#1833](https://github.com/nervosnetwork/fiber/discussions/1833), with five questions only Fiber's developers can answer. PRs #25 (hybrid signatures), #26 (Fiber `0.10.1` in production Compose) and #27 (release `0.2.0` prepared) were merged the same day. Branch `docs/record-the-fiber-spec-review-request-in-plan`. |
+| 2026-12-05 | `H3` started: request IDs and structured logs | `feat(resolver): give every request an ID and return it in x-request-id`, `feat(resolver): write every log line as JSON with its request ID`, `feat(resolver): log one line per answered request by route pattern`, `feat(resolver): print startup and shutdown messages as JSON lines`, `feat(worker): write the queue worker's lines in the resolver's format`, `feat(sdk): keep the resolver's request ID on every failed request`, `feat(cli): print the resolver's request ID when a command fails`, `feat(web): show the request ID when the resolver fails a request`, `feat(deploy): have Nginx assign each request the ID the resolver logs`, `chore(deploy): rotate every container's log so it cannot fill disks`, with a test commit after each change and a docs commit per guide | From now on each commit covers one area, at the owner's request. Suite: 429 of 429 on Node 22, the touched suites on Node 26, and the smoke run. Branch `feat/request-ids-and-json-logs-across-the-resolver`. |

@@ -231,10 +231,10 @@ An ended session stops working on every replica at its next request.
 ### The operator log
 
 Every change an operator makes is written to the resolver's log as one JSON
-line:
+line (see [Logs](#logs)):
 
 ```text
-{"event":"operator_action","at":"2026-11-30T10:15:00.000Z","action":"POST /offers/:offerId/disable","key_id":"key_...","key_name":"shop backend","via":"key","client":"203.0.113.7","params":{"offerId":"0x..."},"status":200}
+{"at":"2026-11-30T10:15:00.000Z","level":"info","event":"operator_action","request_id":"6f1c...","action":"POST /offers/:offerId/disable","key_id":"key_...","key_name":"shop backend","via":"key","client":"203.0.113.7","params":{"offerId":"0x..."},"status":200}
 ```
 
 `via` is `key`, `session`, `public` (a demo visitor) or `open` (no
@@ -750,6 +750,77 @@ signal reaches it.
 A payer whose request was cut off can retry it with the same idempotency key
 and gets the same invoice.
 
+## Logs
+
+The resolver and the worker write their logs to standard output, and errors to
+standard error, as one JSON object per line. `docker compose logs fiber-offers
+worker` shows them. Every line starts with the same fields:
+
+| Field | Meaning |
+| --- | --- |
+| `at` | When, as an ISO time |
+| `level` | `info`, `warn` or `error` |
+| `event` | What happened; see the table below |
+| `request_id` | The request the line was written for. Absent from background passes and from the process's own messages |
+
+The event's own fields follow. A line about an error has an `error` object:
+its `name`, `code`, `kind` (for Fiber RPC failures), `message` and `stack`,
+and the `cause` when there is one.
+
+| Event | Level | Written when |
+| --- | --- | --- |
+| `http_request` | info | A request was answered: `method`, `route` (the pattern, such as `POST /offers/:offerId/invoice`, or `unmatched`), `status`, `duration_ms`, and `aborted` when the client left first |
+| `fiber_offer_resolution` | info | An invoice request was served or failed: `outcome`, `offer_id`, the amount and asset, `duration_ms` |
+| `operator_action` | info | An operator changed something; see [The operator log](#the-operator-log) |
+| `request_failed` | error | A request failed with a `5xx` the resolver did not expect |
+| `invoice_request_failed` | error | The Fiber node failed an invoice request in a way the resolver could not classify |
+| `background_pass_failed` | error | A settlement or webhook pass failed: `worker` names it |
+| `rate_limiter_unavailable` | error | Redis could not be asked; `fail_open` says whether requests went on unlimited or were refused |
+| `credential_lookup_failed` | error | The store could not check a key or session, so the request was treated as signed out |
+| `api_key_touch_failed` | error | A key's last-use time could not be recorded; the request itself went on |
+| `resolver_started`, `demo_mode_enabled`, `setting_ignored`, `startup_refused`, `shutdown_started`, `shutdown_failed` | | The resolver process started, warned about its settings, refused unsafe production settings, or stopped |
+| `queue_worker_started`, `maintenance_job_completed`, `maintenance_job_failed`, `queue_worker_error`, `queue_worker_stopping` | | The worker's own life and each job it ran |
+
+### Request IDs
+
+Each request is logged under one ID, which the resolver also returns in the
+`x-request-id` response header (see [Request IDs](resolver-api.md#request-ids)).
+Wallets built on the SDK, the CLI and the workspace show it when a request
+fails, so a report that quotes it leads to the request's lines:
+
+```bash
+docker compose logs --no-log-prefix fiber-offers | jq -c 'select(.request_id == "6f1c...")'
+```
+
+The resolver makes its own IDs, unless a trusted proxy sets `X-Request-Id`
+(believed within `RESOLVER_TRUSTED_PROXY_HOPS`, like the forwarding headers).
+The configurations in `deploy/` do: the host Nginx sets a new `$request_id` on
+every request, replacing any the client sent, and the gateway passes it on. To
+see the same ID in the host Nginx's access log, define a format with it in the
+`http` block and use it in the server block:
+
+```nginx
+log_format fiber_offers '$remote_addr [$time_local] "$request" $status $request_time $request_id';
+access_log /var/log/nginx/fiber-offers.access.log fiber_offers;
+```
+
+### What the log leaves out
+
+- The access line names the route's pattern, never the path or query: a
+  resolution ID in a path works as a password for that resolution and its
+  receipt. It holds no body, no key and no client address. The proxy in front
+  can log the address under the same request ID, if you want it.
+- Pages, CORS preflights and health checks are left out unless they fail.
+- `RESOLVER_ACCESS_LOG=false` turns the access line off, for example when the
+  proxy's log is enough. The other lines are always written.
+
+### Keeping logs
+
+The Compose files rotate each container's log: at most five files of 10 MB.
+To keep more, for instance the operator audit trail, forward the containers'
+logs to a log store with a Docker logging driver or a collector that reads
+JSON lines.
+
 ## Response Headers
 
 The resolver sets these on every response itself, so they do not depend on the
@@ -762,6 +833,7 @@ proxy in front of it:
 | `X-Frame-Options` | `DENY` | The operator console cannot be framed by another site |
 | `Content-Security-Policy` | `default-src 'none'; frame-ancestors 'none'` on API responses; pages allow only their own scripts, styles and images | Nothing inline and nothing from another origin runs |
 | `Strict-Transport-Security` | `max-age=31536000`, when the public URL is `https` | Browsers keep using HTTPS |
+| `X-Request-Id` | The request's ID | Quoting it finds the request in the resolver's log; see [Logs](#logs) |
 
 The pages contain no inline script or style, and a test keeps it that way. To
 report a vulnerability, see [SECURITY.md](../SECURITY.md).

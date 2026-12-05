@@ -1,5 +1,14 @@
+# Every container's log is rotated: at most five files of 10 MB each, so a
+# burst of requests cannot fill the disk. `docker compose logs` reads them.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   postgres:
+    logging: *logging
     image: postgres:16-alpine
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-54320}:5432"
@@ -18,6 +27,7 @@ services:
       retries: 20
 
   redis:
+    logging: *logging
     image: redis:7-alpine
     ports:
       - "127.0.0.1:${REDIS_PORT:-63790}:6379"
@@ -31,6 +41,7 @@ services:
       retries: 20
 
   migrate:
+    logging: *logging
     build: .
     command: ["node", "apps/resolver/src/migrate.js"]
     environment: &resolver-environment
@@ -68,6 +79,7 @@ services:
         condition: service_healthy
 
   fiber-offers:
+    logging: *logging
     build: .
     expose:
       - "8787"
@@ -91,6 +103,7 @@ services:
       replicas: 2
 
   worker:
+    logging: *logging
     build: .
     command: ["node", "apps/resolver/src/queue-worker.js"]
     environment:
@@ -110,6 +123,7 @@ services:
         condition: service_healthy
 
   fiber-rpc-proxy:
+    logging: *logging
     build: .
     command: ["node", "apps/resolver/src/tcp-proxy.js"]
     environment:
@@ -129,6 +143,7 @@ services:
     restart: unless-stopped
 
   fiber-rpc-host-relay:
+    logging: *logging
     build: .
     command: ["node", "apps/resolver/src/tcp-proxy.js"]
     network_mode: host
@@ -146,6 +161,7 @@ services:
     restart: unless-stopped
 
   gateway:
+    logging: *logging
     image: nginx:1.30-alpine
     ports:
       - "8787:8080"

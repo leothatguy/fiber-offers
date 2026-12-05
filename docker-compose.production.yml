@@ -36,6 +36,12 @@ services:
     restart: unless-stopped
 
   fiber-node:
+    # Rotated like the other containers' logs (see docker-compose.yml).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     # The Fiber release this project's live checks run against, pinned by the
     # digest of its multi-architecture image so that a re-pushed tag cannot
     # change what runs. See "Upgrading the Fiber node" in docs/deployment.md.

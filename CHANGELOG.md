@@ -106,6 +106,15 @@ Read this before upgrading. Each item says who it affects.
   OpenSSL 3.5 or newer on the host.
 - `docker-compose.production.yml` runs Fiber 0.10.1, pinned by digest; see
   "Upgrading the Fiber node" in the deployment guide.
+- **The resolver and the worker log JSON lines only**, each with `at`, `level`
+  and `event`. Errors that were printed as stack traces, and the startup and
+  shutdown messages that were plain sentences, are now lines of that form. A
+  line per answered request is new; `RESOLVER_ACCESS_LOG=false` turns it off.
+  Anything that read the old text output needs updating; see "Logs" in the
+  deployment guide.
+- Containers' logs are rotated (five files of 10 MB), and the Nginx
+  configurations pass a request ID to the resolver; update the host
+  configuration to get the same ID in both logs.
 
 ### Added
 
@@ -128,6 +137,10 @@ Read this before upgrading. Each item says who it affects.
   stops an offer without its key and can be undone.
 - Cursor pagination on every list; bounded background passes; webhook retries
   with backoff and a dead-letter state; webhook event retention.
+- **Request IDs.** Every resolver response carries `x-request-id`, and every
+  log line written for the request carries it as `request_id`. SDK errors
+  (`FiberOffersRequestError`), the CLI's failure output and the workspace show
+  it, so a failure can be traced to its log lines.
 
 ### Fixed
 

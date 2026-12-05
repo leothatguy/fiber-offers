@@ -648,6 +648,8 @@ export class FiberOffersClient {
       error.status = response.status;
       error.code = "RESOLVER_INVALID_RESPONSE";
       error.retryable = response.status >= 500;
+      const requestId = requestIdOf(response);
+      if (requestId) error.request_id = requestId;
       throw error;
     }
     if (!response.ok) throw resolverError(response, body);
@@ -711,7 +713,8 @@ function pageQuery(options = {}) {
 }
 
 // The error for a response the resolver refused, in one shape for every method:
-// `status`, `code`, `details`, and `retryable` when the resolver says so.
+// `status`, `code`, `details`, `retryable` when the resolver says so, and
+// `request_id` when the resolver sent one.
 function resolverError(response, body, text = undefined) {
   const error = new Error(body?.error?.message ?? (text || `Fiber Offers request failed with ${response.status}`));
   error.status = response.status;
@@ -719,7 +722,17 @@ function resolverError(response, body, text = undefined) {
   error.details = body?.error?.details;
   // The resolver says whether repeating the request can help (502/503).
   if (typeof body?.error?.details?.retryable === "boolean") error.retryable = body.error.details.retryable;
+  const requestId = requestIdOf(response);
+  if (requestId) error.request_id = requestId;
   return error;
+}
+
+// The resolver's ID for a request, from its x-request-id header: the
+// request_id its log lines for that request carry. Quoting it lets the
+// resolver's operator find what happened.
+function requestIdOf(response) {
+  const value = response?.headers?.get?.("x-request-id");
+  return typeof value === "string" && value !== "" ? value : undefined;
 }
 
 // Checks an offer a resolver returned: validly signed, self-consistent, and,
