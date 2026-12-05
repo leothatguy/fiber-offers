@@ -33,11 +33,13 @@ docs/
   sdk.md
   spec-v1.md
   test-vectors/  Conformance vectors and a second implementation
+CONTRIBUTING.md
 SECURITY.md
 ```
 
 The monorepo keeps the protocol, SDK, resolver, CLI, and browser application
 versioned and tested together while preserving separate package boundaries.
+To contribute, start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Published Packages
 
