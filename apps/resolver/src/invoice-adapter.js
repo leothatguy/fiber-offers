@@ -9,7 +9,7 @@ import {
   udtScriptsFromNodeInfo
 } from "./asset-registry.js";
 import { FiberRpcClient, toHexQuantity } from "./fiber-rpc.js";
-import { inboundLiquidity } from "./inbound-liquidity.js";
+import { checkInboundMinimum, formatCkb, inboundLiquidity, parseMinimumInboundCkb } from "./inbound-liquidity.js";
 import { invoiceRequestError } from "./invoice-errors.js";
 
 export const DEFAULT_INVOICE_TTL_SECONDS = 900;
@@ -91,6 +91,10 @@ export class FiberRpcInvoiceAdapter {
     this.now = options.now ?? Date.now;
     // How long a node_info answer is reused. 0 asks every time.
     this.nodeInfoTtlMs = normalizeNodeInfoTtl(options.nodeInfoTtlMs);
+    // The CKB the node should always be able to receive, in shannons, or
+    // undefined for no minimum (FIBER_MIN_INBOUND_CKB).
+    this.minimumInbound =
+      typeof options.minimumInbound === "bigint" ? options.minimumInbound : parseMinimumInboundCkb(options.minimumInboundCkb);
   }
 
   // The node's node_info, asked at most once per `nodeInfoTtlMs` unless
@@ -213,7 +217,14 @@ export class FiberRpcInvoiceAdapter {
       // What the node can receive, per asset; `channels` adds every asset's
       // balances together, so it cannot say this for any one of them.
       const inbound = channelsProbe.ok ? inboundLiquidity(channelsProbe.result, udtScripts) : undefined;
+      const inboundMinimum = inbound ? checkInboundMinimum(inbound, this.minimumInbound) : undefined;
       const warnings = fiberReadinessWarnings({ peersProbe, channelsProbe, peers, channels });
+      if (inboundMinimum && !inboundMinimum.ok) {
+        warnings.push({
+          code: "LOW_INBOUND_LIQUIDITY",
+          message: `Channels can receive ${formatCkb(inboundMinimum.total)} CKB, under the minimum of ${formatCkb(inboundMinimum.minimum)} CKB (FIBER_MIN_INBOUND_CKB)`
+        });
+      }
 
       return {
         mode: this.mode,
@@ -230,6 +241,7 @@ export class FiberRpcInvoiceAdapter {
         peers,
         channels,
         inbound,
+        ...(inboundMinimum ? { inbound_minimum: inboundMinimum } : {}),
         warnings
       };
     } catch (error) {
@@ -301,6 +313,7 @@ export function createInvoiceAdapter(env = process.env, options = {}) {
       nodeInfoTtlMs: env.FIBER_NODE_INFO_TTL_MS,
       network: env.FIBER_NETWORK,
       udtScripts: loadUdtScriptsFromEnv(env),
+      minimumInboundCkb: env.FIBER_MIN_INBOUND_CKB,
       invoiceTtlSeconds,
       timeoutMs: env.FIBER_RPC_TIMEOUT_MS,
       fetchImpl: options.fetchImpl
