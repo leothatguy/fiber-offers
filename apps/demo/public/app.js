@@ -2096,7 +2096,13 @@ async function api(path, options = {}) {
     return api(path, { ...options, authRetried: true });
   }
   const text = await response.text();
-  const body = text ? JSON.parse(text) : undefined;
+  let body;
+  try {
+    body = text ? JSON.parse(text) : undefined;
+  } catch {
+    // A proxy's error page, not the resolver's answer.
+    if (response.ok) throw new Error(`The resolver sent a response that is not JSON (HTTP ${response.status})`);
+  }
   const details = body?.error?.details;
   const scopeRefused = response.status === 403 && body?.error?.code === "INSUFFICIENT_SCOPE" && details?.required_scope;
   const scopeMessage = scopeRefused
@@ -2110,9 +2116,14 @@ async function api(path, options = {}) {
     if (signedIn) return api(path, { ...options, authRetried: true });
   }
   if (!response.ok) {
-    const error = new Error(scopeMessage ?? body?.error?.message ?? `Request failed with ${response.status}`);
+    const message = scopeMessage ?? body?.error?.message ?? `Request failed with ${response.status}`;
+    // A failure on the resolver's side names the request, so whoever runs the
+    // resolver can find it in its log.
+    const requestId = response.headers.get("x-request-id");
+    const error = new Error(response.status >= 500 && requestId ? `${message} (request ID ${requestId})` : message);
     error.status = response.status;
     error.code = body?.error?.code;
+    if (requestId) error.request_id = requestId;
     throw error;
   }
   return body;
