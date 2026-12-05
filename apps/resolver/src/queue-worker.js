@@ -1,7 +1,10 @@
 import { Queue, Worker } from "bullmq";
 import Redis from "ioredis";
+import { logError, logEvent } from "./log.js";
 import { assertProductionConfiguration } from "./production-guard.js";
 import { createServer } from "./server.js";
+
+// The worker writes the same JSON lines as the resolver (see log.js).
 
 const queueName = process.env.RESOLVER_QUEUE_NAME ?? "fiber-offers-maintenance";
 const redisUrl = process.env.REDIS_URL;
@@ -9,11 +12,10 @@ const redisUrl = process.env.REDIS_URL;
 try {
   assertProductionConfiguration(process.env);
 } catch (error) {
-  console.error(error.message);
-  process.exit(1);
+  refuseToStart(error.code, error.message, error.problems);
 }
-if (!redisUrl) throw new Error("REDIS_URL is required for the resolver queue worker");
-if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the resolver queue worker");
+if (!redisUrl) refuseToStart("REDIS_URL_REQUIRED", "REDIS_URL is required for the resolver queue worker");
+if (!process.env.DATABASE_URL) refuseToStart("DATABASE_URL_REQUIRED", "DATABASE_URL is required for the resolver queue worker");
 
 const connectionOptions = { maxRetriesPerRequest: null, enableReadyCheck: true };
 const queueConnection = new Redis(redisUrl, connectionOptions);
@@ -66,20 +68,20 @@ const worker = new Worker(
 );
 
 worker.on("completed", (job, result) => {
-  console.info(JSON.stringify({ event: "maintenance_job_completed", job: job.name, job_id: job.id, result }));
+  logEvent(console, "info", "maintenance_job_completed", { job: job.name, job_id: job.id, result });
 });
 worker.on("failed", (job, error) => {
-  console.error(JSON.stringify({ event: "maintenance_job_failed", job: job?.name, job_id: job?.id, error: error.message }));
+  logError(console, error, { event: "maintenance_job_failed", job: job?.name, job_id: job?.id });
 });
-worker.on("error", (error) => console.error(error));
+worker.on("error", (error) => logError(console, error, { event: "queue_worker_error" }));
 
-console.info(JSON.stringify({ event: "queue_worker_started", queue: queueName }));
+logEvent(console, "info", "queue_worker_started", { queue: queueName });
 
 let stopping = false;
 async function shutdown(signal) {
   if (stopping) return;
   stopping = true;
-  console.info(JSON.stringify({ event: "queue_worker_stopping", signal }));
+  logEvent(console, "info", "queue_worker_stopping", { signal });
   await worker.close();
   await queue.close();
   await server.store.close?.();
@@ -89,10 +91,15 @@ async function shutdown(signal) {
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.once(signal, () => {
     shutdown(signal).then(() => process.exit(0), (error) => {
-      console.error(error);
+      logError(console, error, { event: "shutdown_failed" });
       process.exit(1);
     });
   });
+}
+
+function refuseToStart(code, message, problems) {
+  logEvent(console, "error", "startup_refused", { code, message, ...(problems ? { problems } : {}) });
+  process.exit(1);
 }
 
 function interval(name, fallback) {
