@@ -144,6 +144,11 @@ test("Fiber RPC adapter summarizes peer and channel diagnostics", async () => {
   assert.equal(probe.channels.usable_outbound, 1);
   assert.equal(probe.channels.local_balance_total, "100");
   assert.equal(probe.channels.remote_balance_total, "250");
+  // Per asset, the CKB channel's 200 shannons are not added to the token's 50.
+  assert.deepEqual(probe.inbound, [
+    { asset: "CKB", channels: 1, total: "200", largest: "200" },
+    { asset: "unreadable", type_script_hash: "unreadable", channels: 1, total: "50", largest: "50" }
+  ]);
   assert.equal(probe.channels.pending_tlc_count, 1);
   assert.deepEqual(probe.channels.offline_counterparties, ["02peer2"]);
   assert.equal(probe.channels.counterparties[0].connected, true);
