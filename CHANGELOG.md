@@ -94,7 +94,7 @@ Read this before upgrading. Each item says who it affects.
   `RESOLVER_PUBLIC_URL` and `DATABASE_URL` (or `RESOLVER_ALLOW_JSON_STORE=true`
   for one process on the file store). Client headers are trusted only
   through `RESOLVER_TRUSTED_PROXY_HOPS`.
-- **PostgreSQL migrations 002 to 009** must run: `npm run db:migrate` (the
+- **PostgreSQL migrations 002 to 010** must run: `npm run db:migrate` (the
   Compose stack runs them). The JSON file store needs nothing.
 - A hybrid offer is registered only with its valid proof, which the resolver
   stores and serves; its revocation needs both keys. **Upgrade every replica and
@@ -141,6 +141,11 @@ Read this before upgrading. Each item says who it affects.
   log line written for the request carries it as `request_id`. SDK errors
   (`FiberOffersRequestError`), the CLI's failure output and the workspace show
   it, so a failure can be traced to its log lines.
+- **Metrics.** `GET /metrics`, for a key with the `read` scope, in the
+  Prometheus text format: requests by route and status, the Fiber node's
+  invoice latency and failures, dependency health, open invoices with the
+  settlement lag, and the webhook backlog with its lag. The deployment guide
+  has a scrape configuration and alerting rules to start from.
 
 ### Fixed
 
