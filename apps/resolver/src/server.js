@@ -20,11 +20,13 @@ import {
 import { createInvoiceAdapter } from "./invoice-adapter.js";
 import { classifyInvoiceFailure } from "./invoice-errors.js";
 import { logError, logEvent } from "./log.js";
+import { CONTENT_TYPE as METRICS_CONTENT_TYPE } from "./metrics.js";
 import { PostgresOfferStore } from "./postgres-store.js";
 import { assertProductionConfiguration } from "./production-guard.js";
 import { renderOfferQrSvg } from "./qr.js";
 import { RedisRateLimiter } from "./redis-rate-limiter.js";
 import { requestIdFor, withRequestId } from "./request-id.js";
+import { createResolverMetrics } from "./resolver-metrics.js";
 import {
   assertSingleUseCapacity,
   canTransition,
@@ -149,9 +151,11 @@ export function createServer(options = {}) {
     options.webhookDeliveryTimeoutMs ?? process.env.RESOLVER_WEBHOOK_TIMEOUT_MS,
     10000
   );
+  const metrics = createResolverMetrics({ invoiceMode: invoiceAdapter.mode ?? "custom" });
   const context = {
     store,
     invoiceAdapter,
+    metrics,
     staticRoot,
     fetchImpl,
     apiKey,
@@ -210,12 +214,23 @@ export function createServer(options = {}) {
     ...(options.workers === true ? { enabled: true } : options.workers === false ? { enabled: false } : (options.workers ?? {}))
   });
   context.backgroundWorkers = backgroundWorkers;
+  // Read at each scrape of GET /metrics: the dependencies' health and what
+  // waits in the store. A store that cannot answer leaves its gauges empty.
+  metrics.registry.beforeRender(async () => {
+    metrics.setDependencies(await dependencyHealthForMetrics(context));
+    try {
+      metrics.setBacklog(await store.backlogSnapshot?.());
+    } catch (error) {
+      metrics.setBacklog(undefined);
+      logError(logger, error, { event: "metrics_collect_failed" });
+    }
+  });
 
   const server = createHttpServer((request, response) => {
     // Sent back on every response, errors included, so a caller can quote it.
     const requestId = requestIdFor(request, context);
     response.setHeader("x-request-id", requestId);
-    if (context.accessLog) logWhenAnswered(request, response, context, requestId);
+    observeWhenAnswered(request, response, context, requestId);
     return withRequestId(requestId, async () => {
       try {
         await handleRequest(request, response, context);
@@ -227,6 +242,7 @@ export function createServer(options = {}) {
 
   server.store = store;
   server.invoiceAdapter = invoiceAdapter;
+  server.metrics = metrics;
   server.demoMode = demoMode;
   server.publicOperatorAccess = publicOperatorAccess;
   server.backgroundWorkers = backgroundWorkers;
@@ -303,6 +319,12 @@ const ROUTES = [
   }),
   route("GET", "/topology", { access: "read" }, async ({ response, context }) => {
     sendJson(response, 200, await createTopologyReport(context));
+  }),
+  // For Prometheus and the collectors that read its format, with a read key.
+  route("GET", "/metrics", { access: "read" }, async ({ response, context }) => {
+    const body = await context.metrics.registry.render();
+    response.writeHead(200, { "content-type": METRICS_CONTENT_TYPE, "cache-control": "no-store" });
+    response.end(body);
   }),
 
   route("GET", "/operator/session", { access: "public" }, getOperatorSession),
@@ -1141,13 +1163,15 @@ async function resolveInvoice(entry, body, context, origin, options = {}) {
 
     let invoice;
     try {
-      invoice = await context.invoiceAdapter.createInvoice({
-        offer: entry.offer,
-        amount: request.amount,
-        asset: request.asset,
-        resolutionId: reservation.record.id,
-        request: body
-      });
+      invoice = await context.metrics.nodeCall("create_invoice", () =>
+        context.invoiceAdapter.createInvoice({
+          offer: entry.offer,
+          amount: request.amount,
+          asset: request.asset,
+          resolutionId: reservation.record.id,
+          request: body
+        })
+      );
     } catch (error) {
       await context.store.abandonInvoiceReservation(entry.offer.offer_id, reservation.record.id).catch(() => {});
       const failure = classifyInvoiceFailure(error);
@@ -1370,7 +1394,7 @@ async function syncResolutionFromInvoiceSource(context, offerId, resolutionId, o
     throw httpError(409, "INVOICE_SYNC_UNSUPPORTED", "configured invoice adapter does not support invoice sync");
   }
 
-  const invoiceSource = await context.invoiceAdapter.syncInvoice(paymentHash);
+  const invoiceSource = await context.metrics.nodeCall("sync_invoice", () => context.invoiceAdapter.syncInvoice(paymentHash));
   const nextStatus = normalizeResolutionStatus(invoiceSource.status);
   const result = await applyResolutionTransition(
     context,
@@ -2231,7 +2255,7 @@ function normalizeSettlement(body) {
 async function createDiagnostics(context) {
   const [store, invoice_source] = await Promise.all([
     context.store.summary(),
-    probeInvoiceSource(context.invoiceAdapter)
+    probeInvoiceSource(context)
   ]);
 
   return {
@@ -2319,6 +2343,7 @@ function createBackgroundWorkers(context, options = {}) {
     try {
       const result = await fn();
       task.pass_count += 1;
+      context.metrics?.passFinished(name, true);
       task.last_result = result;
       task.last_finished_at = new Date().toISOString();
       return result;
@@ -2330,6 +2355,7 @@ function createBackgroundWorkers(context, options = {}) {
         details: error.details
       };
       task.last_finished_at = new Date().toISOString();
+      context.metrics?.passFinished(name, false);
       logError(context.logger, error, { event: "background_pass_failed", worker: name });
       return {
         failed: true,
@@ -2652,7 +2678,7 @@ async function dependencyHealth(context) {
   const checks = await Promise.allSettled([
     context.store.healthCheck?.() ?? { ok: true, backend: "custom" },
     context.rateLimiter.healthCheck?.() ?? { ok: true, backend: "custom" },
-    invoiceSourceHealth(context.invoiceAdapter)
+    invoiceSourceHealth(context)
   ]);
   const result = {};
   for (const [index, name] of ["store", "rate_limiter", "invoice_source"].entries()) {
@@ -2672,8 +2698,8 @@ async function cachedDependencyHealth(context) {
   return value;
 }
 
-async function invoiceSourceHealth(invoiceAdapter) {
-  const source = await probeInvoiceSource(invoiceAdapter);
+async function invoiceSourceHealth(context) {
+  const source = await probeInvoiceSource(context);
   return {
     ok: source.mode === "mock" || source.reachable === true,
     backend: source.mode,
@@ -2691,6 +2717,7 @@ async function enforceRateLimit(request, context, scope, limits = {}) {
   } catch (error) {
     // The limiter's backing store is down. Payments stay available by default;
     // set RESOLVER_RATE_LIMIT_FAIL_OPEN=false to refuse requests instead.
+    context.metrics.rateLimiterFailed();
     logError(context.logger, error, { event: "rate_limiter_unavailable", scope, fail_open: context.rateLimitFailOpen });
     if (context.rateLimitFailOpen) return;
     throw httpError(503, "RATE_LIMITER_UNAVAILABLE", "request limiting is temporarily unavailable, try again", {
@@ -2705,28 +2732,30 @@ async function enforceRateLimit(request, context, scope, limits = {}) {
 }
 
 // Requests the access log leaves out unless they fail: the site's own files,
-// CORS preflights and health checks, which a load balancer makes every few
-// seconds.
-const QUIET_ROUTES = new Set(["static", "preflight", "GET /health"]);
+// CORS preflights, health checks, which a load balancer makes every few
+// seconds, and metrics scrapes.
+const QUIET_ROUTES = new Set(["static", "preflight", "GET /health", "GET /metrics"]);
 
-// One line per request once it is answered or abandoned: the route it matched,
-// as its pattern, never the path itself, which can hold a resolution ID that
-// works as a password; the status; and how long it took. A request that
-// matched no route is "unmatched". The client's address is not logged: a
-// proxy in front of the resolver logs it, under the same request ID, if the
-// operator wants it.
-function logWhenAnswered(request, response, context, requestId) {
+// Once a request is answered or abandoned, it is counted in the metrics, and
+// logged in one line: the route it matched, as its pattern, never the path
+// itself, which can hold a resolution ID that works as a password; the
+// status; and how long it took. A request that matched no route is
+// "unmatched". The client's address is not logged: a proxy in front of the
+// resolver logs it, under the same request ID, if the operator wants it.
+function observeWhenAnswered(request, response, context, requestId) {
   const startedAt = performance.now();
   response.once("close", () => {
     const route = request.routeLabel ?? "unmatched";
     const status = response.statusCode;
-    if (QUIET_ROUTES.has(route) && status < 500) return;
+    const seconds = (performance.now() - startedAt) / 1000;
+    context.metrics.requestAnswered(route, response.headersSent ? String(status) : "aborted", seconds);
+    if (!context.accessLog || (QUIET_ROUTES.has(route) && status < 500)) return;
     logEvent(context.logger, "info", "http_request", {
       request_id: requestId,
       method: request.method,
       route,
       status,
-      duration_ms: Math.round(performance.now() - startedAt),
+      duration_ms: Math.round(seconds * 1000),
       ...(response.writableFinished ? {} : { aborted: true })
     });
   });
@@ -2894,6 +2923,7 @@ async function noteAuthFailure(context, address) {
     result = await context.rateLimiter.take(`operator-auth:${address}`, Date.now(), { max: authFailureLimit });
   } catch (error) {
     // Failed sign-ins go uncounted until it is back.
+    context.metrics.rateLimiterFailed();
     logError(context.logger, error, { event: "rate_limiter_unavailable", scope: "operator-auth", fail_open: true });
     return;
   }
@@ -2965,7 +2995,8 @@ function logOperatorAction(context, request, operator, action, details = {}) {
   });
 }
 
-async function probeInvoiceSource(invoiceAdapter) {
+async function probeInvoiceSource(context) {
+  const invoiceAdapter = context.invoiceAdapter;
   if (typeof invoiceAdapter.probe !== "function") {
     return {
       mode: invoiceAdapter.mode ?? "unknown",
@@ -2976,7 +3007,28 @@ async function probeInvoiceSource(invoiceAdapter) {
     };
   }
 
-  return invoiceAdapter.probe();
+  // A probe reports a node it could not reach in its answer, not by throwing.
+  return context.metrics.nodeCall(
+    "probe",
+    () => invoiceAdapter.probe(),
+    (result) => (result?.status === "error" ? (result.error ?? {}) : undefined)
+  );
+}
+
+// The dependencies' health for a scrape: a fresh check if one answers within
+// two seconds, otherwise the last one, so a node that hangs does not hold the
+// scrape up. The slow check still finishes and is used by the next scrape.
+async function dependencyHealthForMetrics(context) {
+  let timer;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(context.healthCache?.value), 2000);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([cachedDependencyHealth(context), late]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function submittedOffer(body) {

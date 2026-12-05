@@ -42,6 +42,7 @@ const EXPECTED_ACCESS = {
   // The merchant's side: reading their records...
   "GET /diagnostics": "read",
   "GET /topology": "read",
+  "GET /metrics": "read",
   "GET /offers": "read",
   "GET /offers/:offerId/resolutions": "read",
   "GET /offers/:offerId/recurrence-status": "read",
