@@ -439,7 +439,20 @@ fiber-offers revoke "$OFFER_ID" --reason "Demo complete"
 
 Errors are JSON on standard error and use stable codes such as
 `CONNECTION_FAILED`, `DOCTOR_CHECK_FAILED`, `INVALID_AMOUNT`,
-`OFFER_KEY_NOT_FOUND`, and resolver-provided API codes.
+`OFFER_KEY_NOT_FOUND`, and resolver-provided API codes. When a resolver refused
+the request, the error also has its `request_id`, which finds the request in
+that resolver's log:
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "INTERNAL_ERROR",
+    "message": "internal server error",
+    "request_id": "0f9e8d7c-6b5a-4c3d-8e1f-2a3b4c5d6e7f"
+  }
+}
+```
 
 ## Troubleshooting
 
