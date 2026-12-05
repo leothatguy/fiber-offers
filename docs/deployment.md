@@ -618,6 +618,119 @@ Size `DATABASE_POOL_MAX` per process so the total across API and worker replicas
 stays below the database connection limit. Use PgBouncer when replica counts make
 direct pools impractical.
 
+## Backup and Restore
+
+`scripts/database-backup.sh` backs up the resolver's PostgreSQL database and
+restores it. A backup is one `pg_dump` archive streamed straight into
+[age](https://age-encryption.org) and encrypted to a post-quantum key. The
+plain dump never touches the disk, and a copy kept anywhere stays unreadable,
+also to someone who stores it until quantum computers can break today's
+public-key encryption. The test suite runs this procedure against PostgreSQL,
+and the image workflow runs it against the Compose stack's database.
+
+### What to keep, and where
+
+| What | Where it is | How to keep it |
+| --- | --- | --- |
+| Offers, payment history, subscriptions, webhooks and their events, operator keys (hashed) and sessions | PostgreSQL | This script |
+| `RESOLVER_SECRET_ENCRYPTION_KEY` | `.env` | Apart from the backups, for example in a password manager. Without it, the webhook signing secrets in a backup cannot be read, and every webhook needs a new secret |
+| `RESOLVER_API_KEY`, `POSTGRES_PASSWORD` and the other settings | `.env` | With the encryption key |
+| Rate-limit counters and job schedules | Redis | Nothing: they rebuild themselves |
+| Each offer's own private key | The merchant's CLI, `.fiber-offers/keys` | See [Local files and backup](cli.md#local-files-and-backup) |
+| The Fiber node's key and channels | `./fiber-node` | Not with this script; see below |
+
+Never put back an old copy of the Fiber node once the node has run since it was
+taken: a node that resumes from older channel states than its peers have seen
+can lose those channels' funds. A copy of `./fiber-node` taken while the node is
+stopped is safe to put back only before the node runs again, as in
+[Upgrading the Fiber node](#upgrading-the-fiber-node).
+
+### Keys
+
+age 1.3 or newer makes hybrid post-quantum keys, ML-KEM-768 with X25519. Make
+one on a machine you trust, not on the server:
+
+```bash
+age-keygen -pq -o fiber-offers-backup.key          # the identity: keep it offline, with a second copy apart
+age-keygen -y fiber-offers-backup.key > backup-recipients.txt
+```
+
+Copy only `backup-recipients.txt` to the server. With it the server can
+encrypt backups but cannot read them. age refuses to encrypt one file to both
+post-quantum and classical recipients, so add only post-quantum ones.
+
+### Making backups
+
+From the repository's directory, with the Compose stack running:
+
+```bash
+BACKUP_DIR=/var/backups/fiber-offers \
+BACKUP_RECIPIENTS_FILE=/etc/fiber-offers/backup-recipients.txt \
+scripts/database-backup.sh backup
+```
+
+It uses `pg_dump` inside the `postgres` container, whose version always matches
+the server's, and writes `fiber-offers-<UTC time>.dump.age`, readable by its
+owner only. A backup that fails part way leaves nothing behind. After a good
+one, backups older than `BACKUP_KEEP_DAYS` (default 14; `0` keeps them all) are
+removed. For a database outside Compose, such as a managed one, set
+`DATABASE_URL`; `pg_dump` and `pg_restore` on the machine must then be at least
+the server's major version.
+
+Run it daily, and copy the backups off the server. Encrypted, they can go
+anywhere:
+
+```cron
+17 3 * * * cd /srv/fiber-offers && BACKUP_DIR=/var/backups/fiber-offers BACKUP_RECIPIENTS_FILE=/etc/fiber-offers/backup-recipients.txt scripts/database-backup.sh backup >> /var/log/fiber-offers-backup.log 2>&1
+47 3 * * * rclone copy /var/backups/fiber-offers offsite:fiber-offers-backups
+```
+
+`--unencrypted` writes a plain `.dump` instead, for a copy that never leaves
+the server, such as one taken just before an upgrade.
+
+A backup holds what the resolver knew when it was taken. After a restore, the
+settlement pass asks the node about every invoice that was still open then, and
+records the payments made since. Invoices issued after the backup are not in
+it; their payments are in the Fiber node's own records.
+
+### Restoring
+
+1. Stop what writes to the database:
+   `docker compose -f docker-compose.yml -f docker-compose.production.yml stop fiber-offers worker`.
+2. With the identity on the machine, restore:
+
+   ```bash
+   BACKUP_IDENTITY_FILE=fiber-offers-backup.key \
+   scripts/database-backup.sh restore --yes /var/backups/fiber-offers/fiber-offers-20261205T031700Z.dump.age
+   ```
+
+   The restore is one transaction: afterwards the database holds exactly what
+   the backup holds, or, if anything failed, what it held before.
+3. Start again: `docker compose -f docker-compose.yml -f docker-compose.production.yml up -d`.
+   Compose runs the migrations first, so a backup from an earlier release is
+   brought up to date.
+4. Check the resolver as in [Checking a running resolver](#checking-a-running-resolver).
+
+A backup restores cleanly over a database of the same release, or into an
+empty one. To go back to a backup from an earlier release, empty the database
+first (drop and create it), then restore and start.
+
+### Restore drills
+
+A backup that has never been restored cannot be relied on. Once a month, on a
+machine with the identity, restore the latest backup into a scratch database
+and look at it:
+
+```bash
+createdb fiber_offers_drill
+DATABASE_URL=postgresql:///fiber_offers_drill BACKUP_IDENTITY_FILE=fiber-offers-backup.key \
+  scripts/database-backup.sh restore --yes fiber-offers-20261205T031700Z.dump.age
+psql fiber_offers_drill -c "SELECT count(*) FROM fiber_offers" -c "SELECT max(created_at) FROM fiber_resolutions"
+dropdb fiber_offers_drill
+```
+
+The newest resolution should date from shortly before the backup.
+
 ## Redis and BullMQ
 
 Set `REDIS_URL` to enable distributed rate limiting. API processes then leave
@@ -1101,11 +1214,11 @@ For a public demo:
 - keep `RESOLVER_ALLOW_PRIVATE_WEBHOOKS=false` so webhooks can reach public addresses only (see [Webhook Targets](#webhook-targets));
 - keep the Fiber RPC endpoint private and continuously monitored;
 - treat an unreachable Fiber node as an operational failure rather than silently switching to mock invoices;
-- use managed PostgreSQL and Redis or back up both Docker volumes;
+- use managed PostgreSQL, or back up the database daily ([Backup and Restore](#backup-and-restore)); Redis holds nothing that needs a backup;
 - terminate TLS at the ingress and restrict direct database, Redis, and Fiber RPC access.
 
 ## Production Hardening Still Needed
 
 - Distributed tracing across the resolver, the worker and the Fiber node. Request IDs ([Logs](#logs)) and [Metrics](#metrics) cover correlation and health.
-- Managed secret rotation and encrypted backups.
+- Keys held in a secret manager rather than in `.env` files. Rotating them by hand is supported; see [Secret encryption and key rotation](#secret-encryption-and-key-rotation).
 - Post-quantum TLS certificates, once public certificate authorities issue them (see [TLS and post-quantum key exchange](#tls-and-post-quantum-key-exchange)).
