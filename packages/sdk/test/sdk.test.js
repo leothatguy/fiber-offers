@@ -1440,6 +1440,55 @@ test("FiberOffersClient reports an unresponsive or broken resolver as retryable"
   assert.deepEqual([rejected.code, rejected.status, rejected.retryable], ["FIBER_INVOICE_REJECTED", 502, false]);
 });
 
+test("FiberOffersClient errors carry the resolver's request ID, for the payer to quote", async () => {
+  const offerId = "0x" + "1".repeat(64);
+  const failureOf = async (response) => {
+    try {
+      await new FiberOffersClient({ resolverUrl: "http://resolver.test", fetchImpl: async () => response }).getOffer(offerId);
+    } catch (error) {
+      return error;
+    }
+    assert.fail("expected the resolver request to throw");
+  };
+  const headers = { "x-request-id": "6c1f0b0e-2a4d-4d3e-9a57-0f1e2d3c4b5a" };
+
+  const refused = await failureOf(
+    new Response(JSON.stringify({ error: { code: "INTERNAL_ERROR", message: "internal server error" } }), {
+      status: 500,
+      headers
+    })
+  );
+  const proxyPage = await failureOf(new Response("<html>502</html>", { status: 502, headers }));
+  const withoutId = await failureOf(
+    new Response(JSON.stringify({ error: { code: "OFFER_NOT_FOUND", message: "offer_id was not found" } }), { status: 404 })
+  );
+
+  assert.equal(refused.request_id, headers["x-request-id"]);
+  assert.equal(proxyPage.request_id, headers["x-request-id"]);
+  assert.equal("request_id" in withoutId, false);
+});
+
+test("a resolver skipped during failover is recorded with its request ID", async () => {
+  const { ResolverFailover } = await import("../src/resolver-failover.js");
+  const outage = Object.assign(new Error("internal server error"), {
+    status: 503,
+    code: "RECIPIENT_UNAVAILABLE",
+    request_id: "req-primary-0001"
+  });
+  const failover = new ResolverFailover([
+    { url: "https://primary.example", client: "primary" },
+    { url: "https://fallback.example", client: "fallback" }
+  ]);
+  const answered = await failover.run(async (client) => {
+    if (client === "primary") throw outage;
+    return { resolver_url: "https://fallback.example" };
+  });
+  assert.equal(answered.resolver_url, "https://fallback.example");
+  assert.deepEqual(failover.failures, [
+    { resolver_url: "https://primary.example", code: "RECIPIENT_UNAVAILABLE", status: 503, request_id: "req-primary-0001" }
+  ]);
+});
+
 test("FiberPaymentClient checks payable route with dry-run send_payment", async () => {
   const calls = [];
   const client = new FiberPaymentClient({
