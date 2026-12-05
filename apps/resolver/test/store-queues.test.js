@@ -139,6 +139,52 @@ each("a failed delivery waits for its next attempt, and a dead one for an operat
   assert.equal((await store.claimPendingDeliveries(10, { eventId: event.id, statuses: ["dead"], ignoreSchedule: true })).length, 1);
 });
 
+each("the backlog snapshot counts what waits on the passes, and for how long", async ({ store }) => {
+  assert.deepEqual(await store.backlogSnapshot(), {
+    open_invoices: 0,
+    settlement_lag_seconds: 0,
+    webhook_deliveries: { due: 0, retry_scheduled: 0, dead: 0 },
+    webhook_delivery_lag_seconds: 0
+  });
+
+  // Open invoices, and how long the one asked about longest ago has waited.
+  const offer = await registerOffer(store);
+  await invoice(store, offer, "waiting");
+  const paid = await invoice(store, offer, "settled");
+  await store.updateResolutionStatus(offer.offer_id, paid.id, { status: "invoice_paid" });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const unasked = await store.backlogSnapshot();
+  assert.equal(unasked.open_invoices, 1);
+  assert.ok(unasked.settlement_lag_seconds >= 0.04 && unasked.settlement_lag_seconds < 60, String(unasked.settlement_lag_seconds));
+  // Asking the node about it starts its wait again.
+  await store.claimOpenResolutions(10);
+  const asked = await store.backlogSnapshot();
+  assert.equal(asked.open_invoices, 1);
+  assert.ok(asked.settlement_lag_seconds < unasked.settlement_lag_seconds, String(asked.settlement_lag_seconds));
+
+  // One delivery due now, one waiting for its retry, one given up on.
+  const webhook = await store.addWebhook(offer.offer_id, { url: "https://merchant.example/hook", events: ["invoice.created"], secret: "whsec_test" });
+  const due = await store.addWebhookEvent(offer.offer_id, { type: "invoice.created", payload: { n: 1 } });
+  const retrying = await store.addWebhookEvent(offer.offer_id, { type: "invoice.created", payload: { n: 2 } });
+  const given = await store.addWebhookEvent(offer.offer_id, { type: "invoice.created", payload: { n: 3 } });
+  await store.claimPendingDeliveries(10);
+  await store.updateWebhookDelivery(offer.offer_id, retrying.id, webhook.id, {
+    status: "failed",
+    error: { message: "HTTP 500" },
+    next_attempt_at: new Date(Date.now() + 60_000).toISOString()
+  });
+  await store.updateWebhookDelivery(offer.offer_id, given.id, webhook.id, { status: "dead", error: { message: "gave up" } });
+  const waiting = await store.backlogSnapshot();
+  // The one still being sent is due until its answer is recorded.
+  assert.deepEqual(waiting.webhook_deliveries, { due: 1, retry_scheduled: 1, dead: 1 });
+  assert.ok(waiting.webhook_delivery_lag_seconds >= 0 && waiting.webhook_delivery_lag_seconds < 60);
+
+  await store.updateWebhookDelivery(offer.offer_id, due.id, webhook.id, { status: "delivered", response_status: 200 });
+  const delivered = await store.backlogSnapshot();
+  assert.deepEqual(delivered.webhook_deliveries, { due: 0, retry_scheduled: 1, dead: 1 });
+  assert.equal(delivered.webhook_delivery_lag_seconds, 0);
+});
+
 each("deliveries are claimed oldest first, within the limit, across offers or for one", async ({ store }) => {
   const first = await registerOffer(store);
   const second = await registerOffer(store);
