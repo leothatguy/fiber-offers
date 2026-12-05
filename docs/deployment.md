@@ -821,6 +821,105 @@ To keep more, for instance the operator audit trail, forward the containers'
 logs to a log store with a Docker logging driver or a collector that reads
 JSON lines.
 
+## Metrics
+
+`GET /metrics` serves the resolver's metrics in the Prometheus text format,
+which Prometheus, VictoriaMetrics, Grafana Alloy and the OpenTelemetry
+collector scrape. It needs a key with the `read` scope, because request and
+invoice counts are the merchant's business. Make a key for the scraper alone
+([Operator Keys](#operator-keys)) and give it as a bearer token.
+
+Counters and histograms belong to the process that serves them, since it
+started. With several replicas, scrape each one, not the gateway, which would
+answer from a different replica each time. Inside the Compose network the
+service name resolves to every replica:
+
+```yaml
+scrape_configs:
+  - job_name: fiber-offers
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/fiber-offers-read-key
+    dns_sd_configs:
+      - names: [fiber-offers]
+        type: A
+        port: 8787
+```
+
+The gauges read from the store (open invoices, webhook deliveries and their
+lags) are the same on every replica; aggregate them with `max`.
+
+| Metric | Type | What it measures |
+| --- | --- | --- |
+| `fiber_offers_resolver_info{version, invoice_mode}` | gauge | Always 1; the version and invoice mode in labels |
+| `process_start_time_seconds` | gauge | When the process started |
+| `fiber_offers_http_requests_total{route, code}` | counter | Requests answered, by route pattern (as in the access log) and status code, or `aborted` |
+| `fiber_offers_http_request_duration_seconds{route}` | histogram | Time to answer, by route pattern |
+| `fiber_offers_fiber_rpc_duration_seconds{operation}` | histogram | Time the merchant's Fiber node took: `create_invoice` is the invoice latency; `sync_invoice` is the settlement pass asking about an invoice; `probe` is the health check |
+| `fiber_offers_fiber_rpc_errors_total{operation, kind}` | counter | Failed calls to the node, by `kind`: `timeout`, `transport`, `http`, `rpc`, `invalid_response`, or `other` for a failure outside the call |
+| `fiber_offers_dependency_up{dependency}` | gauge | 1 or 0 for `store`, `rate_limiter` and `invoice_source` (the node), from the last health check. A scrape waits at most two seconds for a fresh one |
+| `fiber_offers_open_invoices` | gauge | Invoices issued and still awaiting an outcome |
+| `fiber_offers_settlement_lag_seconds` | gauge | The sync lag: how long the open invoice asked about longest ago has gone without the node being asked. Stays under a few settlement intervals while the pass keeps up |
+| `fiber_offers_webhook_deliveries{state}` | gauge | The webhook backlog: deliveries `due` now, waiting for a retry (`retry_scheduled`), or given up on (`dead`) |
+| `fiber_offers_webhook_delivery_lag_seconds` | gauge | How long the delivery due longest has been due |
+| `fiber_offers_background_passes_total{worker, outcome}` | counter | Settlement and webhook passes this process ran, `ok` or `failed`. With `npm run worker`, the passes run in the worker, which serves no metrics; the lag gauges show whether it keeps up |
+| `fiber_offers_rate_limiter_errors_total` | counter | Times Redis could not be asked, so requests went on unlimited or were refused (`RESOLVER_RATE_LIMIT_FAIL_OPEN`) |
+
+No label holds a path, an ID or a client address, so the number of series
+stays fixed however many offers and payers there are. If the store cannot be
+read, its gauges are left out of that scrape rather than kept at old values,
+and the resolver logs `metrics_collect_failed`.
+
+### Alerts
+
+A starting point for Prometheus alerting rules. Adjust the thresholds to your
+own intervals and traffic:
+
+```yaml
+groups:
+  - name: fiber-offers
+    rules:
+      - alert: FiberOffersResolverDown
+        expr: up{job="fiber-offers"} == 0
+        for: 2m
+      - alert: FiberOffersNodeUnreachable
+        expr: max(fiber_offers_dependency_up{dependency="invoice_source"}) == 0
+        for: 2m
+        annotations:
+          summary: The resolver cannot reach its Fiber node, so no invoice can be issued.
+      - alert: FiberOffersStoreUnreachable
+        expr: max(fiber_offers_dependency_up{dependency="store"}) == 0
+        for: 1m
+      - alert: FiberOffersInvoiceFailures
+        expr: >
+          sum(rate(fiber_offers_fiber_rpc_errors_total{operation="create_invoice"}[10m]))
+            / sum(rate(fiber_offers_fiber_rpc_duration_seconds_count{operation="create_invoice"}[10m])) > 0.1
+        for: 10m
+      - alert: FiberOffersSlowInvoices
+        expr: >
+          histogram_quantile(0.95,
+            sum by (le) (rate(fiber_offers_fiber_rpc_duration_seconds_bucket{operation="create_invoice"}[10m]))) > 5
+        for: 10m
+      - alert: FiberOffersSettlementBehind
+        expr: max(fiber_offers_settlement_lag_seconds) > 300
+        for: 5m
+        annotations:
+          summary: Payments are not being recognised; check the settlement pass or the worker.
+      - alert: FiberOffersWebhooksBehind
+        expr: max(fiber_offers_webhook_delivery_lag_seconds) > 900
+        for: 5m
+      - alert: FiberOffersWebhooksGivenUp
+        expr: max(fiber_offers_webhook_deliveries{state="dead"}) > 0
+        annotations:
+          summary: Webhook deliveries were given up on; fix the endpoint, then deliver them again.
+      - alert: FiberOffersRateLimiterFailing
+        expr: increase(fiber_offers_rate_limiter_errors_total[5m]) > 0
+      - alert: FiberOffersServerErrors
+        expr: sum(rate(fiber_offers_http_requests_total{code=~"5.."}[5m])) > 0.05
+        for: 10m
+```
+
 ## Response Headers
 
 The resolver sets these on every response itself, so they do not depend on the
@@ -1007,6 +1106,6 @@ For a public demo:
 
 ## Production Hardening Still Needed
 
-- Centralized metrics, tracing, and alerting for API, queue, database, and Fiber RPC health.
+- Distributed tracing across the resolver, the worker and the Fiber node. Request IDs ([Logs](#logs)) and [Metrics](#metrics) cover correlation and health.
 - Managed secret rotation and encrypted backups.
 - Post-quantum TLS certificates, once public certificate authorities issue them (see [TLS and post-quantum key exchange](#tls-and-post-quantum-key-exchange)).

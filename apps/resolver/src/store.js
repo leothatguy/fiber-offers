@@ -400,6 +400,52 @@ export class InMemoryOfferStore {
     return claimed.map(({ offerId, record }) => ({ ...clone(record), offer_id: offerId }));
   }
 
+  // What waits on the background passes, for the metrics endpoint: the
+  // invoices still awaiting an outcome, and how long the one asked about
+  // longest ago has gone unasked (from its creation if it never was); the
+  // webhook deliveries due now, waiting for a retry, or given up on, and how
+  // long the one due longest has been due.
+  async backlogSnapshot() {
+    await this.load();
+    const now = Date.now();
+    let openInvoices = 0;
+    let oldestAsked = Infinity;
+    for (const records of Object.values(this.state.resolutions)) {
+      for (const record of records) {
+        if (!OPEN_RESOLUTION_STATUSES.has(record.status)) continue;
+        openInvoices += 1;
+        oldestAsked = Math.min(oldestAsked, this.#lastSynced.get(record.id) ?? Date.parse(record.created_at));
+      }
+    }
+    const deliveries = { due: 0, retry_scheduled: 0, dead: 0 };
+    let oldestDue = Infinity;
+    for (const events of Object.values(this.state.webhook_events ?? {})) {
+      for (const event of events) {
+        for (const delivery of event.deliveries) {
+          if (delivery.status === "dead") {
+            deliveries.dead += 1;
+            continue;
+          }
+          if (delivery.status !== "pending" && delivery.status !== "failed") continue;
+          // Without a time for its next attempt, a delivery is due now.
+          const scheduled = delivery.next_attempt_at ? Date.parse(delivery.next_attempt_at) : undefined;
+          if (scheduled > now) {
+            deliveries.retry_scheduled += 1;
+            continue;
+          }
+          deliveries.due += 1;
+          oldestDue = Math.min(oldestDue, scheduled ?? Date.parse(delivery.created_at));
+        }
+      }
+    }
+    return {
+      open_invoices: openInvoices,
+      settlement_lag_seconds: openInvoices === 0 ? 0 : Math.max(0, (now - oldestAsked) / 1000),
+      webhook_deliveries: deliveries,
+      webhook_delivery_lag_seconds: deliveries.due === 0 ? 0 : Math.max(0, (now - oldestDue) / 1000)
+    };
+  }
+
   // Removes reservations whose invoice was never issued. Returns how many.
   async pruneStaleReservations() {
     await this.load();
