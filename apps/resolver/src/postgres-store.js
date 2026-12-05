@@ -462,6 +462,37 @@ export class PostgresOfferStore {
     return result.rows.map(resolutionRow).sort((left, right) => left.created_at.localeCompare(right.created_at));
   }
 
+  // What waits on the background passes, for the metrics endpoint; see the
+  // same method in store.js. Reads the partial indexes of open invoices, of
+  // deliveries still to make and of dead deliveries, never the whole tables.
+  async backlogSnapshot() {
+    const [invoices, deliveries, dead] = await Promise.all([
+      this.pool.query(
+        `SELECT count(*)::int AS open_invoices,
+                COALESCE(GREATEST(0, EXTRACT(EPOCH FROM now() - min(COALESCE(last_synced_at, created_at)))), 0)::float8 AS lag
+         FROM fiber_resolutions
+         WHERE status IN ('invoice_created', 'invoice_received')`
+      ),
+      this.pool.query(
+        `SELECT count(*) FILTER (WHERE next_attempt_at IS NULL OR next_attempt_at <= now())::int AS due,
+                count(*) FILTER (WHERE next_attempt_at > now())::int AS retry_scheduled,
+                COALESCE(GREATEST(0, EXTRACT(EPOCH FROM now() - min(COALESCE(next_attempt_at, created_at))
+                  FILTER (WHERE next_attempt_at IS NULL OR next_attempt_at <= now()))), 0)::float8 AS lag
+         FROM fiber_webhook_deliveries
+         WHERE status IN ('pending', 'failed')`
+      ),
+      this.pool.query("SELECT count(*)::int AS dead FROM fiber_webhook_deliveries WHERE status = 'dead'")
+    ]);
+    const open = invoices.rows[0];
+    const waiting = deliveries.rows[0];
+    return {
+      open_invoices: open.open_invoices,
+      settlement_lag_seconds: open.lag,
+      webhook_deliveries: { due: waiting.due, retry_scheduled: waiting.retry_scheduled, dead: dead.rows[0].dead },
+      webhook_delivery_lag_seconds: waiting.lag
+    };
+  }
+
   // Removes reservations whose invoice was never issued. Returns how many.
   async pruneStaleReservations() {
     const result = await this.pool.query(
