@@ -146,6 +146,11 @@ Read this before upgrading. Each item says who it affects.
   invoice latency and failures, dependency health, open invoices with the
   settlement lag, and the webhook backlog with its lag. The deployment guide
   has a scrape configuration and alerting rules to start from.
+- **Encrypted backups.** `scripts/database-backup.sh` backs up the PostgreSQL
+  database straight into age, encrypted to a post-quantum key (ML-KEM-768 with
+  X25519), and restores a backup in one transaction. The tests and the image
+  workflow run the procedure; the deployment guide covers keys, schedules,
+  restores and monthly restore drills.
 
 ### Fixed
 
