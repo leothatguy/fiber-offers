@@ -98,12 +98,15 @@ backup() {
   trap 'rm -f "$partial"' EXIT
 
   # --no-owner and --no-privileges let the backup be restored as another
-  # role, on another server.
+  # role, on another server. pg_dump writes to a pipe in both cases: given a
+  # file it adds a tail that a restore does not read, so a copy cut short
+  # there would still restore and pass for whole. Written to a pipe, the
+  # archive ends with its data, and any cut is an error on restore.
   if [ "$encrypt" = 1 ]; then
     pg_tool pg_dump --format=custom --no-owner --no-privileges |
       "$AGE" --encrypt --recipients-file "$BACKUP_RECIPIENTS_FILE" --output "$partial"
   else
-    pg_tool pg_dump --format=custom --no-owner --no-privileges > "$partial"
+    pg_tool pg_dump --format=custom --no-owner --no-privileges | cat > "$partial"
   fi
   mv "$partial" "$dir/$name"
   echo "backup written: $dir/$name ($(wc -c < "$dir/$name") bytes)"
