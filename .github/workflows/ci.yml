@@ -32,6 +32,8 @@ on:
       # No test reads the guides, the plan or the release notes...
       - "!docs/**"
       - "!**/README.md"
+      - "!CONTRIBUTING.md"
+      - "!CHANGELOG.md"
       - "!LICENSE"
       - "!SECURITY.md"
       # ...but the tests hold the code to these.
