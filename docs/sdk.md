@@ -678,6 +678,14 @@ resolver or any `5xx`.
 `FiberRpcClient` errors also expose `kind` (`transport`, `timeout`, `http`,
 `rpc`, `invalid_response`) and `details.method`.
 
+When a resolver answered, a `FiberOffersClient` error also carries
+`request_id`: the resolver's ID for the request, from its `x-request-id`
+header. The resolver logs everything it did for the request under that ID, so
+show it to the user or keep it in your own logs, and quote it when reporting a
+failure to the resolver's operator. After a failover, each entry in
+`resolver_failures` carries the ID that resolver gave. The error's shape is
+declared as `FiberOffersRequestError`.
+
 ## Resolver-client method groups
 
 The payment path needs no credentials. Everything that reads or changes the
