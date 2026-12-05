@@ -3614,32 +3614,40 @@ function applyDefaultRuntimeConfiguration(env) {
   env.RESOLVER_WORKERS_RUN_ON_START ??= env.REDIS_URL ? "false" : "true";
 }
 
+// Run as a program, the resolver writes its own messages in the same JSON
+// lines as the rest of its log (see log.js).
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     assertProductionConfiguration(process.env);
   } catch (error) {
-    console.error(error.message);
+    logEvent(console, "error", "startup_refused", {
+      code: error.code,
+      message: error.message,
+      ...(error.problems ? { problems: error.problems } : {})
+    });
     process.exit(1);
   }
   applyDefaultRuntimeConfiguration(process.env);
   const port = Number(process.env.PORT ?? 8787);
   const server = createServer();
   server.listen(port, () => {
-    console.log(`Fiber Offers resolver running at http://localhost:${port}`);
-    console.log(`Invoice mode: ${server.invoiceAdapter.mode}`);
-    console.log(`Settlement workers: ${server.backgroundWorkers.enabled ? "enabled" : "disabled"}`);
+    const listening = server.address().port;
+    logEvent(console, "info", "resolver_started", {
+      message: `Fiber Offers resolver running at http://localhost:${listening}`,
+      port: listening,
+      invoice_mode: server.invoiceAdapter.mode,
+      settlement_workers: server.backgroundWorkers.enabled,
+      demo_mode: server.demoMode
+    });
     if (server.demoMode) {
-      console.warn(
-        [
-          "",
-          "WARNING: RESOLVER_DEMO_MODE is on.",
-          "  - The /demo routes are served (offers signed with server-generated keys, a public webhook inbox).",
-          "  - Anyone can run route checks on the payer node through /offers/:id/check.",
-          ...(server.publicOperatorAccess ? ["  - Every visitor is given operator access."] : []),
-          "  Do not use this on a resolver that takes real payments.",
-          ""
-        ].join("\n")
-      );
+      logEvent(console, "warn", "demo_mode_enabled", {
+        message: "RESOLVER_DEMO_MODE is on. Do not use this on a resolver that takes real payments.",
+        exposes: [
+          "the /demo routes: offers signed with server-generated keys, and a public webhook inbox",
+          "route checks on the payer node for anyone, through /offers/:id/check",
+          ...(server.publicOperatorAccess ? ["operator access for every visitor"] : [])
+        ]
+      });
     }
   });
 
@@ -3647,12 +3655,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // pending writes reach the store before the process exits.
   for (const signal of ["SIGTERM", "SIGINT"]) {
     process.once(signal, () => {
-      console.log(`${signal} received: finishing requests in progress, then stopping`);
+      logEvent(console, "info", "shutdown_started", {
+        signal,
+        message: "finishing requests in progress, then stopping"
+      });
       // Under Docker's default of ten seconds between SIGTERM and SIGKILL.
       server.shutdown({ timeoutMs: positiveInteger(process.env.RESOLVER_SHUTDOWN_TIMEOUT_MS, 8000) }).then(
         () => process.exit(0),
         (error) => {
-          console.error(error);
+          logError(console, error, { event: "shutdown_failed" });
           process.exit(1);
         }
       );
