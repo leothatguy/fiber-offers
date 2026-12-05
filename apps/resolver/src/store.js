@@ -427,13 +427,14 @@ export class InMemoryOfferStore {
             continue;
           }
           if (delivery.status !== "pending" && delivery.status !== "failed") continue;
-          const dueAt = Date.parse(delivery.next_attempt_at ?? delivery.created_at);
-          if (dueAt > now) {
+          // Without a time for its next attempt, a delivery is due now.
+          const scheduled = delivery.next_attempt_at ? Date.parse(delivery.next_attempt_at) : undefined;
+          if (scheduled > now) {
             deliveries.retry_scheduled += 1;
             continue;
           }
           deliveries.due += 1;
-          oldestDue = Math.min(oldestDue, dueAt);
+          oldestDue = Math.min(oldestDue, scheduled ?? Date.parse(delivery.created_at));
         }
       }
     }
