@@ -19,6 +19,7 @@ import {
 } from "../../../packages/protocol/src/index.js";
 import { createInvoiceAdapter } from "./invoice-adapter.js";
 import { classifyInvoiceFailure } from "./invoice-errors.js";
+import { formatCkb } from "./inbound-liquidity.js";
 import { logError, logEvent } from "./log.js";
 import { CONTENT_TYPE as METRICS_CONTENT_TYPE } from "./metrics.js";
 import { PostgresOfferStore } from "./postgres-store.js";
@@ -2695,7 +2696,25 @@ async function cachedDependencyHealth(context) {
   if (cached && Date.now() - cached.at < healthCacheMs) return cached.value;
   const value = await dependencyHealth(context);
   context.healthCache = { at: Date.now(), value };
+  noteInboundMinimum(context, value.invoice_source?.inbound_minimum);
   return value;
+}
+
+// Logs once when the node's CKB inbound liquidity falls under
+// FIBER_MIN_INBOUND_CKB, and once when it is back, so a log alert fires on the
+// change rather than on every health check. A check that could not see the
+// channels changes nothing.
+function noteInboundMinimum(context, check) {
+  if (!check) return;
+  const low = !check.ok;
+  const before = context.inboundLow;
+  context.inboundLow = low;
+  if (before === low || (before === undefined && !low)) return;
+  logEvent(context.logger, low ? "warn" : "info", low ? "inbound_liquidity_low" : "inbound_liquidity_restored", {
+    asset: check.asset,
+    inbound_ckb: formatCkb(check.total),
+    minimum_ckb: formatCkb(check.minimum)
+  });
 }
 
 async function invoiceSourceHealth(context) {
@@ -2705,7 +2724,11 @@ async function invoiceSourceHealth(context) {
     backend: source.mode,
     status: source.status,
     node_id: source.node?.pubkey ?? source.result_summary?.pubkey,
-    error: source.error?.code
+    error: source.error?.code,
+    // What the node can receive, per asset, and against FIBER_MIN_INBOUND_CKB.
+    // Seen by operators only, and read by the metrics.
+    inbound: source.inbound,
+    inbound_minimum: source.inbound_minimum
   };
 }
 
