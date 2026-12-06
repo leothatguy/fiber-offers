@@ -28,6 +28,7 @@
     "fiber:direct-channel-fixture": "node scripts/fiber-direct-channel-fixture.js",
     "fiber:sync-check": "node scripts/live-fiber-sync-check.js",
     "fiber:e2e-check": "node scripts/live-fiber-e2e-check.js",
+    "fiber:inbound-check": "node scripts/inbound-liquidity-check.js",
     "example:wallet": "node examples/wallet-payment-flow.mjs",
     "example:merchant": "node examples/merchant-operator.mjs",
     "example:recurrence": "node examples/recurring-payment-worker.mjs",
