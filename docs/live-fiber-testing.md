@@ -11,7 +11,10 @@ publishes, and manages a merchant node and a payer node on the CKB testnet.
 ```bash
 npm run fiber:local -- init      # download, verify, create both nodes
 npm run fiber:local -- start
-npm run fiber:local -- status    # identity, peers, channels, funding address
+npm run fiber:local -- status    # identity, peers, channels, peer address, funding address
+npm run fiber:local -- fund      # claim testnet CKB from the Nervos faucet if below 2,000 CKB
+npm run fiber:local -- channel   # connect payer to merchant, open direct CKB channel, wait ready
+npm run fiber:local -- setup     # init + start + fund + channel in one command
 npm run fiber:local -- stop
 ```
 
@@ -27,10 +30,14 @@ and their passwords are generated on this machine and stored unencrypted beside
 the nodes, so treat them as test nodes and never fund them with mainnet assets.
 
 Without funds the nodes already answer everything the resolver needs to mint
-and read invoices (`node_info`, `new_invoice`, `parse_invoice`, `get_invoice`).
-To send a real payment, the payer needs a channel to the merchant: send testnet
-CKB from the [Nervos faucet](https://faucet.nervos.org) to each node's
-`funding_address` from `status`, then open the channel (section 7).
+and read invoices (`node_info`, `new_invoice`, `parse_invoice`, `get_invoice`,
+`cancel_invoice`). Run `npm run fiber:compat-check` to verify all seven RPC
+contracts against any unfunded node; `.github/workflows/fiber-compatibility.yml`
+runs this check weekly against the latest upstream Fiber release.
+To send a real payment, the payer needs a channel to the merchant: run
+`npm run fiber:local -- fund` (or send testnet CKB from the
+[Nervos faucet](https://faucet.nervos.org) to each node's `funding_address`
+from `status`), then run `npm run fiber:local -- channel` (or follow section 7).
 
 To check another Fiber version side by side, add a node on its own ports:
 
@@ -282,6 +289,16 @@ FIBER_MERCHANT_PEER_ADDRESS=/ip4/127.0.0.1/tcp/8228/p2p/... \
 npm run fiber:direct-channel-fixture
 ```
 
+To plan or open a direct UDT channel (for example `RUSD` from the merchant's
+`udt_cfg_infos`, or a JSON CKB script) and wait until `ChannelReady`:
+
+```bash
+FIBER_FIXTURE_OPEN_DIRECT_CHANNEL=true \
+FIBER_DIRECT_CHANNEL_UDT=RUSD \
+FIBER_DIRECT_CHANNEL_WAIT_READY=true \
+npm run fiber:direct-channel-fixture
+```
+
 The equivalent Fiber CLI path is:
 
 ```bash
@@ -317,14 +334,17 @@ npm run fiber:e2e-check
 | Case | What it proves |
 | --- | --- |
 | `reusable-ckb` | One offer is paid twice; the invoices and payment hashes differ; the payer's `get_payment` says `Success`, the merchant's `get_invoice` says `Paid`, and the resolver records `invoice_paid` |
-| `token-invoice` | A token invoice is minted with the token's type script and the payer node verifies its hash against the offer |
+| `token-invoice` | A token invoice is minted with the token's type script, verified by the payer node against the offer, and settled when the payer holds a ready outbound UDT channel |
 | `single-use` | An unpaid invoice holds the offer, a lapsed one releases it, and payment uses it up |
 | `recurring-two-subscribers` | Two subscriptions each pay their own cycles and reach their own cap; a forged cycle request is refused |
 | `invoice-expiry` | An unpaid invoice becomes `Expired` on the node and `invoice_expired` in the resolver; the SDK refuses to pay it |
 | `revocation` | A signed revocation turns invoice requests into `410 OFFER_REVOKED` |
+| `post-quantum` | A hybrid Ed25519 + ML-DSA-65 offer is paid with both keys checked, and revoked only with both signatures |
 | `tamper-rejection` | A resolver that substitutes another order's genuine invoice, or another offer, is caught by the SDK and nothing is paid |
 | `idempotent-retry` | A payment that fails in transit is retried on the same invoice |
+| `payment-failed` | A payment sent to a merchant-cancelled invoice confirms as `Failed` (`InvoiceCancelled`) on the payer node, syncs to `invoice_cancelled`, and releases the single-use offer for a fresh payment |
 | `two-replicas-single-use` | Two resolver replicas sharing PostgreSQL issue exactly one invoice under four concurrent requests |
+| `fallback-resolver` | With the offer's first resolver down, the payment succeeds through its signed fallback resolver |
 | `fiber-address` | `user@host` resolves to the registered, verified offer |
 | `webhook-delivery` | `invoice.created` and `invoice.paid` reach a merchant endpoint with valid HMAC signatures |
 | `access-control` | A payer without the resolver's API key reads its own resolution and receipt, and is refused on every merchant route |
@@ -361,9 +381,8 @@ A full run makes nine payments of `FIBER_E2E_AMOUNT` and takes about a minute.
 ### What the live run does not cover yet
 
 - **Settling a token payment.** A token invoice is minted and the payer node
-  verifies it, but no token moves: the payer node has no token channel.
-- **A payment that ends `Failed` on the node.** This setup has no way to force
-  one. The retry case covers a failure in transit, not a failed payment.
+  verifies it (and settles it automatically when a ready outbound UDT channel
+  exists), but the local payer node currently has no funded RUSD channel.
 - **A node whose RPC requires a token.** Access with a Biscuit token was
   checked once by hand ([Fiber RPC Access](deployment.md#fiber-rpc-access)); it
   is not a case of the repeatable run.
@@ -376,8 +395,10 @@ A full run makes nine payments of `FIBER_E2E_AMOUNT` and takes about a minute.
   `CkbaNode-1` (`bottle.fiber.channel`) to the hosted merchant are recorded
   separately in
   [`docs/evidence/outside-wallet-hosted-run.json`](evidence/outside-wallet-hosted-run.json).
-- **Continuous integration.** The run needs funded nodes, so it is a command
-  run by hand, with its transcript committed.
+- **Funded payments in continuous integration.** Paying real invoices needs
+  funded nodes, so `npm run fiber:e2e-check` stays a local command with its
+  transcript committed. Unfunded RPC contract checks run weekly against the
+  latest upstream Fiber release in `.github/workflows/fiber-compatibility.yml`.
 
 The command prints channel, peer, direct-channel, common-counterparty, and `failure` diagnostics if the route or payment fails. `ROUTE_OUTBOUND_LIQUIDITY_UNUSABLE` usually means Fiber could not find an online route from the payer to the merchant invoice, even if the payer has non-zero local channel balances. Check `route_context.payer_offline_channel_counterparties`, `route_context.offline_common_counterparties`, pending TLCs, and whether there is a direct ready channel.
 
