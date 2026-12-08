@@ -2447,6 +2447,108 @@ test("plans direct-channel fixture missing required inputs", () => {
   assert.equal(plan.missing.includes("funding_amount"), true);
 });
 
+test("plans a UDT direct-channel fixture even when a CKB channel is ready", () => {
+  const rusdScript = {
+    code_hash: "0x1142755a044bf2ee358cba9f2da187ce928c91cd4dc8692ded0337efa677d21a",
+    hash_type: "type",
+    args: "0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b"
+  };
+  const topology = analyzeFiberTopology({
+    merchantRpcUrl: "http://merchant.test",
+    payerRpcUrl: "http://payer.test",
+    merchant: {
+      ...inspectedNode({
+        pubkey: "03merchant",
+        peers: ["02payer"],
+        channels: {
+          enabled: 1,
+          usable_inbound: 1,
+          counterparties: [{ pubkey: "02payer", connected: true, channels: 1, remote_balance_total: "100" }]
+        }
+      }),
+      node: {
+        pubkey: "03merchant",
+        peers_count: "1",
+        channel_count: "1",
+        udt_cfg_infos: [{ name: "RUSD", script: rusdScript, auto_accept_amount: "0x3b9aca00" }]
+      }
+    },
+    payer: inspectedNode({
+      pubkey: "02payer",
+      peers: ["03merchant"],
+      channels: {
+        enabled: 1,
+        usable_outbound: 1,
+        counterparties: [{ pubkey: "03merchant", connected: true, channels: 1, local_balance_total: "100" }]
+      }
+    })
+  });
+
+  const plan = planDirectChannelFixture(topology, { fundingUdtTypeScript: rusdScript });
+
+  assert.equal(plan.status, "ready_to_execute");
+  assert.equal(plan.open_needed, true);
+  assert.equal(plan.connect_needed, false);
+  assert.equal(plan.funding_amount, "1000000000");
+  assert.equal(plan.funding_amount_hex, "0x3b9aca00");
+  assert.deepEqual(plan.funding_udt_type_script, rusdScript);
+  assert.equal(plan.funding_udt_type_script_hash, ckbScriptHash(rusdScript));
+  assert.deepEqual(plan.steps.map((step) => step.rpc_method), ["open_channel"]);
+  assert.deepEqual(plan.steps[0].rpc_params.funding_udt_type_script, rusdScript);
+  assert.match(plan.steps[0].command, /--funding-udt-type-script/);
+});
+
+test("recognizes a ready UDT direct channel from summarized channels", () => {
+  const rusdScript = {
+    code_hash: "0x1142755a044bf2ee358cba9f2da187ce928c91cd4dc8692ded0337efa677d21a",
+    hash_type: "type",
+    args: "0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b"
+  };
+  const payerChannels = summarizeFiberChannels(
+    {
+      channels: [
+        {
+          pubkey: "03merchant",
+          state: { state_name: "ChannelReady" },
+          enabled: true,
+          is_public: false,
+          funding_udt_type_script: rusdScript,
+          local_balance: "0x3b9aca00",
+          remote_balance: "0x0"
+        }
+      ]
+    },
+    ["03merchant"]
+  );
+  const topology = analyzeFiberTopology({
+    merchantRpcUrl: "http://merchant.test",
+    payerRpcUrl: "http://payer.test",
+    merchant: inspectedNode({
+      pubkey: "03merchant",
+      peers: ["02payer"],
+      channels: {
+        enabled: 1,
+        udt: 1,
+        usable_inbound: 1,
+        counterparties: [{ pubkey: "02payer", connected: true, channels: 1, remote_balance_total: "1000000000" }]
+      }
+    }),
+    payer: {
+      node: { pubkey: "02payer", peers_count: "1", channel_count: "1" },
+      peers: { count: 1, pubkeys: ["03merchant"], peers: [{ pubkey: "03merchant" }] },
+      channels: payerChannels,
+      pending_channels: { total: 0, opening: 0, failed: 0, counterparties: [] }
+    }
+  });
+
+  const plan = planDirectChannelFixture(topology, { fundingUdtTypeScript: rusdScript, fundingAmount: "1000000000" });
+
+  assert.equal(plan.status, "already_ready");
+  assert.equal(plan.open_needed, false);
+  assert.deepEqual(plan.steps, []);
+  assert.throws(() => planDirectChannelFixture(topology, { fundingUdtTypeScript: { code_hash: "not-hex" } }));
+});
+
 function inspectedNode({ pubkey, peers = [], channels = {}, pending_channels = {} }) {
   return {
     node: {
