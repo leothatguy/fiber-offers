@@ -35,6 +35,7 @@ import { createServer, InMemoryOfferStore, PostgresOfferStore } from "../apps/re
 import { FiberRpcInvoiceAdapter } from "../apps/resolver/src/invoice-adapter.js";
 import {
   canonicalStringify,
+  ckbScriptHash,
   createOfferRevocation,
   createSignedOffer,
   generateOfferKeyPair,
@@ -112,7 +113,7 @@ try {
     };
   });
 
-  await runCase("token-invoice", "A token invoice is minted with the token's script and verified", async () => {
+  await runCase("token-invoice", "A token invoice is minted with the token's script, verified, and settled when funded", async () => {
     const diagnostics = await merchant.diagnostics();
     const token = diagnostics.invoice_source?.assets?.udt?.[0];
     if (!token) return skip("the merchant node whitelists no token with an exact type script");
@@ -124,13 +125,40 @@ try {
       prepared.invoice_verification.invoice.type_script_hash === token.type_script_hash,
       "the invoice's script hashes to the offer's type_script_hash"
     );
-    const hasTokenChannel = (payerChannels.channels ?? []).some((channel) => channel.funding_udt_type_script);
+    const matchingChannel = (payerChannels.channels ?? []).find((channel) => {
+      if (!channel.funding_udt_type_script || channel.state?.state_name !== "ChannelReady" || channel.enabled === false) {
+        return false;
+      }
+      try {
+        return (
+          ckbScriptHash(channel.funding_udt_type_script) === token.type_script_hash &&
+          BigInt(channel.local_balance ?? "0x0") >= BigInt(amount)
+        );
+      } catch {
+        return false;
+      }
+    });
+    if (!matchingChannel || !execute) {
+      return {
+        offer_id: created.offer.offer_id,
+        token,
+        invoice: prepared.invoice.invoice,
+        verification: prepared.invoice_verification.checks.map((check) => `${check.id}:${check.status}`),
+        payment: !execute ? "skipped: dry-run mode" : "skipped: the payer has no ready token channel with outbound balance"
+      };
+    }
+
+    const settled = await flow.executePrepared(prepared, { execute: true, confirm: true, ...routeOptions });
+    expect(settled.status === "payment_succeeded", "the token payment settled", settled.failure ?? settled.status);
+    const synced = await merchant.syncResolution(created.offer.offer_id, prepared.invoice.resolution_id);
+    expect(synced.resolution?.status === "invoice_paid", "the resolver recorded token invoice_paid", synced.resolution?.status);
     return {
       offer_id: created.offer.offer_id,
       token,
       invoice: prepared.invoice.invoice,
       verification: prepared.invoice_verification.checks.map((check) => `${check.id}:${check.status}`),
-      payment: hasTokenChannel ? "not attempted by this check" : "skipped: the payer has no token channel"
+      payment: await settlementRecord(settled),
+      resolver_status: synced.resolution.status
     };
   });
 
