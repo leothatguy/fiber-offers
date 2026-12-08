@@ -1,0 +1,123 @@
+# Weekly RPC compatibility check against the newest upstream Fiber release.
+#
+# Runs an unfunded loopback fnn node on testnet with an ephemeral key and checks
+# every RPC contract Fiber Offers relies on (node_info, list_peers, list_channels,
+# new_invoice for CKB and whitelisted UDT, parse_invoice, get_invoice, expiry,
+# cancel_invoice, wrong-currency rejection, and unknown get_payment error).
+# No funds or private node keys are ever placed on GitHub runners (F-046).
+name: Fiber RPC compatibility
+
+on:
+  schedule:
+    # Mondays at 06:17 UTC.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      fiber_version:
+        description: "Fiber release tag (leave empty for latest stable release)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fiber-compat-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  compat:
+    name: Upstream Fiber RPC compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - run: npm ci
+
+      - name: Resolve and download Fiber release
+        env:
+          REQUESTED_VERSION: ${{ github.event.inputs.fiber_version }}
+        run: |
+          if [ -n "$REQUESTED_VERSION" ]; then
+            release_url="https://api.github.com/repos/nervosnetwork/fiber/releases/tags/${REQUESTED_VERSION}"
+          else
+            release_url="https://api.github.com/repos/nervosnetwork/fiber/releases/latest"
+          fi
+          curl --fail --silent --show-error --location \
+            -H "Accept: application/vnd.github+json" \
+            "$release_url" -o "$RUNNER_TEMP/release.json"
+
+          node -e '
+            const fs = require("node:fs");
+            const release = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/release.json", "utf8"));
+            const asset = (release.assets || []).find((a) => /fnn_.*-x86_64-linux-portable\.tar\.gz$/.test(a.name));
+            if (!asset) throw new Error("No x86_64-linux-portable archive found in release " + release.tag_name);
+            const digest = typeof asset.digest === "string" && asset.digest.startsWith("sha256:")
+              ? asset.digest.slice("sha256:".length)
+              : "";
+            fs.appendFileSync(process.env.GITHUB_ENV,
+              `FIBER_TAG=${release.tag_name}\nFIBER_ASSET_URL=${asset.browser_download_url}\nFIBER_ASSET_NAME=${asset.name}\nFIBER_ASSET_SHA256=${digest}\n`
+            );
+          '
+
+          mkdir -p "$RUNNER_TEMP/fiber"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$RUNNER_TEMP/fiber/$FIBER_ASSET_NAME" "$FIBER_ASSET_URL"
+          if [ -n "$FIBER_ASSET_SHA256" ]; then
+            echo "$FIBER_ASSET_SHA256  $RUNNER_TEMP/fiber/$FIBER_ASSET_NAME" | sha256sum --check --strict
+          fi
+          tar --extract --gzip --file "$RUNNER_TEMP/fiber/$FIBER_ASSET_NAME" --directory "$RUNNER_TEMP/fiber"
+          "$RUNNER_TEMP/fiber/fnn" --version
+
+      - name: Start unfunded loopback Fiber node
+        run: |
+          mkdir -p "$RUNNER_TEMP/node/ckb"
+          sed \
+            -e 's|listening_addr: "/ip4/0\.0\.0\.0/tcp/[0-9]*"|listening_addr: "/ip4/127.0.0.1/tcp/8228"|' \
+            -e 's|listening_addr: "127\.0\.0\.1:[0-9]*"|listening_addr: "127.0.0.1:8227"|' \
+            -e 's|announce_listening_addr: true|announce_listening_addr: false|' \
+            "$RUNNER_TEMP/fiber/config/testnet/config.yml" > "$RUNNER_TEMP/node/config.yml"
+          openssl rand -hex 32 > "$RUNNER_TEMP/node/ckb/key"
+          chmod 600 "$RUNNER_TEMP/node/ckb/key"
+          password="$(openssl rand -base64 24)"
+          nohup env FIBER_SECRET_KEY_PASSWORD="$password" RUST_LOG=info \
+            "$RUNNER_TEMP/fiber/fnn" -c "$RUNNER_TEMP/node/config.yml" -d "$RUNNER_TEMP/node" \
+            > "$RUNNER_TEMP/node/fnn.log" 2>&1 &
+          echo "FNN_PID=$!" >> "$GITHUB_ENV"
+
+          for _ in $(seq 1 60); do
+            if curl --silent --fail -X POST http://127.0.0.1:8227 \
+              -H "content-type: application/json" \
+              -d '{"jsonrpc":"2.0","id":1,"method":"node_info","params":[]}' | grep -q '"pubkey"'; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "fnn did not answer node_info in time:"
+          tail -n 50 "$RUNNER_TEMP/node/fnn.log" || true
+          exit 1
+
+      - name: Run RPC compatibility check
+        env:
+          FIBER_RPC_URL: http://127.0.0.1:8227
+        run: npm run fiber:compat-check
+
+      - name: Stop Fiber node
+        if: always()
+        run: |
+          if [ -n "${FNN_PID:-}" ]; then
+            kill "$FNN_PID" 2>/dev/null || true
+          fi
