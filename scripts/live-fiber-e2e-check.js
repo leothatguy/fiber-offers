@@ -321,6 +321,41 @@ try {
     return { offer_id: created.offer.offer_id, payment: await settlementRecord(retried) };
   });
 
+  await runCase("payment-failed", "A payment rejected by the merchant node confirms as Failed and releases the offer", async () => {
+    if (!execute) return skip("needs a real send to confirm node-side failure");
+    const created = await newOffer({ description: "E2E failed payment offer", single_use: true });
+    const prepared = await flow.preparePayment(created.offer, { amount, asset: ckb });
+    expect(prepared.status === "ready_to_send", "the invoice is prepared and verified", prepared.failure ?? prepared.status);
+
+    // Cancel the invoice on the merchant node before sending so the payer's
+    // send_payment is accepted (Created) and then settles as Failed on the node.
+    const cancelled = await merchantRpc.call("cancel_invoice", [{ payment_hash: prepared.invoice.payment_hash }]);
+    expect(cancelled?.status === "Cancelled", "the merchant node cancelled the invoice", cancelled?.status);
+
+    const failed = await flow.executePrepared(prepared, { execute: true, confirm: true, ...routeOptions });
+    expect(failed.status === "payment_failed", "the SDK confirmed payment_failed", failed.status);
+    const payerPayment = await payer.getPayment(prepared.invoice.payment_hash);
+    expect(payerPayment?.status === "Failed", "the payer node recorded Failed", payerPayment);
+
+    const synced = await merchant.syncResolution(created.offer.offer_id, prepared.invoice.resolution_id);
+    expect(synced.resolution?.status === "invoice_cancelled", "the resolver recorded invoice_cancelled", synced.resolution?.status);
+
+    // Because the first attempt failed without paying, the single-use offer is released.
+    const recovered = await pay(created.offer, { amount, asset: ckb });
+    expect(recovered.status === "payment_succeeded", "a fresh invoice on the released single-use offer pays", recovered.failure ?? recovered.status);
+    return {
+      offer_id: created.offer.offer_id,
+      failed_payment: {
+        resolution_id: prepared.invoice.resolution_id,
+        payment_hash: prepared.invoice.payment_hash,
+        payer_status: payerPayment.status,
+        failed_error: payerPayment.failed_error,
+        resolver_status: synced.resolution.status
+      },
+      recovered_payment: await settlementRecord(recovered)
+    };
+  });
+
   await runCase("two-replicas-single-use", "Two resolver replicas issue one invoice for a single-use offer", async () => {
     if (!databaseUrl) return skip("needs DATABASE_URL: two replicas share state through PostgreSQL");
     const replicaB = await startResolver();
