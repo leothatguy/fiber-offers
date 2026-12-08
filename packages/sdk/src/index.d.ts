@@ -41,6 +41,7 @@ export type {
 } from "@fiber-offers/protocol";
 
 import type {
+  CkbScript,
   FiberAsset,
   FiberOfferInput,
   FiberOfferNetwork,
@@ -993,6 +994,8 @@ export interface FiberTopologyDiagnostics {
 export interface DirectChannelFixtureOptions {
   fundingAmount?: IntegerLike;
   funding_amount?: IntegerLike;
+  fundingUdtTypeScript?: CkbScript;
+  funding_udt_type_script?: CkbScript;
   channelFundingAmount?: IntegerLike;
   channel_funding_amount?: IntegerLike;
   acceptFundingAmount?: IntegerLike;
@@ -1045,6 +1048,8 @@ export interface DirectChannelFixturePlan {
   merchant_peer_address?: string;
   funding_amount?: string;
   funding_amount_hex?: string;
+  funding_udt_type_script?: CkbScript;
+  funding_udt_type_script_hash?: string;
   accept_temporary_channel_id?: string;
   accept_funding_amount?: string;
   accept_funding_amount_hex?: string;

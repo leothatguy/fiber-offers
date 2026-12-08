@@ -1,3 +1,4 @@
+import { ckbScriptHash, normalizeCkbScript } from "@fiber-offers/protocol";
 import { FiberNodeDiagnosticsClient } from "./fiber-diagnostics.js";
 import { FiberPaymentClient, toFiberDecimalQuantity, toFiberHexQuantity } from "./fiber-payment.js";
 
@@ -147,6 +148,7 @@ function normalizeRole(role, inspected = {}, rpcUrl) {
     open_channel_auto_accept_min_ckb_funding_amount: node.open_channel_auto_accept_min_ckb_funding_amount,
     auto_accept_channel_ckb_funding_amount: node.auto_accept_channel_ckb_funding_amount,
     addresses: node.addresses,
+    ...(Array.isArray(node.udt_cfg_infos) ? { udt_cfg_infos: node.udt_cfg_infos } : {}),
     peers: peerPubkeys,
     peer_details: Array.isArray(peers) ? inspected.peer_details ?? [] : peers.peers ?? inspected.peer_details ?? [],
     channels: normalizeChannels(channels),
@@ -155,7 +157,11 @@ function normalizeRole(role, inspected = {}, rpcUrl) {
 }
 
 export function planDirectChannelFixture(topology, options = {}) {
-  const fundingAmount = fixtureFundingAmount(topology, options);
+  const rawUdtScript = options.fundingUdtTypeScript ?? options.funding_udt_type_script;
+  const fundingUdtTypeScript =
+    rawUdtScript !== undefined && rawUdtScript !== null ? normalizeCkbScript(rawUdtScript) : undefined;
+  const fundingUdtTypeScriptHash = fundingUdtTypeScript ? ckbScriptHash(fundingUdtTypeScript) : undefined;
+  const fundingAmount = fixtureFundingAmount(topology, options, fundingUdtTypeScriptHash);
   const publicChannel = Boolean(options.publicChannel ?? options.public_channel ?? false);
   const oneWay = Boolean(options.oneWay ?? options.one_way ?? false);
   const merchantPeerAddress =
@@ -166,7 +172,9 @@ export function planDirectChannelFixture(topology, options = {}) {
   const payerRpcUrl = options.payerRpcUrl ?? options.payer_rpc_url ?? topology?.payer?.rpc_url;
   const merchantRpcUrl = options.merchantRpcUrl ?? options.merchant_rpc_url ?? topology?.merchant?.rpc_url;
   const merchantPubkey = options.merchantPubkey ?? options.merchant_pubkey ?? topology?.merchant?.pubkey;
-  const alreadyReady = Boolean(topology?.direct_channel?.usable_for_payer_to_merchant);
+  const alreadyReady = fundingUdtTypeScriptHash
+    ? hasReadyDirectUdtChannel(topology, fundingUdtTypeScriptHash)
+    : Boolean(topology?.direct_channel?.usable_for_payer_to_merchant);
   const alreadyOpening = Boolean(topology?.direct_channel?.opening);
   const stalledOpening = Boolean(topology?.direct_channel?.partial_opening);
   const acceptCandidate = directChannelAcceptCandidate(topology?.direct_channel);
@@ -191,6 +199,7 @@ export function planDirectChannelFixture(topology, options = {}) {
     ? cleanUndefined({
         pubkey: merchantPubkey,
         funding_amount: fundingAmountHex,
+        funding_udt_type_script: fundingUdtTypeScript,
         public: publicChannel,
         one_way: oneWay
       })
@@ -229,6 +238,7 @@ export function planDirectChannelFixture(topology, options = {}) {
         payerRpcUrl,
         merchantPubkey,
         fundingAmount: fundingAmountDecimal,
+        fundingUdtTypeScript,
         publicChannel,
         oneWay
       })
@@ -279,6 +289,12 @@ export function planDirectChannelFixture(topology, options = {}) {
     merchant_peer_address: merchantPeerAddress,
     funding_amount: fundingAmountDecimal,
     funding_amount_hex: fundingAmountHex,
+    ...(fundingUdtTypeScript
+      ? {
+          funding_udt_type_script: fundingUdtTypeScript,
+          funding_udt_type_script_hash: fundingUdtTypeScriptHash
+        }
+      : {}),
     accept_temporary_channel_id: acceptCandidate?.channelId,
     accept_funding_amount: acceptFundingAmountDecimal,
     accept_funding_amount_hex: acceptFundingAmountHex,
@@ -588,7 +604,7 @@ function deterministicFixtureRecommendation({ merchant, payer, direct }) {
   };
 }
 
-function fixtureFundingAmount(topology, options) {
+function fixtureFundingAmount(topology, options, udtTypeScriptHash) {
   const configured =
     options.fundingAmount ??
     options.funding_amount ??
@@ -596,10 +612,30 @@ function fixtureFundingAmount(topology, options) {
     options.channel_funding_amount;
   if (configured !== undefined && configured !== null && String(configured).length > 0) return configured;
 
+  if (udtTypeScriptHash) {
+    const matched = (topology?.merchant?.udt_cfg_infos ?? []).find((info) => {
+      try {
+        return info?.script && ckbScriptHash(info.script) === udtTypeScriptHash;
+      } catch {
+        return false;
+      }
+    });
+    if (matched?.auto_accept_amount) return matched.auto_accept_amount;
+    return undefined;
+  }
+
   return (
     topology?.merchant?.open_channel_auto_accept_min_ckb_funding_amount ??
     topology?.merchant?.auto_accept_channel_ckb_funding_amount
   );
+}
+
+function hasReadyDirectUdtChannel(topology, udtTypeScriptHash) {
+  const merchantPubkey = topology?.merchant?.pubkey;
+  if (!merchantPubkey || !topology?.direct_channel?.payer_connected_to_merchant) return false;
+  const payerView = counterpartyByPubkey(topology?.payer?.channels, merchantPubkey);
+  const entry = (payerView?.udt_channels ?? []).find((item) => item.type_script_hash === udtTypeScriptHash);
+  return Boolean(entry && balanceValue(entry.local_balance_total_hex ?? entry.local_balance_total) > 0n);
 }
 
 function fixtureAcceptFundingAmount(topology, options) {
@@ -646,7 +682,7 @@ function connectPeerCommand(payerRpcUrl, merchantPeerAddress) {
   return `fnn-cli -u ${shellQuote(payerRpcUrl)} peer connect_peer --address ${shellQuote(merchantPeerAddress)}`;
 }
 
-function openChannelCommand({ payerRpcUrl, merchantPubkey, fundingAmount, publicChannel, oneWay }) {
+function openChannelCommand({ payerRpcUrl, merchantPubkey, fundingAmount, fundingUdtTypeScript, publicChannel, oneWay }) {
   if (!payerRpcUrl || !merchantPubkey || !fundingAmount) return undefined;
   const flags = [
     "fnn-cli",
@@ -661,6 +697,7 @@ function openChannelCommand({ payerRpcUrl, merchantPubkey, fundingAmount, public
     "--public",
     String(publicChannel)
   ];
+  if (fundingUdtTypeScript) flags.push("--funding-udt-type-script", shellQuote(JSON.stringify(fundingUdtTypeScript)));
   if (oneWay) flags.push("--one-way", "true");
   return flags.join(" ");
 }
