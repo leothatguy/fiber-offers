@@ -367,9 +367,15 @@ A full run makes nine payments of `FIBER_E2E_AMOUNT` and takes about a minute.
 - **A node whose RPC requires a token.** Access with a Biscuit token was
   checked once by hand ([Fiber RPC Access](deployment.md#fiber-rpc-access)); it
   is not a case of the repeatable run.
-- **A payer the project does not operate.** Both nodes run on one machine with
-  a direct channel between them, so multi-hop routing through the public
-  network is not exercised.
+- **A payer the project does not operate (in the repeatable local run).** Both
+  local nodes run on one machine with a direct channel between them, so
+  `npm run fiber:e2e-check` does not exercise multi-hop routing through the
+  public network. Two live multi-hop testnet payments from an independent
+  zero-install browser WASM wallet (`@fiber-pay/react` on
+  `fiber-pay-wasm-dual-node.vercel.app`, Fiber `0.10.1`) routed through
+  `CkbaNode-1` (`bottle.fiber.channel`) to the hosted merchant are recorded
+  separately in
+  [`docs/evidence/outside-wallet-hosted-run.json`](evidence/outside-wallet-hosted-run.json).
 - **Continuous integration.** The run needs funded nodes, so it is a command
   run by hand, with its transcript committed.
 

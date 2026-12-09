@@ -1,0 +1,107 @@
+{
+  "generated_at": "2026-12-08T16:06:00.000Z",
+  "purpose": "F6 outside-wallet live testnet payment against the hosted merchant",
+  "resolver_url": "https://fiber-offers.leothatguy.me",
+  "network": "testnet",
+  "chain_hash": "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606",
+  "offer": {
+    "offer_id": "0x94c989035f46a946c1f08cece4ebb6948db68755922586ad6e49b5460da4f1f4",
+    "description": "Deployment check",
+    "single_use": false,
+    "verified_ed25519_and_mldsa65": true
+  },
+  "merchant": {
+    "pubkey": "0337a6b49f0e51d49c41c378f2465dfe53c44045f666666a78724dffe429c201da",
+    "version": "0.10.1",
+    "local_balance_before_shannons": "40000000000",
+    "local_balance_after_shannons": "40000002000",
+    "remote_balance_before_shannons": "105000000000",
+    "remote_balance_after_shannons": "104999998000"
+  },
+  "outside_wallet": {
+    "application": "@fiber-pay/react FiberNodeButton Live Preview (RetricSu/fiber-pay)",
+    "url": "https://fiber-pay-wasm-dual-node.vercel.app/",
+    "runtime": "@nervosnetwork/fiber-js browser WASM",
+    "version": "0.10.1",
+    "commit_hash": "d9b6bbd 2026-11-14",
+    "pubkey": "029a9ced5f0af5846b2d16b0f587e3fe02ba52a73d535282eed1ad21f70d16bef8",
+    "ckb_testnet_address": "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqdmfd0llxzdzj9lducwmgnknw3c7cf94zqhf5x9l",
+    "faucet_funding_tx_hash": "0x535d0caf6786dc15029b5262deeeb5d6b6af00c7a45a5ca1105b5ce1af4a491f",
+    "faucet_funding_ckb": "10000.0",
+    "routing_hub": {
+      "name": "CkbaNode-1",
+      "pubkey": "02b6d4e3ab86a2ca2fad6fae0ecb2e1e559e0b911939872a90abdda6d20302be71",
+      "multiaddr": "/dns4/bottle.fiber.channel/tcp/443/wss/p2p/QmXen3eUHhywmutEzydCsW4hXBoeVmdET2FJvMX69XJ1Eo",
+      "channel_id": "0xcb5526129aaf54bc5d0fd72bc1a22e9bce156d1779baf43abdfde83b1492be9e",
+      "funding_tx_hash": "0x7b21530492c60b1e53ca7e6dbe03f52a013d8d1ff59eb122e034370dd1195e01",
+      "channel_outpoint": "0x7b21530492c60b1e53ca7e6dbe03f52a013d8d1ff59eb122e034370dd1195e0100000000"
+    }
+  },
+  "payments": [
+    {
+      "resolution_id": "res_c53b7ebb-9a8b-4a15-a219-3c1a06af1f92",
+      "idempotency_key": "wasm-outside-wallet-test-2",
+      "amount_shannons": "1000",
+      "invoice": "fibt10001pxh9n9522ctczxzat8lhtmweeeaxlmhaaj9f7feqsadhgmf7d7r4g58g2l0rjxtrduvvzjz2hkj3mgd3jsrqyp2fnwxx55c7h364etxrt9p67v37crs6fr56awatqmekx2e9k6gj0ed2x860p04axcks3h00x76ra427yeutwmtg37zh9fvc8sfvjyky8w4l2dafntp4x3saefsl8ecvczjzsn8mefth2y0c92uqecdfw64q2ukp3psxwgqlfer6vv8l84vfjrtrlaqmkvgnt9xgu7uqsgx0rkey6ct644x6tz7zltfeyzvf07jmn5nv84mmhvlsn7r0eayw0yyvhafztlaf6uw905ldrkvdsyah448fa5nth93j8n39jz4fzyk72us6fx50z07r5r98sftuhsqfvvzv8p6hmfljccwrt7sn5t3c5m34at76q438cl8zvz9eph5vhysa65lvnm0mgr93trq8kzfnk9c95z49ltfxh0mhmef7ktagpprrvgqhsn7nz",
+      "payment_hash": "0x01ff5fc8ed2e51271869cf0254e34b11b6d70d4ea8b362c363f95d720c4105c9",
+      "payment_preimage": "0x1f4c89075ae45c3264823fa48601e284f709882e3295558b3c2eb6df34119e89",
+      "preimage_matches_ckb_blake2b256": true,
+      "dry_run": {
+        "status": "Created",
+        "fee": "0x1"
+      },
+      "payer_get_payment": {
+        "status": "Success",
+        "fee": "0x1",
+        "created_at": "0x1a25665ce09",
+        "last_updated_at": "0x1a25665d6bf"
+      },
+      "resolver_status": "invoice_paid",
+      "settled_at": "2026-12-08T16:04:05.218Z",
+      "receipt_url": "https://fiber-offers.leothatguy.me/offers/0x94c989035f46a946c1f08cece4ebb6948db68755922586ad6e49b5460da4f1f4/resolutions/res_c53b7ebb-9a8b-4a15-a219-3c1a06af1f92/receipt.json"
+    },
+    {
+      "resolution_id": "res_d44de446-588c-46e4-95d8-d35d4cd944b7",
+      "idempotency_key": "wasm-outside-wallet-test-3",
+      "amount_shannons": "1000",
+      "invoice": "fibt10001pxh9n9522ctczxzat8lhtuy6z6xez8vdcc3g8f7ngph36jajlqk75ku702axz2twec0lg7jhs3efxgggfcnqj62mfkyztgqll9qpzvw329gwmw7qjcl2t3gmqqwvqrhlz6yqwme9vwv5h7n78t0phm9nvg3c4a8s6ckehszvzl8w8hmvkfvd09qnwdf70p88d2n24pxu52j5h426gfzjlgr9m5czh8xqa58kjl0m37s75r7fyu7t30yxtm64fhl87wt89sjd92m4ddeyh46vzle5l46t77fvp7gdxrmdfkejn6tqlkv7vnaaqngxuckfcw3kdeaj82mzue3q0ww6kmq7f4p32yjap3shqqxpyavggp626z2ezexdd5afv5zf6lgjtfsuf3qe94tp5e9kl56qp7pxx8zpuqw9mvdfpmr4kxf5v6ddl4q2e6sdhz7cvugst8xreqcyevmghdyvzxeszapgsla5rum5g2g2aymat9wm0rzd6rf8ul25spspsauq4g",
+      "payment_hash": "0x7b9cf1523ee561dc0ae6a36f0e1d88fc878516bf740df2d7464ba39158d445a5",
+      "payment_preimage": "0x23d17db2bb304fc0db04fc5324988ab20b125871326e10e1f6bb4bedbbe4b827",
+      "preimage_matches_ckb_blake2b256": true,
+      "dry_run": {
+        "status": "Created",
+        "fee": "0x1"
+      },
+      "payer_get_payment": {
+        "status": "Success",
+        "fee": "0x1",
+        "created_at": "0x1a25667366c",
+        "last_updated_at": "0x1a256673ee1"
+      },
+      "resolver_status": "invoice_paid",
+      "settled_at": "2026-12-08T16:05:38.303Z",
+      "receipt_url": "https://fiber-offers.leothatguy.me/offers/0x94c989035f46a946c1f08cece4ebb6948db68755922586ad6e49b5460da4f1f4/resolutions/res_d44de446-588c-46e4-95d8-d35d4cd944b7/receipt.json"
+    }
+  ],
+  "testnet_topology_observation": {
+    "graph_snapshot_nodes": 80,
+    "graph_snapshot_channels": 776,
+    "merchant_connected_component_nodes": 191,
+    "disconnected_default_wss_bootnodes": [
+      {
+        "name": "fiber-testnet-bootnode-hk",
+        "pubkey": "0313dcf9cf18711b1b473a78ea56222dc44dcbfdf559d24dd937a0657d3bcb108f",
+        "multiaddr": "/dns4/onyxia.fiber.channel/tcp/443/wss/p2p/QmdyQWjPtbK4NWWsvy8s69NGJaQULwgeQDT5ZpNDrTNaeV",
+        "channel_degree": 2,
+        "path_to_merchant": false
+      },
+      {
+        "name": "fiber-testnet-bootnode-sgp",
+        "pubkey": "024714ca19abea4ddc0f3863ffdfb2e2cee76af87c477de4bc67c74a83f8140042",
+        "multiaddr": "/dns4/thrall.fiber.channel/tcp/443/wss/p2p/Qmes1EBD4yNo9Ywkfe6eRw9tG1nVNGLDmMud1xJMsoYFKy",
+        "channel_degree": 6,
+        "path_to_merchant": false
+      }
+    ]
+  }
+}
