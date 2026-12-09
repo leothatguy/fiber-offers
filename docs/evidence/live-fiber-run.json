@@ -1,8 +1,8 @@
 {
-  "generated_at": "2026-12-05T11:50:49.326Z",
+  "generated_at": "2026-12-08T18:31:42.081Z",
   "command": "npm run fiber:e2e-check",
   "git": {
-    "sha": "a3dfae40810b018e5014a19f473dd97608ce0c66",
+    "sha": "83a4390889326344f9ce38ebd4ece3194f4102c5",
     "uncommitted_changes": false
   },
   "mode": "real payments",
@@ -32,7 +32,7 @@
     ]
   },
   "summary": {
-    "passed": 15,
+    "passed": 16,
     "failed": 0,
     "skipped": 0
   },
@@ -41,34 +41,34 @@
       "id": "reusable-ckb",
       "title": "A reusable offer is paid twice with distinct invoices",
       "status": "passed",
-      "duration_ms": 2410,
-      "offer_id": "0xf0f8e1c98653e5efd9b77bdb67982f0c04fd63b31db735547a48cf2162bfb333",
+      "duration_ms": 2369,
+      "offer_id": "0xccc7d0c86f21c6759720d3d1a5439d893be5e46ab6f10a11c56a368a264527cd",
       "payments": [
         {
-          "resolution_id": "res_f5ab71a6-c0c8-4067-be0b-2306a3a95d6a",
-          "invoice": "fibt1000000001pxlynfn6vcrczxzat8lhv03szqq35qwyfxs06ugfakznpmn7qq4rggfpny7jg0jka0j6tv73epxz0qr25y45cnkj4w783mqprvztmz03ew4lwk7j33kpj608z22vw0a7th9fmur0p075rsal0geejwpvf6ddh3kw4cym2p35w7h9d6k8usagf49t0awg83ttv4dh0lkrym68ah0f92sjq7zhv3ap68jm3lhcg2pu6fs8a7tc6hhmdlpschrh9u62gr5lsf0pp794a993gehfxtnlkza7k627r3q0yrz5x9t2n6tnl4f5d66dxxaspa7wmw90cv39qpjfyk2s2xyfth670hxy4pakzh28xr2zlya0kxldhe80ah3f6xut8kgtezy69v42w4px0qq80jdm6hu2glxm05ve9jtd4eg6653cnv362zgsnzckycxua97e0089taz3tkuaxfg8l8xez62xkexmmj4jexl8xsfetzrc83cr9zzccmc438mrfr9cq340rcf",
-          "payment_hash": "0xca8248d57c688cb82d773adf2826e5d08c0e59e264c368afa68a453ae26b2daa",
+          "resolution_id": "res_2320c6da-6d15-45b2-933a-1ae997e18c1c",
+          "invoice": "fibt1000000001pxlynfn6vcrczxzat8lhvwtz97txr6zyvle78f7nj6z5f4awl2t272awte8ausgfnz334pcm0gkx86kzs7gf52qvu6znue8u9snt7zk567p3damgv3a9lz3zruqsujn0z2y2vm4fqx3kcyu2hx26ytjr2p9338423lmpyfe38jsmj0ta56ypf7068paadl02tlj20fusrr27xdsjfhns0hn4yc0gxggcxs6tn7ezfumww3l6ct5jew4zm86ydsl438wr3d9qelgp3l08vune8umkmqqc38ap734ncejfnk0kfk9yrzggwk9qjc82fk6c5nlyg2dydnllzd5ey909c4m9xcug000cw2dpwcpq9aamsdreprk0vwadvzu8ksm6nkvgy397xa8t42p66jczkdutdcnyuq2y7vhthxsy6wfrszsdava0ydsnhxd20vtk0n0lc6vtflapuew4jh4xkkhycj53ygvd0nm5p2xsxk0pnd62zrfyzhgzhhhvxz0rjpf8qpp6ee2e",
+          "payment_hash": "0x8b7deb6b78dad7c923421f45a7fb93450281e0ccb64d77ea8def9bc559c8ac40",
           "verified_before_sending": true,
           "payer_get_payment": {
             "status": "Success",
             "fee": "0x0",
-            "created_at": "0x1a2460a389a",
-            "last_updated_at": "0x1a2460a38da"
+            "created_at": "0x1a256ec492a",
+            "last_updated_at": "0x1a256ec4964"
           },
           "merchant_get_invoice": {
             "status": "Paid"
           }
         },
         {
-          "resolution_id": "res_36d47fed-f31b-492e-b49b-4b47a1446e4c",
-          "invoice": "fibt1500000001pxlynfn6vcrczxzat8lhvsfkhwjvmn9dw9k7uf73u799qh2d7qprrux2xflpjd7jz08lu52fhzy56afey3rv4d4rqtfasrxv5a37fww6ag8thez88k8emj8lesmhnk3rrg3glzplx7xwq85xjrxjemtts4rxnzsl4njfdpvqs9ffjs43t7guv2y0nc443ph0drtyc38s2knnepa8xeex0krk5jxg5qr9h248kdnyl4v2v2kf47rmmq0vc8yw4n4y7axzyprygj7rxrekaxtzg9csrlrt3k44pc0ndjts975x75uz36v3ytx2yhyguygancvdsjdwdll00qv59w087qewzer4v0vaqh0wkhwnp3a8yhpxe5v5vajt7awwd0cxwh4resl40r44rrgqtut0wsa8k9ud5ewd7dc0aja3k39swhy0z2xv3dycta8qcqahav308ntwne9jsjkkx7yn8aqxmyk6vgazv8w22m5c67546c5c9m822y796wqz63pcpgkvtkk",
-          "payment_hash": "0x3dfdaf7601ffe4394ded332be7d61c3149f7400c8a9c1e185b7cc77fea11decc",
+          "resolution_id": "res_a3df4bdf-ee46-4728-a0dc-f350c7177031",
+          "invoice": "fibt1500000001pxlynfn6vcrczxzat8lhvwa5wesjpqkfsluluf75erwy8z5v4cwtmh092kp3u2pt4jxlrcejzu92h3nax69wcynnpfzluh3wxf38g46z4mu62grfvm87ltx3t5zaz0c63dkjs7mtvqwu4j0fpa6wfunmgcmzg2r8m3cgddmsf6xd3r4lrkajuk8uywa6ezundjzzfqycqxpmgh6pz3x4hsplgkf52zjr89xp2l37umcfvt3s006c0necqpslwf36lk65p7e0hq7kzhn95rj3ywfytfhs7828uyjatjggwnpv7wafcnzf5udjnrh7l3atzkl8e5mtw5wcpu3zldn5lmmmtn86aylump28rd9u6xygh4jts72zphsvpa7l2v6703kmmhxgp7k8x5yw8kxe8dp8qqnce4402lp7lphvgs6rze525tejzsmplhsxknah2kcnw3g8rgqay649vt93ge3vt7l6wtku3dtvjwakr0927sfd2dlgj7ugdqwedczspzr2nap",
+          "payment_hash": "0xc3016f02628234610113d1b99b010131e306987af567e8403feb6d65df58d51f",
           "verified_before_sending": true,
           "payer_get_payment": {
             "status": "Success",
             "fee": "0x0",
-            "created_at": "0x1a2460a3cdd",
-            "last_updated_at": "0x1a2460a3d17"
+            "created_at": "0x1a256ec4d59",
+            "last_updated_at": "0x1a256ec4d96"
           },
           "merchant_get_invoice": {
             "status": "Paid"
@@ -82,16 +82,16 @@
     },
     {
       "id": "token-invoice",
-      "title": "A token invoice is minted with the token's script and verified",
+      "title": "A token invoice is minted with the token's script, verified, and settled when funded",
       "status": "passed",
-      "duration_ms": 113,
-      "offer_id": "0xfb42536ed0761b6b9fe1f73f7160079b5225a4e6ed72084299ae95bf9ee932d1",
+      "duration_ms": 118,
+      "offer_id": "0x0be12072b44dfed27b173549041e41cf45574f345956215c2e9b152b7c7e7758",
       "token": {
         "type_script_hash": "0x45b32a2bc4285d0a09678eb11960ddc8707bc2779887a09d482e9bfe9a2cdf52",
         "name": "RUSD",
         "source": "node_info"
       },
-      "invoice": "fibt1000000001pn9nevmdwtmczxzat8al67kjjwtgcc9dysl6awyq4dwtlw7vuqhdw9qsgz5p42424u2lc535mpxlyrx3nr5npqunxtzz949sknmvrpgps00zfu4pmy45knw5quh9wttgahrf4k7dmk8xfp2nutzez4m69tgmdwcky83cwk2s5yehprf9m4l4gc5wjahgz3j7pvekgsrq5malkf7z2gev48326nz8tzk5uy8d8ghravt0r2jpqpcc068t7lad7rs9kph3auvm6f766vhx7h8dklt6gt7k27sg54j3s24wv6zly3muksda2sw2mgvz3j52a4qv9jxgjgun4ytyp0n4dkdjkvn8uaa6ez0q6hsplp57n06j4ax597936ffqpv4mm0ycs97nfqgscwcjhahy9t425xp7rwjrvteyytj56jar6wf0exjffuh6cj0x787tvsvyp0pw8k7em0m98lh3j0snc9rpmzw7mfxqxaew5qy0zfteps96gjzkzwp8pswrzlaeat0g48amre9upsqs9kyvc7sdwlpfg4l23qjznt9ht6d7zkr52jwjc8d4dwrzt6mqvm7f5xz6adjlufznswrrx5ul8lzhsrvkjqwxg8s32p3ye9qzggzavxn8auyqzp8w73nslh68cpvxjnz2",
+      "invoice": "fibt1000000001pn9nevmdwtmczxzat8almqzkgjpcpst9r42smfeqnnw5fvtfaef0jx3cu2mv6gjevfgy02ttl62f9ww5gj3nl8m60yj9eurpghsh7mxy36e9ddts8x2fr5lwxrxax5pwf04pttgwd3pva2vp2anrznkesmcep42pp9g352heut5wg6jhye73xuaem2trdxnh8vjxvvek4zhzenpwst9yqdwpq6j3v0tlzj0tz4xs2s6swmuksnx4gu4p8pjk983w38kum85p79j9euqxa70dt0cr99dwrptaszwtfffyxmy99lem79g7n68za02yvp66cqgyxmlvwcfm7r55ar42cuzq4g8dxqhuqlsv8edneg9593tzrk84qn2h8mumgql06ej97ykxp3hjmkm374xnjzwplc93frcq9spt972ahf63yxfrdy3klk9frlrxey4q9hn5auewuld8p85wgg4kq0p0vvgf8tm3ctgmtscn46ll0rt5xqamugjjsnec3hqr8w58vy7m6c8dn0ep9dcfll53v4nadkntfgqle2t076s7fxaqvzvucsjswclhy5zw3k7u24f4f6d3qch8lga3u84mthzh8ecaajwum5u666e6xm428q32a9jktdnpmdtn8ajclgt7pcqnvmq4f",
       "verification": [
         "payee:pass",
         "amount:pass",
@@ -100,20 +100,20 @@
         "expiry:pass",
         "binding:pass"
       ],
-      "payment": "skipped: the payer has no token channel"
+      "payment": "skipped: the payer has no ready token channel with outbound balance"
     },
     {
       "id": "single-use",
       "title": "A single-use offer is released by a lapsed invoice and used up by payment",
       "status": "passed",
-      "duration_ms": 13227,
-      "offer_id": "0x2036672d1e4a8eba522f185952125d3634193f8df711d3a2a416e7ef16d816a1",
-      "abandoned_resolution": "res_ca4808ca-6d1b-4b4e-840f-c7c20c7c4615",
+      "duration_ms": 13184,
+      "offer_id": "0x972b03b6e28ef9746e6f719ff5d1df26bc9c247ddd0b69a54760071f7080da46",
+      "abandoned_resolution": "res_9530d3e8-6ab5-4795-8b8b-d7e84117f477",
       "while_unpaid": "OFFER_INVOICE_OUTSTANDING",
       "payment": {
         "status": "payment_succeeded",
-        "resolution_id": "res_c2e644dc-a70f-4c32-a53b-8f18de84d842",
-        "payment_hash": "0xc7f7fb32e04bc5678c4a48673e07b31b0d0f6e875d0d73f5709f07d059c08123",
+        "resolution_id": "res_5d6ca129-665e-490a-8bc0-6bbf1511522e",
+        "payment_hash": "0xc3f7ae26a1c615abd1763237484b44bfb9061af1af39bf3abab128f37b7b41fd",
         "verified_before_sending": true
       },
       "after_payment": "OFFER_ALREADY_USED",
@@ -126,23 +126,23 @@
       "id": "recurring-two-subscribers",
       "title": "Two subscribers each pay their own cycles of one recurring offer",
       "status": "passed",
-      "duration_ms": 11689,
-      "offer_id": "0xac4e98c4a66a10e72df6e6cc185f47043ab2a20193e0d3ac604e1dd22a28b6a0",
+      "duration_ms": 11604,
+      "offer_id": "0x4aa9ee29c32ef18f36401364c1f5fe9eacdfe1cf17608c84e0ede17995e45acd",
       "subscriptions": [
         {
-          "subscription_id": "sub_dbbde315f76b99ecbb9175d97a8d59d0d851d580",
+          "subscription_id": "sub_c5749f6803b366192a5368f0634ffc508a1646dc",
           "cycles_paid": 2,
           "payment_hashes": [
-            "0xa88d97483df1216a70831f7fbea60775fa59c4f2d9bcf90afb827d57b4bc0cc8",
-            "0xde8ad7ea2bec4dddab1b51bc94d7b71825bb19997a44e932e9173323da77fda7"
+            "0x6e8e807be0717e9cf451c1cffa58c5294234bd0f34b72d32e532a23beacd6616",
+            "0xd0ea8aa93fc1bfff531fec2433d4d2a4b8d90a17c678dc116285b91dbfb04d95"
           ]
         },
         {
-          "subscription_id": "sub_1f2af3b79db3aeb7d2345837eef9225e7336e2c9",
+          "subscription_id": "sub_c5d84f1d1ab0e42e1889cb458ea603a124bb2736",
           "cycles_paid": 2,
           "payment_hashes": [
-            "0xc8eed25e0aa24cc148d4654ad16b49e7f00a26c43b4fd7e52eded67980144787",
-            "0x4cfb76c0da6cd4e7fcecb5ae36350e556a38e6fd3ad08b516e41d1e465b40ecf"
+            "0x80087ec16a8cf4ded2a6704b31edb544a74f312ec15b448a925c9418d260e011",
+            "0x579ddfc322046a9f1e6dd22a1ccb086ee284fdeb8d6e0b11827b0f822bccf0d7"
           ]
         }
       ],
@@ -160,10 +160,10 @@
       "id": "invoice-expiry",
       "title": "An unpaid invoice expires on the node and is recorded as expired",
       "status": "passed",
-      "duration_ms": 12171,
-      "offer_id": "0x4869c51f35f55c748a6c8d836b5e838c109afb07becde96ca23d0a7175d4c146",
-      "payment_hash": "0xe06208c5de461211918c30ebdb2244bf86272e07ca6b28afec48ad84dbd29e26",
-      "expires_at": "2026-12-05T11:50:41.922Z",
+      "duration_ms": 12109,
+      "offer_id": "0xeafc4341f591306fe53b4834d565f191061cefaa7f50fb036de10723eb00f6d7",
+      "payment_hash": "0x22df6559a8844bb4eba1e9dfca1ebdebb216350bcba037957962520904951642",
+      "expires_at": "2026-12-08T18:31:32.607Z",
       "node_status": "Expired",
       "resolver_status": "invoice_expired",
       "replay": "INVOICE_EXPIRED"
@@ -172,37 +172,37 @@
       "id": "revocation",
       "title": "A signed revocation stops an offer",
       "status": "passed",
-      "duration_ms": 69,
-      "offer_id": "0x8e74ae757cecba080315424f9b189af65d488975cc2efd653c87306bd711e911",
-      "revoked_at": "2026-12-05T11:50:44.000Z",
+      "duration_ms": 114,
+      "offer_id": "0x321633b0b71e83a2078ba30fbbc8ea63ecf0db05cf55f6346dccdd0ea8fe077d",
+      "revoked_at": "2026-12-08T18:31:34.000Z",
       "after_revocation": "410 OFFER_REVOKED"
     },
     {
       "id": "post-quantum",
       "title": "A hybrid offer is paid with both keys checked, and revoked only by both",
       "status": "passed",
-      "duration_ms": 1193,
-      "offer_id": "0x07c0f3ec9e27eac65aca410b1950c28128c3963852e1d022c554bf168a6d0bfd",
+      "duration_ms": 1171,
+      "offer_id": "0x83918e0e38cb8b22029557d7005241049ba9e43713f05e705cb95d0e2812734c",
       "pq_key": {
         "alg": "ML-DSA-65",
-        "hash": "4P4L-RmXBSHIdFDGbC72BWCZbKTzEKlI4rdiMDsIrOU"
+        "hash": "dwZmqLEec8QfI-y2OeD5N50Ad9tMMuuJKCnD2cX9lg8"
       },
       "proof_bytes": 7065,
       "payment": {
         "status": "payment_succeeded",
-        "resolution_id": "res_cc8b3a8c-8b39-4ab6-8ac8-77e25f27106f",
-        "payment_hash": "0x967eb738a99e56c4bd75f6aa29bd6bd569db4c5a16b1960736fde29baa81f7c7",
+        "resolution_id": "res_674a119d-8ab3-4be9-9b74-4c8d8161d407",
+        "payment_hash": "0xdc670786df3ab42561754f3b71c8ae2c32d3c547d1db1ba703586081e377c906",
         "verified_before_sending": true
       },
       "ed25519_only_revocation": "400 PQ_SIGNATURE_REQUIRED",
-      "revoked_at": "2026-12-05T11:50:45.000Z"
+      "revoked_at": "2026-12-08T18:31:35.000Z"
     },
     {
       "id": "tamper-rejection",
       "title": "The SDK refuses offers and invoices a resolver substituted",
       "status": "passed",
-      "duration_ms": 208,
-      "victim_offer": "0x2f6ff755a223b6678d4fa61fe628a2d8fd03413f43772c8f0ab8b277f908bb88",
+      "duration_ms": 179,
+      "victim_offer": "0x8f09719ead7271f3f6f78cd11c46979adbabf1533e99c99d83136f9861ad2393",
       "invoice_swap": "INVOICE_OFFER_MISMATCH",
       "offer_swap": "RESOLVED_OFFER_MISMATCH"
     },
@@ -210,18 +210,47 @@
       "id": "idempotent-retry",
       "title": "A payment that fails in transit is retried on the same invoice",
       "status": "passed",
-      "duration_ms": 1192,
-      "offer_id": "0x06f449516bbf48e1f52523180d7cd5c3e4f1e4939b6c0396451d9cf338d2ea2c",
+      "duration_ms": 1171,
+      "offer_id": "0xa51cb8475968aca5cc4aba009a45852cd6e09e3493e755af1c5ce1cabbe4f544",
       "payment": {
-        "resolution_id": "res_c798ce30-d6e9-4293-9562-1cbff9570f7a",
-        "invoice": "fibt1000000001pxnxrr5jfc0czxzat8lhtu9rxe0ttxks0te0jdn38v0cmvhsm69xkdjw46zgku4jkjt0u4ykugkpcs5lgev2ccdr7nyj0gth5lyka6alnr3ymt23q5gmx9xpg62k2f9tkzc4d0fj0qnrcqlt548x0m7vl2hq9z7ewupqd5x954qrmacq00dwgdw9up9jp0tne85xm39rcejrk8ewsmqdd89mclrcwrv9hspe36d383gkl8qs55aznav39ctc8mwmmj2pls8ghf8ypwkn6899tmm795qpc7pvfe5ppwsc29y8y2u87rehpt6j4ynw38f0x20qu3h08feuw82xlk6fk74ec4ljy5fjkrl8h7rhkws8l8alfusnksegl6qy4qpe8patt70p3ws49q5j0nxqdqudpwt3wz89p30a3wpevzt73ggqccuedmxm3a5dw0l3rpngkcmdx4gs8hk59sn9ltuw8g227g27ngu7v5729m5fk923ua8n0vphdmrysqyr8257",
-        "payment_hash": "0x2089d5af8cf7fe4853e77960bfdfca06ad3c4250458c7b2fd108a6403df65768",
+        "resolution_id": "res_6c78a3dd-b1dd-4a14-b73d-da68f56f41d9",
+        "invoice": "fibt1000000001pxnxrr5jfc0czxzat8lhtmd8lehnma9f6fhmmferkwakrphs6pehca5pn70gpynedt62tkyckkmpzy2n3qjdm2jzrkqvzv5fygpd7u0u676qmn0hrtjaggszgmnnslpgjadr5qw0pvj7943k5xy762jjj8u6t5yaa0dzux4ur0rewf9jpphlx2aegfxrhs8cp34lunj7fq85q5m8kqewl7qngf79guk4jhqkqras83tmpdhungy7nr8jk3006mugg0n2lka3s9dujj5hn54r28h07pxdkak335r26q423lqd2mdvsnm2m0utgyhkusv7gcuk8ayyalzakeffwah698tg4gjp2upmupr824msdmggfagdde40cevaff357ud2ga5pjye00g54l74g6j64egqqvl9lsd6ye0cegurnwqdw7dzupeaj5clrd4qsyrkxfz54ape36j29mcwm7r47ymrxqlwuer87k3wal5wdm7uk0lte6jym3zdaus6tqjgq762jv2",
+        "payment_hash": "0x91ecbf56bd11e5ea33e491489de16c0bc9b559bb09d119fc62f89ce2dfddee14",
         "verified_before_sending": true,
         "payer_get_payment": {
           "status": "Success",
           "fee": "0x0",
-          "created_at": "0x1a2460ad8a5",
-          "last_updated_at": "0x1a2460ad8de"
+          "created_at": "0x1a256ece861",
+          "last_updated_at": "0x1a256ece8a0"
+        },
+        "merchant_get_invoice": {
+          "status": "Paid"
+        }
+      }
+    },
+    {
+      "id": "payment-failed",
+      "title": "A payment rejected by the merchant node confirms as Failed and releases the offer",
+      "status": "passed",
+      "duration_ms": 2195,
+      "offer_id": "0x4513c3d6bc05782fce78e9f6ed97962281764ea2fa8ed75c032a2bd475d8c12a",
+      "failed_payment": {
+        "resolution_id": "res_bea3b825-4fce-4b31-a191-c15cb6be245d",
+        "payment_hash": "0x16fe2c52536c5cae740d72ee7c2dec567455056bb7099481a004d55ec86e8d63",
+        "payer_status": "Failed",
+        "failed_error": "InvoiceCancelled",
+        "resolver_status": "invoice_cancelled"
+      },
+      "recovered_payment": {
+        "resolution_id": "res_9144508d-74cc-428f-bebe-ba235abc5b62",
+        "invoice": "fibt1000000001p8hpn4j2jhtczxzat8lhta0uc60f62vn9sme0feztqrq976f8p6j62pq7m4e7a8tc30j28vxn7d7cpgnm0ve84c9uyxt4fp9mjhh53nktfs423zmsxj2c5fyeyqjnx3pdxrmw9cac02ppadclua223fmjnucguyxr2a4ejvf9dz4wyc52wefxf3eqfgrlpe230w87wye07qvanyhnv90jvlukk0ycsxc903cxqpfkst80k24703qmr6p2pg9dcwt420z4fg7ltflrqlntg45scnqyvdc6cjy7ksqmnf50qtyvhv6er98kfajrq27pd384jx8hvy2l8vkq7gjl3s4rdx8qelz873aeg2rjnpuu28lnnsqwfl0gmt5sczlt56wq2mlpv0a08xz605vah5ey4jxva00f6wscjvlq6zqewl8yhtkhpezmmhlfq9kwfptuw38smr07fz94mpvgkuw5tqky8329asqtzj4wfknu3elcmldcdyed0jv2u2699je9wkn0cp7w39qq0htv24",
+        "payment_hash": "0x53bb9b8a03b7fa14fc3952f2bb424c1dcb53101227c9ab631643d5705369455d",
+        "verified_before_sending": true,
+        "payer_get_payment": {
+          "status": "Success",
+          "fee": "0x0",
+          "created_at": "0x1a256ecf0f3",
+          "last_updated_at": "0x1a256ecf12d"
         },
         "merchant_get_invoice": {
           "status": "Paid"
@@ -232,8 +261,8 @@
       "id": "two-replicas-single-use",
       "title": "Two resolver replicas issue one invoice for a single-use offer",
       "status": "passed",
-      "duration_ms": 156,
-      "offer_id": "0xaf18731624d454dcf69452c1994f278ab6964d75228f99298a57c0d73236552f",
+      "duration_ms": 64,
+      "offer_id": "0xad14e5e2e11472a456c726135b5eaf4caf317cf2349d86fcd4c1724598bc6858",
       "outcomes": [
         "issued",
         "409 OFFER_INVOICE_OUTSTANDING",
@@ -245,30 +274,30 @@
       "id": "fallback-resolver",
       "title": "With the offer's first resolver down, the payment goes through its fallback",
       "status": "passed",
-      "duration_ms": 1182,
-      "offer_id": "0xa43e555203164f37aef06ac79e58aa2992dcbbb859a9c63143074cc96b19a1fb",
+      "duration_ms": 1149,
+      "offer_id": "0xbeffb43c6793a215fe672006c01a1f37d44334aead2476ea1f8ef2bb5d74ceb6",
       "resolvers": [
-        "http://127.0.0.1:46119",
-        "http://127.0.0.1:38977"
+        "http://127.0.0.1:41591",
+        "http://127.0.0.1:39131"
       ],
       "resolver_failures": [
         {
-          "resolver_url": "http://127.0.0.1:46119",
+          "resolver_url": "http://127.0.0.1:41591",
           "code": "RESOLVER_UNREACHABLE"
         }
       ],
-      "answered_by": "http://127.0.0.1:38977",
-      "idempotency_key": "pay-3325ea437a664ee8965313293fd3b001",
+      "answered_by": "http://127.0.0.1:39131",
+      "idempotency_key": "pay-5672ecaff8d14576b470f1ecf98bad53",
       "payment": {
-        "resolution_id": "res_e6f4e1cd-060c-4c26-8835-b4d745f47bba",
-        "invoice": "fibt1000000001pgrqrm3j4klczxzat8al6l4gcp2vss7hzm9fmferc0m35tns4umamt3qtrrj7z4q4ynym46ptvtr2aswsyu88gpp6l8nf2ndm432vnyc8kswh6phhr38rla3ffg2a085t7rpd8ga8ralfj3s6qtq3qcrkqzrt4vryv7juvfux4h902kuu2ea58eda5utvz2455mm23kd9mp8430cpyymlaj5cnvuneql6hn7h6fatruws20hu6aez9t6pnlznrg9hgwu30sqsdym6jwh07uwy5j7tw7mkm0v6qzf5nldhnytsw9kthym8h26lm563qa4suq09q5hhaqg8syhz7e75lrjcla4uum0pnru6puemtuasceyzm53k6hl2639pgteqlvu94xz2r2usgq40mfyam3kj2tgha07hs6x52sqhtpt0txyecfj9xq8dsu7dwm907pmyz2d8wsugjxuped8u3pu8h0kmzhnpuw4t5js4gh5d7nv5h9795zkfjhvkpq7chwllqpp8e083hcpurvny7",
-        "payment_hash": "0x94eb669eed2c06f36cb0322f5c028cc846712d6f99f261d863605ff4253da9ee",
+        "resolution_id": "res_a0a70d96-1a7b-4813-bd26-ba730f61be21",
+        "invoice": "fibt1000000001pgrqrm3j4klczxzat8al6lxkuuavehmtmjqws9752dhg9250ar2me22xc2p5haqwsfhuu8uk0rn83h2umgx6hmlnp5qvrcnazp3lyqj0zyzur2sayt7ajv7uspt5f9v2fvxsp53pqkms5fwx8pe27u5afzc0quts5nwcwamweuc3jlkzgpn7t54ad88j6pjg6aclpjvwvfq5ma2c7jwmx2lwzugugr2yqkx4rj3ttwxww374dq4derpwdqldqkyg7mmltces3gk78edg2239235aq2q9ngh6wt7w5zfw9ktg67cm5qzgw9qv5ur8tkrhfaz5xynkhtra5hvhke6lnz0zu04m5y7qunq6dt0t44xxv0myswayq36q236zztgg4qy9u67u72ml4s34g355v9mm3n02x9h6esrrkjsqgze7frt54ze4e2q6zpggjm253qdakewylv4am5nzlg5unmafd4e9fe9xf2z5c5r8umrh9dhxddrc9vrfhvf8q0smleccn8909nv3w4cpv94qaf",
+        "payment_hash": "0xae59cf645451314d413a822f21854cb599f46d0655fd0441fdc975a9ad52a7b2",
         "verified_before_sending": true,
         "payer_get_payment": {
           "status": "Success",
           "fee": "0x0",
-          "created_at": "0x1a2460addbd",
-          "last_updated_at": "0x1a2460addfc"
+          "created_at": "0x1a256ecf597",
+          "last_updated_at": "0x1a256ecf5d2"
         },
         "merchant_get_invoice": {
           "status": "Paid"
@@ -283,16 +312,16 @@
       "id": "fiber-address",
       "title": "A Fiber Address resolves to a verified offer",
       "status": "passed",
-      "duration_ms": 62,
-      "address": "e2e-mxacpsri@127.0.0.1:43299",
-      "offer_id": "0xe4d700b757d2b773e8c2083271f11385be6e0559155fb0ac8c6d6df2a35de272"
+      "duration_ms": 58,
+      "address": "e2e-mxf1cvxe@127.0.0.1:40235",
+      "offer_id": "0x105b7d6b4cfd1fd7a9a20a2987b0f99494cc196fb94c0be3d6a71e8d3481ffd3"
     },
     {
       "id": "webhook-delivery",
       "title": "A payment is announced to a merchant webhook, signed",
       "status": "passed",
-      "duration_ms": 1131,
-      "offer_id": "0x72a0b2aef83e3d7df27f5acf5664ca0eff17d5e153e2420697ec0bdc95ba1a99",
+      "duration_ms": 1157,
+      "offer_id": "0xdc220aa42bf1a075174f109aaec119428508a8312511cd8d86df94451f9935be",
       "delivered": [
         "invoice.created",
         "invoice.paid"
@@ -302,8 +331,8 @@
       "id": "access-control",
       "title": "A payer reads their own payment and nothing of the merchant's",
       "status": "passed",
-      "duration_ms": 93,
-      "offer_id": "0x7fff30f997e00c964fb26eeb640561229fb9af851fe493cc9022e18d72e8ca78",
+      "duration_ms": 150,
+      "offer_id": "0xf2b78775d888738a5a4b45ea1eefcad101cbe065b9e0a1cc67ba80413fb3c598",
       "refused_without_key": [
         "list_offers",
         "register_offer",

@@ -9,6 +9,9 @@
 //   node scripts/local-fiber.js start   [NAME...]
 //   node scripts/local-fiber.js stop    [NAME...]
 //   node scripts/local-fiber.js status
+//   node scripts/local-fiber.js fund    [NAME...] [--min-ckb 2000] [--amount 10000]
+//   node scripts/local-fiber.js channel [--amount 100000000000] [--udt RUSD]
+//   node scripts/local-fiber.js setup   [--version v0.10.1] [--amount 100000000000]
 //
 // Everything lives under .fiber-offers/local-fiber (override with
 // FIBER_LOCAL_HOME), which git ignores. The nodes are test nodes: their keys
@@ -23,8 +26,13 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const scriptPath = fileURLToPath(import.meta.url);
+const repoRoot = resolve(dirname(scriptPath), "..");
 const home = resolve(process.env.FIBER_LOCAL_HOME ?? join(repoRoot, ".fiber-offers/local-fiber"));
+const TESTNET_CHAIN_HASH = "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606";
+const DEFAULT_CKB_TESTNET_RPC_URL = "https://testnet.ckbapp.dev/";
+const DEFAULT_FAUCET_URL = "https://faucet-api.nervos.org/claim_events";
+const SHANNONS_PER_CKB = 100_000_000n;
 
 // Official x86_64 Linux builds, pinned by the SHA-256 GitHub publishes for each
 // asset. A download that does not match is discarded.
@@ -38,42 +46,54 @@ const DEFAULT_NODES = [
   { name: "payer", rpcPort: 8229, p2pPort: 8230 }
 ];
 
-const { values: flags, positionals } = parseArgs({
-  args: process.argv.slice(2),
-  allowPositionals: true,
-  options: {
-    version: { type: "string" },
-    "rpc-port": { type: "string" },
-    "p2p-port": { type: "string" },
-    help: { type: "boolean", short: "h", default: false }
-  }
-});
-const [command, ...names] = positionals;
+if (resolve(process.argv[1] ?? "") === scriptPath) {
+  const { values: flags, positionals } = parseArgs({
+    args: process.argv.slice(2),
+    allowPositionals: true,
+    options: {
+      version: { type: "string" },
+      "rpc-port": { type: "string" },
+      "p2p-port": { type: "string" },
+      "min-ckb": { type: "string" },
+      amount: { type: "string" },
+      udt: { type: "string" },
+      "timeout-ms": { type: "string" },
+      help: { type: "boolean", short: "h", default: false }
+    }
+  });
+  const [command, ...names] = positionals;
 
-try {
-  if (!command || flags.help) usage();
-  else if (command === "install") await install(flags.version ?? DEFAULT_VERSION);
-  else if (command === "init") await init(flags.version ?? DEFAULT_VERSION);
-  else if (command === "add") await add(names[0], flags);
-  else if (command === "start") await start(names);
-  else if (command === "stop") await stop(names);
-  else if (command === "status") await status();
-  else throw new Error(`unknown command: ${command}`);
-} catch (error) {
-  console.error(`local-fiber: ${error.message}`);
-  process.exitCode = 1;
+  try {
+    if (!command || flags.help) usage();
+    else if (command === "install") await install(flags.version ?? DEFAULT_VERSION);
+    else if (command === "init") await init(flags.version ?? DEFAULT_VERSION);
+    else if (command === "add") await add(names[0], flags);
+    else if (command === "start") await start(names);
+    else if (command === "stop") await stop(names);
+    else if (command === "status") await status();
+    else if (command === "fund") await fund(names, flags);
+    else if (command === "channel") await openDirectChannel(flags);
+    else if (command === "setup") await setup(flags);
+    else throw new Error(`unknown command: ${command}`);
+  } catch (error) {
+    console.error(`local-fiber: ${error.message}`);
+    process.exitCode = 1;
+  }
 }
 
 function usage() {
   console.log(
     [
       "Usage: node scripts/local-fiber.js <command>",
-      "  install [--version V]   download and verify a Fiber release",
-      "  init    [--version V]   install, then create the merchant and payer nodes",
-      "  add NAME --rpc-port N --p2p-port N [--version V]   create another node",
-      "  start   [NAME...]       start nodes (all when none are named)",
-      "  stop    [NAME...]       stop nodes",
-      "  status                  show each node's identity, peers and funding address",
+      "  install [--version V]                  download and verify a Fiber release",
+      "  init    [--version V]                  install, then create the merchant and payer nodes",
+      "  add NAME --rpc-port N --p2p-port N     create another node",
+      "  start   [NAME...]                      start nodes (all when none are named)",
+      "  stop    [NAME...]                      stop nodes",
+      "  status                                 show each node's identity, peers and funding address",
+      "  fund    [NAME...] [--min-ckb N]        top up testnet CKB via the Nervos faucet when below minimum",
+      "  channel [--amount N] [--udt NAME|JSON] connect payer to merchant, open channel and wait until ready",
+      "  setup   [--version V] [--amount N]     init, start, fund both nodes, and open the direct CKB channel",
       `Releases: ${Object.keys(RELEASES).join(", ")} (default ${DEFAULT_VERSION}). Home: ${home}`
     ].join("\n")
   );
@@ -216,6 +236,7 @@ async function status() {
   for (const node of await selectNodes([])) {
     const pid = await runningPid(node);
     const info = pid ? await rpc(node, "node_info").catch(() => undefined) : undefined;
+    const peerAddress = info ? await nodePeerAddress(node, info) : undefined;
     report.push({
       name: node.name,
       version: node.version,
@@ -228,6 +249,7 @@ async function status() {
             chain_hash: info.chain_hash,
             peers: Number(info.peers_count),
             channels: Number(info.channel_count),
+            ...(peerAddress ? { peer_address: peerAddress } : {}),
             // Send testnet CKB here to fund channels.
             funding_address: ckbAddress(info.default_funding_lock_script, "ckt")
           }
@@ -235,6 +257,189 @@ async function status() {
     });
   }
   console.log(JSON.stringify(report, null, 2));
+}
+
+async function fund(selected, options = {}) {
+  const minCkb = positiveInteger(options["min-ckb"] ?? "2000", "--min-ckb");
+  const claimAmount = String(positiveInteger(options.amount ?? "10000", "--amount"));
+  const timeoutMs = positiveInteger(options["timeout-ms"] ?? "90000", "--timeout-ms");
+  const ckbRpcUrl = process.env.CKB_TESTNET_RPC_URL ?? DEFAULT_CKB_TESTNET_RPC_URL;
+  const faucetUrl = process.env.FIBER_TESTNET_FAUCET_URL ?? DEFAULT_FAUCET_URL;
+  const results = [];
+
+  for (const node of await selectNodes(selected)) {
+    const pid = await runningPid(node);
+    if (!pid) throw new Error(`${node.name}: not running; start it first with: npm run fiber:local -- start`);
+    const info = await rpc(node, "node_info");
+    results.push(
+      await ensureNodeFunded({
+        name: node.name,
+        info,
+        minCkb,
+        claimAmount,
+        timeoutMs,
+        ckbRpcUrl,
+        faucetUrl
+      })
+    );
+  }
+  console.log(JSON.stringify(results, null, 2));
+}
+
+async function openDirectChannel(options = {}) {
+  const nodes = await selectNodes(["merchant", "payer"]);
+  const [merchant, payer] = nodes;
+  for (const node of nodes) {
+    if (!(await runningPid(node))) {
+      throw new Error(`${node.name}: not running; start nodes first with: npm run fiber:local -- start`);
+    }
+  }
+  const merchantInfo = await rpc(merchant, "node_info");
+  const merchantPeerAddress = await nodePeerAddress(merchant, merchantInfo);
+  if (!merchantPeerAddress) {
+    throw new Error("could not determine merchant peer address from node_info or fnn.log");
+  }
+  const fixtureScript = join(repoRoot, "scripts/fiber-direct-channel-fixture.js");
+  const env = {
+    ...process.env,
+    MERCHANT_FIBER_RPC_URL: `http://127.0.0.1:${merchant.rpcPort}`,
+    PAYER_FIBER_RPC_URL: `http://127.0.0.1:${payer.rpcPort}`,
+    FIBER_MERCHANT_PEER_ADDRESS: merchantPeerAddress,
+    FIBER_FIXTURE_OPEN_DIRECT_CHANNEL: "true",
+    FIBER_DIRECT_CHANNEL_WAIT_READY: "true",
+    ...(options.amount ? { FIBER_DIRECT_CHANNEL_FUNDING_AMOUNT: options.amount } : {}),
+    ...(options.udt ? { FIBER_DIRECT_CHANNEL_UDT: options.udt } : {}),
+    ...(options["timeout-ms"] ? { FIBER_DIRECT_CHANNEL_WAIT_TIMEOUT_MS: options["timeout-ms"] } : {})
+  };
+  const { stdout } = await execFileAsync(process.execPath, [fixtureScript], { env });
+  process.stdout.write(stdout);
+}
+
+async function setup(options = {}) {
+  await init(options.version ?? DEFAULT_VERSION);
+  await start([]);
+  await fund([], {
+    "min-ckb": options["min-ckb"] ?? "2000",
+    amount: "10000",
+    "timeout-ms": options["timeout-ms"] ?? "90000"
+  });
+  await openDirectChannel({
+    amount: options.amount ?? "100000000000",
+    udt: options.udt,
+    "timeout-ms": options["timeout-ms"] ?? "120000"
+  });
+}
+
+export async function ensureNodeFunded({
+  name,
+  info,
+  minCkb = 2000,
+  claimAmount = "10000",
+  timeoutMs = 90000,
+  pollIntervalMs = 2000,
+  ckbRpcUrl = DEFAULT_CKB_TESTNET_RPC_URL,
+  faucetUrl = DEFAULT_FAUCET_URL,
+  fetchImpl = fetch,
+  sleepImpl = sleep
+}) {
+  if (info?.chain_hash && info.chain_hash.toLowerCase() !== TESTNET_CHAIN_HASH) {
+    throw new Error(`${name}: refusing faucet claim on non-testnet chain ${info.chain_hash}`);
+  }
+  const lockScript = info?.default_funding_lock_script;
+  const address = ckbAddress(lockScript, "ckt");
+  if (!address) throw new Error(`${name}: node_info did not include default_funding_lock_script`);
+  const minShannons = BigInt(minCkb) * SHANNONS_PER_CKB;
+  const before = await queryCkbCapacity(ckbRpcUrl, lockScript, fetchImpl);
+  if (before >= minShannons) {
+    return {
+      name,
+      status: "already_funded",
+      address,
+      capacity_ckb: formatCkb(before),
+      min_ckb: String(minCkb)
+    };
+  }
+
+  const claimResponse = await fetchImpl(faucetUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ claim_event: { address_hash: address, amount: String(claimAmount) } }),
+    signal: AbortSignal.timeout(15000)
+  });
+  const claimBody = await claimResponse.json().catch(() => ({}));
+  if (!claimResponse.ok) {
+    const detail = claimBody?.errors?.[0]?.detail ?? claimBody?.error ?? `HTTP ${claimResponse.status}`;
+    throw new Error(`${name}: faucet claim failed (${detail})`);
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  let current = before;
+  while (Date.now() < deadline) {
+    await sleepImpl(pollIntervalMs);
+    current = await queryCkbCapacity(ckbRpcUrl, lockScript, fetchImpl);
+    if (current >= minShannons) {
+      return {
+        name,
+        status: "funded",
+        address,
+        claim_id: claimBody?.data?.id,
+        capacity_ckb: formatCkb(current),
+        min_ckb: String(minCkb)
+      };
+    }
+  }
+  throw new Error(`${name}: faucet claim submitted for ${address} but balance stayed at ${formatCkb(current)} CKB after ${timeoutMs}ms`);
+}
+
+async function queryCkbCapacity(ckbRpcUrl, lockScript, fetchImpl = fetch) {
+  const response = await fetchImpl(ckbRpcUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      id: 1,
+      jsonrpc: "2.0",
+      method: "get_cells_capacity",
+      params: [{ script: lockScript, script_type: "lock" }]
+    }),
+    signal: AbortSignal.timeout(10000)
+  });
+  const body = await response.json();
+  if (!response.ok || body.error) {
+    throw new Error(`CKB RPC get_cells_capacity failed: ${body.error?.message ?? `HTTP ${response.status}`}`);
+  }
+  return BigInt(body.result?.capacity ?? "0x0");
+}
+
+function formatCkb(shannons) {
+  const whole = shannons / SHANNONS_PER_CKB;
+  const frac = shannons % SHANNONS_PER_CKB;
+  if (frac === 0n) return whole.toString();
+  return `${whole}.${frac.toString().padStart(8, "0").replace(/0+$/, "")}`;
+}
+
+async function nodePeerAddress(node, info) {
+  if (Array.isArray(info?.addresses) && info.addresses.length > 0) return info.addresses[0];
+  try {
+    const log = await readFile(join(nodeDirectory(node.name), "fnn.log"), "utf8");
+    const peerId = extractPeerId(log);
+    return peerId ? `/ip4/127.0.0.1/tcp/${node.p2pPort}/p2p/${peerId}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function extractPeerId(logText) {
+  if (typeof logText !== "string") return undefined;
+  const ownMatches = [...logText.matchAll(/peer id PeerId\(([1-9A-HJ-NP-Za-km-z]+)\)/g)];
+  if (ownMatches.length > 0) return ownMatches.at(-1)[1];
+  const fallback = [...logText.matchAll(/PeerId\(([1-9A-HJ-NP-Za-km-z]+)\)/g)];
+  return fallback.at(-1)?.[1];
+}
+
+function positiveInteger(value, flag) {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${flag} must be a positive integer`);
+  return parsed;
 }
 
 async function selectNodes(selected) {
@@ -294,7 +499,7 @@ async function rpc(node, method, params = []) {
 }
 
 // CKB full-format address (bech32m) of a lock script.
-function ckbAddress(script, prefix) {
+export function ckbAddress(script, prefix) {
   if (!script?.code_hash) return undefined;
   const hashType = { data: 0, type: 1, data1: 2, data2: 4 }[script.hash_type];
   const payload = [0x00, ...hexBytes(script.code_hash), hashType, ...hexBytes(script.args)];

@@ -35,6 +35,7 @@ import { createServer, InMemoryOfferStore, PostgresOfferStore } from "../apps/re
 import { FiberRpcInvoiceAdapter } from "../apps/resolver/src/invoice-adapter.js";
 import {
   canonicalStringify,
+  ckbScriptHash,
   createOfferRevocation,
   createSignedOffer,
   generateOfferKeyPair,
@@ -112,7 +113,7 @@ try {
     };
   });
 
-  await runCase("token-invoice", "A token invoice is minted with the token's script and verified", async () => {
+  await runCase("token-invoice", "A token invoice is minted with the token's script, verified, and settled when funded", async () => {
     const diagnostics = await merchant.diagnostics();
     const token = diagnostics.invoice_source?.assets?.udt?.[0];
     if (!token) return skip("the merchant node whitelists no token with an exact type script");
@@ -124,13 +125,40 @@ try {
       prepared.invoice_verification.invoice.type_script_hash === token.type_script_hash,
       "the invoice's script hashes to the offer's type_script_hash"
     );
-    const hasTokenChannel = (payerChannels.channels ?? []).some((channel) => channel.funding_udt_type_script);
+    const matchingChannel = (payerChannels.channels ?? []).find((channel) => {
+      if (!channel.funding_udt_type_script || channel.state?.state_name !== "ChannelReady" || channel.enabled === false) {
+        return false;
+      }
+      try {
+        return (
+          ckbScriptHash(channel.funding_udt_type_script) === token.type_script_hash &&
+          BigInt(channel.local_balance ?? "0x0") >= BigInt(amount)
+        );
+      } catch {
+        return false;
+      }
+    });
+    if (!matchingChannel || !execute) {
+      return {
+        offer_id: created.offer.offer_id,
+        token,
+        invoice: prepared.invoice.invoice,
+        verification: prepared.invoice_verification.checks.map((check) => `${check.id}:${check.status}`),
+        payment: !execute ? "skipped: dry-run mode" : "skipped: the payer has no ready token channel with outbound balance"
+      };
+    }
+
+    const settled = await flow.executePrepared(prepared, { execute: true, confirm: true, ...routeOptions });
+    expect(settled.status === "payment_succeeded", "the token payment settled", settled.failure ?? settled.status);
+    const synced = await merchant.syncResolution(created.offer.offer_id, prepared.invoice.resolution_id);
+    expect(synced.resolution?.status === "invoice_paid", "the resolver recorded token invoice_paid", synced.resolution?.status);
     return {
       offer_id: created.offer.offer_id,
       token,
       invoice: prepared.invoice.invoice,
       verification: prepared.invoice_verification.checks.map((check) => `${check.id}:${check.status}`),
-      payment: hasTokenChannel ? "not attempted by this check" : "skipped: the payer has no token channel"
+      payment: await settlementRecord(settled),
+      resolver_status: synced.resolution.status
     };
   });
 
@@ -319,6 +347,41 @@ try {
     expect(retried.status === "payment_succeeded", "the retry succeeds", retried.failure ?? retried.status);
     expect(retried.invoice.invoice === failed.invoice.invoice, "on the very same invoice");
     return { offer_id: created.offer.offer_id, payment: await settlementRecord(retried) };
+  });
+
+  await runCase("payment-failed", "A payment rejected by the merchant node confirms as Failed and releases the offer", async () => {
+    if (!execute) return skip("needs a real send to confirm node-side failure");
+    const created = await newOffer({ description: "E2E failed payment offer", single_use: true });
+    const prepared = await flow.preparePayment(created.offer, { amount, asset: ckb });
+    expect(prepared.status === "ready_to_send", "the invoice is prepared and verified", prepared.failure ?? prepared.status);
+
+    // Cancel the invoice on the merchant node before sending so the payer's
+    // send_payment is accepted (Created) and then settles as Failed on the node.
+    const cancelled = await merchantRpc.call("cancel_invoice", [{ payment_hash: prepared.invoice.payment_hash }]);
+    expect(cancelled?.status === "Cancelled", "the merchant node cancelled the invoice", cancelled?.status);
+
+    const failed = await flow.executePrepared(prepared, { execute: true, confirm: true, ...routeOptions });
+    expect(failed.status === "payment_failed", "the SDK confirmed payment_failed", failed.status);
+    const payerPayment = await payer.getPayment(prepared.invoice.payment_hash);
+    expect(payerPayment?.status === "Failed", "the payer node recorded Failed", payerPayment);
+
+    const synced = await merchant.syncResolution(created.offer.offer_id, prepared.invoice.resolution_id);
+    expect(synced.resolution?.status === "invoice_cancelled", "the resolver recorded invoice_cancelled", synced.resolution?.status);
+
+    // Because the first attempt failed without paying, the single-use offer is released.
+    const recovered = await pay(created.offer, { amount, asset: ckb });
+    expect(recovered.status === "payment_succeeded", "a fresh invoice on the released single-use offer pays", recovered.failure ?? recovered.status);
+    return {
+      offer_id: created.offer.offer_id,
+      failed_payment: {
+        resolution_id: prepared.invoice.resolution_id,
+        payment_hash: prepared.invoice.payment_hash,
+        payer_status: payerPayment.status,
+        failed_error: payerPayment.failed_error,
+        resolver_status: synced.resolution.status
+      },
+      recovered_payment: await settlementRecord(recovered)
+    };
   });
 
   await runCase("two-replicas-single-use", "Two resolver replicas issue one invoice for a single-use offer", async () => {

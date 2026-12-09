@@ -1,7 +1,9 @@
 import {
   FiberRpcClient,
   FiberTopologyClient,
+  ckbScriptHash,
   fiberNodeError,
+  normalizeCkbScript,
   planDirectChannelFixture
 } from "../packages/sdk/src/index.js";
 
@@ -9,9 +11,12 @@ const merchantRpcUrl = process.env.MERCHANT_FIBER_RPC_URL ?? process.env.FIBER_R
 const payerRpcUrl = process.env.PAYER_FIBER_RPC_URL ?? "http://127.0.0.1:8229";
 const execute = process.env.FIBER_FIXTURE_OPEN_DIRECT_CHANNEL === "true";
 const fundingAmount = process.env.FIBER_DIRECT_CHANNEL_FUNDING_AMOUNT;
+const rawUdtSpec = process.env.FIBER_DIRECT_CHANNEL_UDT_TYPE_SCRIPT ?? process.env.FIBER_DIRECT_CHANNEL_UDT;
 const merchantPeerAddress = process.env.FIBER_MERCHANT_PEER_ADDRESS;
 const publicChannel = envBoolean("FIBER_DIRECT_CHANNEL_PUBLIC", false);
 const oneWay = envBoolean("FIBER_DIRECT_CHANNEL_ONE_WAY", false);
+const waitReady = envBoolean("FIBER_DIRECT_CHANNEL_WAIT_READY", false);
+const waitTimeoutMs = Number(process.env.FIBER_DIRECT_CHANNEL_WAIT_TIMEOUT_MS ?? 120000);
 
 const topologyClient = new FiberTopologyClient({
   merchant: {
@@ -39,10 +44,12 @@ const merchantRpc = new FiberRpcClient({
 
 try {
   const before = await topologyClient.inspectPair();
+  const fundingUdtTypeScript = resolveUdtScript(rawUdtSpec, before.merchant?.udt_cfg_infos);
   const plan = planDirectChannelFixture(before, {
     merchantRpcUrl,
     payerRpcUrl,
     fundingAmount,
+    fundingUdtTypeScript,
     merchantPeerAddress,
     publicChannel,
     oneWay
@@ -71,7 +78,18 @@ try {
     });
   }
 
-  const after = await topologyClient.inspectPair();
+  const after = waitReady
+    ? await waitForChannelReady(topologyClient, {
+        merchantRpcUrl,
+        payerRpcUrl,
+        fundingAmount,
+        fundingUdtTypeScript,
+        merchantPeerAddress,
+        publicChannel,
+        oneWay,
+        timeoutMs: waitTimeoutMs
+      })
+    : await topologyClient.inspectPair();
   printResult({
     ok: true,
     mode: "executed",
@@ -118,6 +136,43 @@ async function callWhenPeerIsReady(rpc, step) {
 
 function printResult(result) {
   console.log(JSON.stringify(result, null, 2));
+}
+
+function resolveUdtScript(spec, udtCfgInfos = []) {
+  if (!spec || !spec.trim()) return undefined;
+  const trimmed = spec.trim();
+  if (trimmed.startsWith("{")) return normalizeCkbScript(JSON.parse(trimmed));
+  const lowered = trimmed.toLowerCase();
+  const matched = (udtCfgInfos ?? []).find((info) => {
+    if (!info?.script) return false;
+    if (typeof info.name === "string" && info.name.toLowerCase() === lowered) return true;
+    try {
+      return ckbScriptHash(info.script).toLowerCase() === lowered;
+    } catch {
+      return false;
+    }
+  });
+  if (!matched?.script) {
+    const error = new Error(`UDT "${trimmed}" was not found in merchant node_info.udt_cfg_infos; pass JSON script instead`);
+    error.code = "UDT_SCRIPT_NOT_FOUND";
+    throw error;
+  }
+  return normalizeCkbScript(matched.script);
+}
+
+async function waitForChannelReady(client, options) {
+  const deadline = Date.now() + (Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 120000);
+  for (;;) {
+    const topology = await client.inspectPair();
+    const check = planDirectChannelFixture(topology, options);
+    if (check.already_ready) return topology;
+    if (Date.now() >= deadline) {
+      const error = new Error(`direct channel did not reach ChannelReady within ${options.timeoutMs}ms (status: ${check.status})`);
+      error.code = "DIRECT_CHANNEL_WAIT_TIMEOUT";
+      throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
 }
 
 function envBoolean(name, fallback) {
