@@ -41,14 +41,14 @@ const SHANNONS_PER_CKB = 100_000_000n;
 const CKB_HASH_PERSONALIZATION = new TextEncoder().encode("ckb-default-hash");
 const SECP256K1_CODE_HASH = "0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8";
 const SECP256K1_DEP_GROUP_TX_HASH = "0xf8de3bb47d055cdf460d93a2a6e1b05f7432f9777c8c474abf4eec1d4aee5d37";
-const XUDT_CODE_HASH = "0x1142755a044bf2ee358cba9f2da187ce928c91cd4dc8692ded0337efa677d21a";
+const XUDT_CODE_HASH = "0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb";
 const XUDT_TYPE_ID_SCRIPT = {
   code_hash: "0x00000000000000000000000000000000000000000000000000545950455f4944",
   hash_type: "type",
-  args: "0x97d30b723c0b2c66e9cb8d4d0df4ab5d7222cbb00d4a9a2055ce2e5d7f0d8b0f"
+  args: "0x44ec8b96663e06cc94c8c468a4d46d7d9af69eaf418f6390c9f11bb763dda0ae"
 };
 const DEFAULT_XUDT_CODE_OUT_POINT = {
-  tx_hash: "0xed7d65b9ad3d99657e37c4285d585fea8a5fcaf58165d54dacf90243f911548b",
+  tx_hash: "0xbf6fb538763efec2a70a6a3dcb7242787087e1030c4e7d86585bc63a9d337f5f",
   index: "0x0"
 };
 const DEFAULT_UDT_NAME = "TESTUDT";
@@ -430,7 +430,16 @@ async function mintUdt(options = {}) {
 async function loadOrCreateUdtIssuer() {
   const issuerPath = join(home, "udt-issuer.json");
   if (existsSync(issuerPath)) {
-    return JSON.parse(await readFile(issuerPath, "utf8"));
+    const existing = JSON.parse(await readFile(issuerPath, "utf8"));
+    const udtScript = { code_hash: XUDT_CODE_HASH, hash_type: "type", args: ckbScriptHash(existing.lock_script) };
+    const expectedHash = ckbScriptHash(udtScript);
+    if (existing.udt_script?.code_hash !== XUDT_CODE_HASH || existing.udt_type_script_hash !== expectedHash) {
+      const updated = { ...existing, udt_script: udtScript, udt_type_script_hash: expectedHash };
+      await writeFile(issuerPath, `${JSON.stringify(updated, null, 2)}\n`, { mode: 0o600 });
+      await chmod(issuerPath, 0o600);
+      return updated;
+    }
+    return existing;
   }
   const privateKey = randomBytes(32);
   const publicKey = secp256k1.getPublicKey(privateKey, true);
