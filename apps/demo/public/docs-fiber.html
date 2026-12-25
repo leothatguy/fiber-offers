@@ -38,10 +38,14 @@ FIBER_RPC_INVOICE_METHOD=new_invoice \
 FIBER_RPC_GET_INVOICE_METHOD=get_invoice \
 FIBER_RPC_PROBE_METHOD=node_info \
 npm run dev</code></pre>
-            <p>If the Fiber RPC endpoint requires basic authentication, also set <code>FIBER_RPC_USERNAME</code> and <code>FIBER_RPC_PASSWORD</code>. Method names are configurable so the adapter can match the Fiber node version you run.</p>
+            <p>If the Fiber RPC endpoint requires authentication, prefer a scoped Biscuit bearer token in <code>FIBER_RPC_TOKEN</code> (or <code>MERCHANT_FIBER_RPC_TOKEN</code> / <code>PAYER_FIBER_RPC_TOKEN</code>). For HTTP Basic proxies, set <code>FIBER_RPC_USERNAME</code> and <code>FIBER_RPC_PASSWORD</code>. Method names are configurable so the adapter can match the Fiber node version you run.</p>
             <pre><code>FIBER_RPC_URL=http://127.0.0.1:8227 npm run fiber:check
-FIBER_RPC_URL=http://127.0.0.1:8227 npm run fiber:invoice-check</code></pre>
-            <p>The adapter uses <code>node_info</code>, <code>list_peers</code>, <code>list_channels</code>, <code>new_invoice</code>, and <code>get_invoice</code> to build diagnostics and invoice lifecycle data.</p>
+FIBER_RPC_URL=http://127.0.0.1:8227 npm run fiber:invoice-check
+FIBER_RPC_URL=http://127.0.0.1:8227 npm run fiber:compat-check</code></pre>
+            <p><code>fiber:compat-check</code> verifies seven unfunded RPC contracts (<code>node_info</code>, peers/channels, invoice create/parse/get/cancel, TTL expiry, UDT <code>udt_script</code>, wrong-currency rejection, and unknown payment hash handling). The adapter uses <code>node_info</code>, <code>list_peers</code>, <code>list_channels</code>, <code>new_invoice</code>, and <code>get_invoice</code> to build diagnostics and invoice lifecycle data.</p>
+            <h3>Inbound liquidity monitoring</h3>
+            <p>Set <code>FIBER_MIN_INBOUND_CKB</code> to warn, log state transitions, and export Prometheus gauges when the merchant node's CKB inbound liquidity drops below threshold. For cron jobs or watchdogs without Prometheus, run:</p>
+            <pre><code>FIBER_MIN_INBOUND_CKB=200 npm run fiber:inbound-check</code></pre>
           </section>
 
           <section id="node-ownership">
@@ -63,6 +67,7 @@ PAYER_FIBER_RPC_URL=http://127.0.0.1:8229 \
 npm run fiber:topology-check</code></pre>
             <p><code>GET /topology</code> and the SDK topology client inspect direct channels, shared counterparties, channel state, asset visibility, pending TLCs, and usable payer outbound capacity. The returned report includes blockers, warnings, next actions, and a fixture recommendation.</p>
             <div class="scenario"><p class="scenario-label">Scenario: direct channel has insufficient outbound liquidity</p><p>Readiness stays false before an invoice is paid. The response points to the topology and capacity blocker instead of returning a vague payment failure. A wallet can surface the next action without pretending the merchant has rejected the offer.</p></div>
+            <div class="callout callout-warning"><strong>Testnet bootnode routing note</strong><span>On Fiber <code>0.10.1</code> testnet, the newer WSS bootnodes (<code>onyxia.fiber.channel</code> and <code>thrall.fiber.channel</code>) add <code>0</code> inbound CKB on channels opened to them and sit in a graph component disconnected from the 191-node <code>CkbaNode-1</code> hub. For multi-hop testnet routing to the wider graph, connect and open a channel to <code>bottle.fiber.channel</code> (<code>CkbaNode-1</code>).</span></div>
           </section>
 
           <section id="route-check">
@@ -100,6 +105,11 @@ FIBER_FIXTURE_OPEN_DIRECT_CHANNEL=true npm run fiber:direct-channel-fixture</cod
 
           <section id="e2e">
             <h2>Live end-to-end checks</h2>
+            <p>To spin up verified local Fiber <code>v0.10.1</code> testnet nodes without Docker, fund them from the faucet, mint standard testnet xUDT (<code>TESTUDT</code>), and open ready direct CKB and token channels:</p>
+            <pre><code>npm run fiber:local -- setup
+npm run fiber:local -- fund
+npm run fiber:local -- mint-udt
+npm run fiber:local -- channel --udt TESTUDT</code></pre>
             <pre><code>RESOLVER_URL=http://127.0.0.1:8787 \
 MERCHANT_FIBER_RPC_URL=http://127.0.0.1:8227 \
 PAYER_FIBER_RPC_URL=http://127.0.0.1:8229 \

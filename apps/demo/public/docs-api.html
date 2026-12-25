@@ -71,6 +71,7 @@ content-type: application/json
                 <tr><td><code>GET|POST /operator/keys</code></td><td>List keys, or create a named key with a scope.</td><td><code>admin</code></td></tr>
                 <tr><td><code>DELETE /operator/keys/:key_id</code></td><td>Revoke a named key and the sessions opened with it.</td><td><code>admin</code></td></tr>
                 <tr><td><code>GET /diagnostics</code>, <code>GET /topology</code></td><td>Resolver, Fiber RPC, worker, and topology health.</td><td><code>read</code></td></tr>
+                <tr><td><code>GET /metrics</code></td><td>Prometheus metrics for invoice latency, Fiber RPC errors, sync lag, inbound liquidity, and webhook backlog.</td><td><code>read</code></td></tr>
                 <tr><td><code>GET /offers</code></td><td>List compact offer summaries for an operator console.</td><td><code>read</code></td></tr>
                 <tr><td><code>POST /offers</code></td><td>Register an offer the merchant signed.</td><td><code>manage</code></td></tr>
                 <tr><td><code>POST /demo/offers</code></td><td>Create a sample offer signed with a key the resolver generates. Demo mode only.</td><td><code>manage</code></td></tr>
@@ -88,6 +89,7 @@ content-type: application/json
                 <tr><td><code>POST /offers/:offer_id/webhooks/:webhook_id/rotate-secret</code></td><td>Rotate and reveal a replacement signing secret once.</td><td><code>manage</code></td></tr>
                 <tr><td><code>GET /offers/:offer_id/webhook-events</code></td><td>Inspect event and delivery attempt history.</td><td><code>read</code></td></tr>
                 <tr><td><code>GET /.well-known/fiberoffer/:username</code></td><td>Resolve a Fiber Address.</td><td>No</td></tr>
+                <tr><td><code>POST /fiber-addresses</code></td><td>Bind a Fiber Address username to an existing registered offer.</td><td><code>manage</code></td></tr>
               </tbody>
             </table>
           </section>
