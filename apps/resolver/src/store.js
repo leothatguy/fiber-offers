@@ -34,6 +34,13 @@ export class InMemoryOfferStore {
 
   async upsertOffer(offer, encodedOffer, options = {}) {
     await this.load();
+    if (options.username) {
+      const normalized = normalizeUsername(options.username);
+      const existing = this.state.usernames[normalized];
+      if (existing && existing.offer_id !== offer.offer_id) {
+        throw storeError("username is already bound to another offer", "USERNAME_ALREADY_CLAIMED", 409);
+      }
+    }
     const now = storeTime();
     const previous = this.state.offers[offer.offer_id];
     const entry = {
