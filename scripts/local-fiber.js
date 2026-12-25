@@ -10,6 +10,7 @@
 //   node scripts/local-fiber.js stop    [NAME...]
 //   node scripts/local-fiber.js status
 //   node scripts/local-fiber.js fund    [NAME...] [--min-ckb 2000] [--amount 10000]
+//   node scripts/local-fiber.js mint-udt [--name TESTUDT] [--amount 100000000000]
 //   node scripts/local-fiber.js channel [--amount 100000000000] [--udt RUSD]
 //   node scripts/local-fiber.js setup   [--version v0.10.1] [--amount 100000000000]
 //
@@ -17,6 +18,9 @@
 // FIBER_LOCAL_HOME), which git ignores. The nodes are test nodes: their keys
 // and key passwords are generated here and stored unencrypted beside them.
 // Never fund them with mainnet assets.
+import { secp256k1 } from "@noble/curves/secp256k1.js";
+import { blake2b } from "@noble/hashes/blake2.js";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, openSync } from "node:fs";
@@ -24,6 +28,7 @@ import { chmod, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
+import { ckbHash, ckbScriptHash, serializeCkbScript } from "../packages/protocol/src/ckb-script.js";
 
 const execFileAsync = promisify(execFile);
 const scriptPath = fileURLToPath(import.meta.url);
@@ -33,6 +38,25 @@ const TESTNET_CHAIN_HASH = "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d
 const DEFAULT_CKB_TESTNET_RPC_URL = "https://testnet.ckbapp.dev/";
 const DEFAULT_FAUCET_URL = "https://faucet-api.nervos.org/claim_events";
 const SHANNONS_PER_CKB = 100_000_000n;
+const CKB_HASH_PERSONALIZATION = new TextEncoder().encode("ckb-default-hash");
+const SECP256K1_CODE_HASH = "0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8";
+const SECP256K1_DEP_GROUP_TX_HASH = "0xf8de3bb47d055cdf460d93a2a6e1b05f7432f9777c8c474abf4eec1d4aee5d37";
+const XUDT_CODE_HASH = "0x1142755a044bf2ee358cba9f2da187ce928c91cd4dc8692ded0337efa677d21a";
+const XUDT_TYPE_ID_SCRIPT = {
+  code_hash: "0x00000000000000000000000000000000000000000000000000545950455f4944",
+  hash_type: "type",
+  args: "0x97d30b723c0b2c66e9cb8d4d0df4ab5d7222cbb00d4a9a2055ce2e5d7f0d8b0f"
+};
+const DEFAULT_XUDT_CODE_OUT_POINT = {
+  tx_hash: "0xed7d65b9ad3d99657e37c4285d585fea8a5fcaf58165d54dacf90243f911548b",
+  index: "0x0"
+};
+const DEFAULT_UDT_NAME = "TESTUDT";
+const DEFAULT_UDT_MINT_AMOUNT = "100000000000";
+const DEFAULT_UDT_AUTO_ACCEPT = "1000000000";
+const UDT_CELL_CAPACITY = 200n * SHANNONS_PER_CKB;
+const MIN_CHANGE_CAPACITY = 61n * SHANNONS_PER_CKB;
+const TX_FEE_SHANNONS = 100_000n;
 
 // Official x86_64 Linux builds, pinned by the SHA-256 GitHub publishes for each
 // asset. A download that does not match is discarded.
@@ -55,6 +79,7 @@ if (resolve(process.argv[1] ?? "") === scriptPath) {
       "rpc-port": { type: "string" },
       "p2p-port": { type: "string" },
       "min-ckb": { type: "string" },
+      name: { type: "string" },
       amount: { type: "string" },
       udt: { type: "string" },
       "timeout-ms": { type: "string" },
@@ -72,6 +97,7 @@ if (resolve(process.argv[1] ?? "") === scriptPath) {
     else if (command === "stop") await stop(names);
     else if (command === "status") await status();
     else if (command === "fund") await fund(names, flags);
+    else if (command === "mint-udt") await mintUdt(flags);
     else if (command === "channel") await openDirectChannel(flags);
     else if (command === "setup") await setup(flags);
     else throw new Error(`unknown command: ${command}`);
@@ -92,6 +118,7 @@ function usage() {
       "  stop    [NAME...]                      stop nodes",
       "  status                                 show each node's identity, peers and funding address",
       "  fund    [NAME...] [--min-ckb N]        top up testnet CKB via the Nervos faucet when below minimum",
+      "  mint-udt [--name N] [--amount N]       mint a testnet xUDT to payer and whitelist it on both nodes",
       "  channel [--amount N] [--udt NAME|JSON] connect payer to merchant, open channel and wait until ready",
       "  setup   [--version V] [--amount N]     init, start, fund both nodes, and open the direct CKB channel",
       `Releases: ${Object.keys(RELEASES).join(", ")} (default ${DEFAULT_VERSION}). Home: ${home}`
@@ -284,6 +311,408 @@ async function fund(selected, options = {}) {
     );
   }
   console.log(JSON.stringify(results, null, 2));
+}
+
+async function mintUdt(options = {}) {
+  const name = (options.name ?? DEFAULT_UDT_NAME).trim();
+  if (!/^[A-Za-z0-9_-]{1,24}$/.test(name)) {
+    throw new Error("--name must be 1-24 letters, digits, underscores or hyphens");
+  }
+  const targetAmount = positiveBigInt(options.amount ?? DEFAULT_UDT_MINT_AMOUNT, "--amount");
+  const timeoutMs = positiveInteger(options["timeout-ms"] ?? "120000", "--timeout-ms");
+  const ckbRpcUrl = process.env.CKB_TESTNET_RPC_URL ?? DEFAULT_CKB_TESTNET_RPC_URL;
+  const faucetUrl = process.env.FIBER_TESTNET_FAUCET_URL ?? DEFAULT_FAUCET_URL;
+
+  const nodes = await selectNodes(["merchant", "payer"]);
+  const [merchant, payer] = nodes;
+  for (const node of nodes) {
+    if (!(await runningPid(node))) {
+      throw new Error(`${node.name}: not running; start nodes first with: npm run fiber:local -- start`);
+    }
+  }
+  const payerInfo = await rpc(payer, "node_info");
+  if (payerInfo?.chain_hash && payerInfo.chain_hash.toLowerCase() !== TESTNET_CHAIN_HASH) {
+    throw new Error(`mint-udt refuses non-testnet chain ${payerInfo.chain_hash}`);
+  }
+  const payerLock = payerInfo?.default_funding_lock_script;
+  if (!payerLock) throw new Error("payer node_info did not include default_funding_lock_script");
+
+  const issuer = await loadOrCreateUdtIssuer();
+  const udtScript = issuer.udt_script;
+  let balance = await queryUdtBalance(ckbRpcUrl, payerLock, udtScript);
+  let minted = false;
+  let txHash;
+
+  if (balance < targetAmount) {
+    const mintAmount = targetAmount - balance;
+    await ensureNodeFunded({
+      name: "udt-issuer",
+      info: { chain_hash: TESTNET_CHAIN_HASH, default_funding_lock_script: issuer.lock_script },
+      minCkb: 400,
+      claimAmount: "10000",
+      timeoutMs,
+      ckbRpcUrl,
+      faucetUrl
+    });
+
+    const inputs = await collectPureCkbCells(ckbRpcUrl, issuer.lock_script, UDT_CELL_CAPACITY + MIN_CHANGE_CAPACITY + TX_FEE_SHANNONS);
+    const totalInput = inputs.reduce((sum, cell) => sum + BigInt(cell.output.capacity), 0n);
+    const xudtCodeOutPoint = await resolveXudtCodeOutPoint(ckbRpcUrl);
+    const change = totalInput - UDT_CELL_CAPACITY - TX_FEE_SHANNONS;
+    const outputs = [
+      { capacity: hexQuantity(change >= MIN_CHANGE_CAPACITY ? UDT_CELL_CAPACITY : totalInput - TX_FEE_SHANNONS), lock: payerLock, type: udtScript }
+    ];
+    const outputsData = [encodeU128Le(mintAmount)];
+    if (change >= MIN_CHANGE_CAPACITY) {
+      outputs.push({ capacity: hexQuantity(change), lock: issuer.lock_script, type: null });
+      outputsData.push("0x");
+    }
+
+    const rawTx = {
+      version: "0x0",
+      cell_deps: [
+        { out_point: { tx_hash: SECP256K1_DEP_GROUP_TX_HASH, index: "0x0" }, dep_type: "dep_group" },
+        { out_point: xudtCodeOutPoint, dep_type: "code" }
+      ],
+      header_deps: [],
+      inputs: inputs.map((cell) => ({ previous_output: cell.out_point, since: "0x0" })),
+      outputs,
+      outputs_data: outputsData
+    };
+    const rawTxHash = `0x${bytesToHex(ckbHash(serializeRawTransaction(rawTx)))}`;
+    const extraWitnesses = inputs.slice(1).map(() => new Uint8Array(0));
+    const signedWitness = signSecp256k1Witness(rawTxHash, hexToBytes(issuer.private_key_hex), extraWitnesses);
+    const signedTx = { ...rawTx, witnesses: [signedWitness, ...inputs.slice(1).map(() => "0x")] };
+
+    txHash = await ckbRpc(ckbRpcUrl, "send_transaction", [signedTx, "passthrough"]);
+    await waitForTransactionCommitted(ckbRpcUrl, txHash, timeoutMs);
+    balance = await queryUdtBalance(ckbRpcUrl, payerLock, udtScript);
+    minted = true;
+  }
+
+  let configUpdated = false;
+  for (const node of [merchant, payer]) {
+    const configPath = join(nodeDirectory(node.name), "config.yml");
+    const before = await readFile(configPath, "utf8");
+    const after = upsertUdtWhitelistYaml(before, {
+      name,
+      script: udtScript,
+      autoAcceptAmount: DEFAULT_UDT_AUTO_ACCEPT
+    });
+    if (after !== before) {
+      await writeFile(configPath, after);
+      configUpdated = true;
+    }
+  }
+  if (configUpdated) {
+    await stop(["merchant", "payer"]);
+    await start(["merchant", "payer"]);
+  }
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        name,
+        type_script_hash: issuer.udt_type_script_hash,
+        script: udtScript,
+        minted,
+        ...(txHash ? { tx_hash: txHash } : {}),
+        payer_udt_balance: balance.toString(),
+        config_updated: configUpdated
+      },
+      null,
+      2
+    )
+  );
+}
+
+async function loadOrCreateUdtIssuer() {
+  const issuerPath = join(home, "udt-issuer.json");
+  if (existsSync(issuerPath)) {
+    return JSON.parse(await readFile(issuerPath, "utf8"));
+  }
+  const privateKey = randomBytes(32);
+  const publicKey = secp256k1.getPublicKey(privateKey, true);
+  const lockArgs = `0x${bytesToHex(blake2b(publicKey, { dkLen: 32, personalization: CKB_HASH_PERSONALIZATION }).subarray(0, 20))}`;
+  const lockScript = { code_hash: SECP256K1_CODE_HASH, hash_type: "type", args: lockArgs };
+  const udtScript = { code_hash: XUDT_CODE_HASH, hash_type: "type", args: ckbScriptHash(lockScript) };
+  const issuer = {
+    private_key_hex: privateKey.toString("hex"),
+    lock_script: lockScript,
+    udt_script: udtScript,
+    udt_type_script_hash: ckbScriptHash(udtScript)
+  };
+  await mkdir(home, { recursive: true, mode: 0o700 });
+  await writeFile(issuerPath, `${JSON.stringify(issuer, null, 2)}\n`, { mode: 0o600 });
+  await chmod(issuerPath, 0o600);
+  return issuer;
+}
+
+async function resolveXudtCodeOutPoint(ckbRpcUrl) {
+  try {
+    const result = await ckbRpc(ckbRpcUrl, "get_cells", [
+      { script: XUDT_TYPE_ID_SCRIPT, script_type: "type" },
+      "asc",
+      "0x5"
+    ]);
+    const live = result?.objects?.[0]?.out_point;
+    if (live?.tx_hash) return live;
+  } catch {
+    // Fall back to the verified testnet xUDT code cell out_point.
+  }
+  return DEFAULT_XUDT_CODE_OUT_POINT;
+}
+
+async function queryUdtBalance(ckbRpcUrl, lockScript, typeScript) {
+  let cursor;
+  let total = 0n;
+  do {
+    const params = [
+      { script: lockScript, script_type: "lock", filter: { script: typeScript } },
+      "asc",
+      "0x64",
+      ...(cursor ? [cursor] : [])
+    ];
+    const result = await ckbRpc(ckbRpcUrl, "get_cells", params);
+    for (const cell of result?.objects ?? []) {
+      if (typeof cell.output_data === "string" && cell.output_data.length >= 34) {
+        total += decodeU128Le(cell.output_data);
+      }
+    }
+    cursor = result?.last_cursor && result.objects?.length > 0 ? result.last_cursor : undefined;
+  } while (cursor);
+  return total;
+}
+
+async function collectPureCkbCells(ckbRpcUrl, lockScript, neededShannons) {
+  const collected = [];
+  let total = 0n;
+  let cursor;
+  do {
+    const params = [
+      { script: lockScript, script_type: "lock" },
+      "asc",
+      "0x64",
+      ...(cursor ? [cursor] : [])
+    ];
+    const result = await ckbRpc(ckbRpcUrl, "get_cells", params);
+    for (const cell of result?.objects ?? []) {
+      if (cell.output?.type !== null || cell.output_data !== "0x") continue;
+      collected.push(cell);
+      total += BigInt(cell.output.capacity);
+      if (total >= neededShannons) return collected;
+    }
+    cursor = result?.last_cursor && result.objects?.length > 0 ? result.last_cursor : undefined;
+  } while (cursor);
+  throw new Error(`udt-issuer has only ${formatCkb(total)} CKB in plain cells; need ${formatCkb(neededShannons)} CKB`);
+}
+
+async function waitForTransactionCommitted(ckbRpcUrl, txHash, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await ckbRpc(ckbRpcUrl, "get_transaction", [txHash]);
+    const status = result?.tx_status?.status;
+    if (status === "committed") return result;
+    if (status === "rejected") {
+      throw new Error(`xUDT mint transaction ${txHash} was rejected: ${result?.tx_status?.reason ?? "unknown reason"}`);
+    }
+    await sleep(2000);
+  }
+  throw new Error(`xUDT mint transaction ${txHash} did not commit within ${timeoutMs}ms`);
+}
+
+async function ckbRpc(ckbRpcUrl, method, params, fetchImpl = fetch) {
+  const response = await fetchImpl(ckbRpcUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id: 1, jsonrpc: "2.0", method, params }),
+    signal: AbortSignal.timeout(15000)
+  });
+  const body = await response.json();
+  if (!response.ok || body.error) {
+    throw new Error(`CKB RPC ${method} failed: ${body.error?.message ?? `HTTP ${response.status}`}`);
+  }
+  return body.result;
+}
+
+export function encodeU128Le(amount) {
+  let value = BigInt(amount);
+  if (value < 0n || value >= (1n << 128n)) throw new Error("u128 amount out of range");
+  const bytes = new Uint8Array(16);
+  for (let index = 0; index < 16; index += 1) {
+    bytes[index] = Number(value & 0xffn);
+    value >>= 8n;
+  }
+  return `0x${bytesToHex(bytes)}`;
+}
+
+export function decodeU128Le(hex) {
+  const bytes = hexToBytes(String(hex).replace(/^0x/, ""));
+  if (bytes.length < 16) throw new Error("xUDT cell data must be at least 16 bytes");
+  let value = 0n;
+  for (let index = 15; index >= 0; index -= 1) {
+    value = (value << 8n) | BigInt(bytes[index]);
+  }
+  return value;
+}
+
+export function serializeRawTransaction(tx) {
+  return moleculeTable([
+    u32le(Number(tx.version)),
+    moleculeFixVec(tx.cell_deps.map(serializeCellDep)),
+    moleculeFixVec(tx.header_deps.map((hash) => hexToBytes(hash.replace(/^0x/, "")))),
+    moleculeFixVec(tx.inputs.map(serializeCellInput)),
+    moleculeDynVec(tx.outputs.map(serializeCellOutput)),
+    moleculeDynVec(tx.outputs_data.map((hex) => moleculeBytes(hexToBytes(hex.replace(/^0x/, "")))))
+  ]);
+}
+
+export function serializeWitnessArgs({ lock, inputType, outputType } = {}) {
+  const optional = (bytes) => (bytes ? moleculeBytes(bytes) : new Uint8Array(0));
+  return moleculeTable([optional(lock), optional(inputType), optional(outputType)]);
+}
+
+// Noble returns [recovery, ...r(32), ...s(32)]; CKB secp256k1_blake160 expects
+// [...r(32), ...s(32), recovery].
+export function signSecp256k1Witness(rawTxHashHex, privateKeyBytes, extraWitnesses = []) {
+  const zeroWitness = serializeWitnessArgs({ lock: new Uint8Array(65) });
+  const hasher = blake2b.create({ dkLen: 32, personalization: CKB_HASH_PERSONALIZATION });
+  hasher.update(hexToBytes(rawTxHashHex.replace(/^0x/, "")));
+  hasher.update(u64le(zeroWitness.length));
+  hasher.update(zeroWitness);
+  for (const extra of extraWitnesses) {
+    hasher.update(u64le(extra.length));
+    hasher.update(extra);
+  }
+  const digest = hasher.digest();
+  const rec = secp256k1.sign(digest, privateKeyBytes, { prehash: false, format: "recovered" });
+  const sig65 = concatBytes([rec.subarray(1), rec.subarray(0, 1)]);
+  return `0x${bytesToHex(serializeWitnessArgs({ lock: sig65 }))}`;
+}
+
+export function upsertUdtWhitelistYaml(configYaml, { name, script, autoAcceptAmount = DEFAULT_UDT_AUTO_ACCEPT }) {
+  const entry = [
+    `    - name: ${name}`,
+    "      script:",
+    `        code_hash: ${script.code_hash}`,
+    `        hash_type: ${script.hash_type}`,
+    `        args: ${script.args}`,
+    "      cell_deps:",
+    "        - type_id:",
+    `            code_hash: ${XUDT_TYPE_ID_SCRIPT.code_hash}`,
+    `            hash_type: ${XUDT_TYPE_ID_SCRIPT.hash_type}`,
+    `            args: ${XUDT_TYPE_ID_SCRIPT.args}`,
+    `      auto_accept_amount: ${autoAcceptAmount}`
+  ].join("\n");
+
+  const lines = configYaml.split(/\r?\n/);
+  const listStart = lines.findIndex((line) => /^  udt_whitelist:(\s*\[\s*\])?\s*$/.test(line));
+  if (listStart === -1) throw new Error("config.yml does not contain ckb.udt_whitelist");
+  lines[listStart] = "  udt_whitelist:";
+
+  let listEnd = listStart + 1;
+  while (listEnd < lines.length) {
+    const line = lines[listEnd];
+    if (line.trim() === "" || /^\s{4,}/.test(line)) listEnd += 1;
+    else break;
+  }
+  while (listEnd > listStart + 1 && lines[listEnd - 1].trim() === "") listEnd -= 1;
+
+  const existingStart = lines.findIndex(
+    (line, index) => index > listStart && index < listEnd && line === `    - name: ${name}`
+  );
+  if (existingStart !== -1) {
+    let existingEnd = existingStart + 1;
+    while (existingEnd < listEnd && !/^    - name: /.test(lines[existingEnd])) existingEnd += 1;
+    const before = lines.slice(0, existingStart);
+    const after = lines.slice(existingEnd);
+    return [...before, entry, ...after].join("\n");
+  }
+
+  const before = lines.slice(0, listEnd);
+  const after = lines.slice(listEnd);
+  return [...before, entry, ...after].join("\n");
+}
+
+function serializeCellDep(dep) {
+  const depType = { code: 0, dep_group: 1 }[dep.dep_type];
+  if (depType === undefined) throw new Error(`unsupported cell_dep type: ${dep.dep_type}`);
+  return concatBytes([
+    hexToBytes(dep.out_point.tx_hash.replace(/^0x/, "")),
+    u32le(Number(dep.out_point.index)),
+    new Uint8Array([depType])
+  ]);
+}
+
+function serializeCellInput(input) {
+  return concatBytes([
+    u64le(input.since),
+    hexToBytes(input.previous_output.tx_hash.replace(/^0x/, "")),
+    u32le(Number(input.previous_output.index))
+  ]);
+}
+
+function serializeCellOutput(output) {
+  return moleculeTable([
+    u64le(output.capacity),
+    serializeCkbScript(output.lock),
+    output.type ? serializeCkbScript(output.type) : new Uint8Array(0)
+  ]);
+}
+
+function moleculeBytes(bytes) {
+  return concatBytes([u32le(bytes.length), bytes]);
+}
+
+function moleculeFixVec(items) {
+  return concatBytes([u32le(items.length), ...items]);
+}
+
+function moleculeDynVec(items) {
+  let offset = 4 + items.length * 4;
+  const offsets = items.map((item) => {
+    const encoded = u32le(offset);
+    offset += item.length;
+    return encoded;
+  });
+  return concatBytes([u32le(offset), ...offsets, ...items]);
+}
+
+function moleculeTable(fields) {
+  return moleculeDynVec(fields);
+}
+
+function u32le(value) {
+  const bytes = new Uint8Array(4);
+  new DataView(bytes.buffer).setUint32(0, value, true);
+  return bytes;
+}
+
+function u64le(value) {
+  const bytes = new Uint8Array(8);
+  new DataView(bytes.buffer).setBigUint64(0, BigInt(value), true);
+  return bytes;
+}
+
+function concatBytes(parts) {
+  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+function hexQuantity(value) {
+  return `0x${BigInt(value).toString(16)}`;
+}
+
+function positiveBigInt(value, flag) {
+  if (!/^[1-9][0-9]*$/.test(String(value))) throw new Error(`${flag} must be a positive integer`);
+  return BigInt(value);
 }
 
 async function openDirectChannel(options = {}) {
