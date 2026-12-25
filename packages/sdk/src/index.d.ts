@@ -510,7 +510,7 @@ export class FiberOffersClient {
   ): Promise<InvoiceResolutionResponse>;
   /** Operator only: the resolver requires its API key. */
   bindFiberAddress(username: string, offerId: string): Promise<FiberAddressBinding>;
-  resolveFiberAddress(address: string): Promise<FiberAddressResponse>;
+  resolveFiberAddress(address: string, options?: { baseUrl?: string }): Promise<FiberAddressResponse>;
   /**
    * Operator only, and only on a resolver running with RESOLVER_DEMO_MODE=true:
    * the resolver generates the offer's key and signs for you. Use createOffer
@@ -560,6 +560,7 @@ export interface FiberRpcError extends Error {
 
 export class FiberRpcClient {
   url: string;
+  token?: string;
   username?: string;
   password?: string;
   fetchImpl: FetchLike;

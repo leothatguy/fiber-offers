@@ -14,9 +14,24 @@ npm run fiber:local -- start
 npm run fiber:local -- status    # identity, peers, channels, peer address, funding address
 npm run fiber:local -- fund      # claim testnet CKB from the Nervos faucet if below 2,000 CKB
 npm run fiber:local -- channel   # connect payer to merchant, open direct CKB channel, wait ready
+npm run fiber:local -- mint-udt  # mint standard CKB testnet xUDT (TESTUDT) to payer and whitelist on both nodes
+npm run fiber:local -- channel --udt TESTUDT # open direct TESTUDT channel from payer to merchant, wait ready
 npm run fiber:local -- setup     # init + start + fund + channel in one command
 npm run fiber:local -- stop
 ```
+
+For UDT testing, `mint-udt` uses the standard CKB testnet xUDT script
+(`code_hash: 0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb`,
+`hash_type: "type"`), not Stable++'s custom `RUSD` contract
+(`0x1142755a044bf2ee358cba9f2da187ce928c91cd4dc8692ded0337efa677d21a`). It
+persists an ephemeral funded issuer key in `.fiber-offers/local-fiber/udt-issuer.json`
+(gitignored, mode `0600`), mints `TESTUDT` to the payer node, and appends
+`TESTUDT` to `udt_cfg_infos` in both local `config.yml` files. Restart the
+nodes after whitelisting if they were already running, then open the direct
+channel with `npm run fiber:local -- channel --udt TESTUDT`. If `open_channel`
+triggers a slow `CkbChainActor` funding call and the first `node_info` poll
+times out, re-run `npm run fiber:local -- status` to confirm the channel
+reached `ChannelReady`.
 
 | Node | RPC | P2P |
 | --- | --- | --- |
@@ -334,7 +349,7 @@ npm run fiber:e2e-check
 | Case | What it proves |
 | --- | --- |
 | `reusable-ckb` | One offer is paid twice; the invoices and payment hashes differ; the payer's `get_payment` says `Success`, the merchant's `get_invoice` says `Paid`, and the resolver records `invoice_paid` |
-| `token-invoice` | A token invoice is minted with the token's type script, verified by the payer node against the offer, and settled when the payer holds a ready outbound UDT channel |
+| `token-invoice` | A token invoice is minted with the token's type script, verified by the payer node against the offer, and settled when the payer holds a ready outbound UDT channel (verified live with `TESTUDT` in `docs/evidence/live-fiber-run.json`) |
 | `single-use` | An unpaid invoice holds the offer, a lapsed one releases it, and payment uses it up |
 | `recurring-two-subscribers` | Two subscriptions each pay their own cycles and reach their own cap; a forged cycle request is refused |
 | `invoice-expiry` | An unpaid invoice becomes `Expired` on the node and `invoice_expired` in the resolver; the SDK refuses to pay it |
@@ -380,9 +395,6 @@ A full run makes nine payments of `FIBER_E2E_AMOUNT` and takes about a minute.
 
 ### What the live run does not cover yet
 
-- **Settling a token payment.** A token invoice is minted and the payer node
-  verifies it (and settles it automatically when a ready outbound UDT channel
-  exists), but the local payer node currently has no funded RUSD channel.
 - **A node whose RPC requires a token.** Access with a Biscuit token was
   checked once by hand ([Fiber RPC Access](deployment.md#fiber-rpc-access)); it
   is not a case of the repeatable run.
@@ -395,6 +407,11 @@ A full run makes nine payments of `FIBER_E2E_AMOUNT` and takes about a minute.
   `CkbaNode-1` (`bottle.fiber.channel`) to the hosted merchant are recorded
   separately in
   [`docs/evidence/outside-wallet-hosted-run.json`](evidence/outside-wallet-hosted-run.json).
+  Note on testnet peers (`F-070`): the newer WSS bootnodes `onyxia.fiber.channel`
+  and `thrall.fiber.channel` add `0` inbound CKB on channels opened to them and
+  sit disconnected from the 191-node `CkbaNode-1` component; connect and open
+  channels through `bottle.fiber.channel` (`CkbaNode-1`) for multi-hop testnet
+  routing.
 - **Funded payments in continuous integration.** Paying real invoices needs
   funded nodes, so `npm run fiber:e2e-check` stays a local command with its
   transcript committed. Unfunded RPC contract checks run weekly against the

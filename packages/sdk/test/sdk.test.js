@@ -2619,3 +2619,34 @@ test("only an outage sends a request on to an offer's next resolver", () => {
   assert.equal(isResolverOutage(undefined), false);
   assert.equal(isResolverOutage(new Error("anything else")), false);
 });
+
+test("preparePayment rejects mismatched resolver for hybrid encoded offer before fetching pq_proof", async () => {
+  let fetches = 0;
+  const hybridKeys = generateOfferKeyPair({ postQuantum: true });
+  const offer = createSignedOffer(
+    {
+      node_id: `02${"c".repeat(64)}`,
+      public_key: hybridKeys.publicKeyPem,
+      resolver_url: "https://honest.merchant.example",
+      network: "testnet",
+      assets: [{ asset_type: "ckb", symbol: "CKB" }],
+      amount_min: "1000",
+      amount_max: "1000"
+    },
+    hybridKeys.privateKeyPem
+  );
+  const encoded = encodeOffer(offer);
+  const resolverClient = new FiberOffersClient({
+    resolverUrl: "https://wrong.example",
+    fetchImpl: async () => {
+      fetches += 1;
+      throw new Error("should not fetch pq_proof from a mismatched resolver");
+    }
+  });
+  const flow = new FiberPaymentFlowClient({ resolverClient });
+  const result = await flow.preparePayment(encoded, { amount: "1000", asset: { asset_type: "ckb", symbol: "CKB" } });
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "resolver_mismatch");
+  assert.equal(result.failure.code, "RESOLVER_URL_MISMATCH");
+  assert.equal(fetches, 0);
+});

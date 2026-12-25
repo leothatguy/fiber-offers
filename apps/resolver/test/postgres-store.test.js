@@ -193,6 +193,13 @@ test("PostgreSQL webhook outbox honors subscriptions and explicit targets", { sk
   assert.equal((await replica.getWebhook(offer.offer_id, paid.id)).secret, "postgres-webhook-secret");
 });
 
+test("PostgreSQL bindUsername returns 404 OFFER_NOT_FOUND for unknown offer", { skip: !enabled }, async () => {
+  await assert.rejects(
+    () => primary.bindUsername("ghost-address", `0x${"f".repeat(64)}`),
+    (error) => error.code === "OFFER_NOT_FOUND" && error.status === 404
+  );
+});
+
 function signedOffer(extra = {}) {
   const keys = generateOfferKeyPair();
   return createSignedOffer(

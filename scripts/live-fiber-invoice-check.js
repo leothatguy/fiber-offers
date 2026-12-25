@@ -32,9 +32,11 @@ try {
   }
 
   stage = "new_invoice";
+  const network = probe.node?.network ?? process.env.FIBER_NETWORK ?? "testnet";
   const invoice = await adapter.createInvoice({
     offer: {
-      offer_id: "live-fiber-invoice-check",
+      offer_id: `0x${"0".repeat(64)}`,
+      network,
       description
     },
     amount,
@@ -60,6 +62,7 @@ try {
         ok: true,
         mode: invoice.mode,
         mocked: invoice.mocked,
+        network,
         rpc_url: process.env.FIBER_RPC_URL,
         amount,
         invoice_prefix: invoice.invoice.slice(0, 24),

@@ -470,3 +470,69 @@ function response(body, status = 200) {
     headers: { "content-type": "application/json" }
   });
 }
+
+test("CLI init writes .gitignore inside custom --keys-dir without touching cwd", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "fiber-offers-cli-custom-keys-"));
+  await main(["init", "--keys-dir", "my-keys"], { cwd, stdout: captureOutput() });
+  assert.equal(await readFile(join(cwd, "my-keys/.gitignore"), "utf8"), "*\n");
+  await assert.rejects(() => readFile(join(cwd, ".gitignore"), "utf8"), { code: "ENOENT" });
+});
+
+test("CLI doctor prints structured diagnostics when resolver /health answers 503", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "fiber-offers-cli-doctor-503-"));
+  const resolverUrl = "https://offers.merchant.example";
+  const fiberRpcUrl = "http://127.0.0.1:9227";
+  const nodeId = `02${"c".repeat(64)}`;
+  const output = captureOutput();
+  const fetchImpl = async (url) => {
+    if (url === `${resolverUrl}/health`) {
+      return response({ ok: false, dependencies: { invoice_source: { ok: false, node_id: nodeId } } }, 503);
+    }
+    return response({ jsonrpc: "2.0", id: "1", result: { pubkey: nodeId, peers_count: "0x0", channel_count: "0x0" } });
+  };
+  await assert.rejects(
+    () => main(["doctor", "--resolver-url", resolverUrl, "--fiber-rpc-url", fiberRpcUrl, "--api-key", "k", "--env-file", join(cwd, "none.env")], { cwd, stdout: output, fetchImpl }),
+    { code: "DOCTOR_CHECK_FAILED" }
+  );
+  const report = JSON.parse(output.value);
+  assert.equal(report.resolver_healthy, false);
+  assert.equal(report.same_node, true);
+});
+
+test("CLI list follows next_cursor across pages and register accepts --username", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "fiber-offers-cli-pages-"));
+  const resolverUrl = "https://offers.merchant.example";
+  const fiberRpcUrl = "http://127.0.0.1:9227";
+  const nodeId = `02${"d".repeat(64)}`;
+  const seenUsernames = [];
+  let createdOfferId;
+  const fetchImpl = async (url, options = {}) => {
+    if (url === fiberRpcUrl) return response({ jsonrpc: "2.0", id: "1", result: { pubkey: nodeId } });
+    if (url === `${resolverUrl}/offers` && (options.method ?? "GET") === "GET") {
+      return response({ offers: [{ offer_id: "0x1" }], next_cursor: "page2" });
+    }
+    if (url === `${resolverUrl}/offers?cursor=page2` && (options.method ?? "GET") === "GET") {
+      return response({ offers: [{ offer_id: "0x2" }] });
+    }
+    if (url === `${resolverUrl}/offers` && options.method === "POST") {
+      const body = JSON.parse(options.body);
+      seenUsernames.push(body.username);
+      const offer = decodeOffer(body.encoded_offer);
+      return response({ offer_id: offer.offer_id, pq_proof: body.pq_proof, payment_link: `${resolverUrl}/pay/${offer.offer_id}` }, 201);
+    }
+    return response({ error: { code: "NOT_FOUND", message: `unexpected ${url}` } }, 404);
+  };
+  const common = ["--resolver-url", resolverUrl, "--fiber-rpc-url", fiberRpcUrl, "--api-key", "k", "--env-file", join(cwd, "none.env")];
+
+  const listOutput = captureOutput();
+  await main(["list", ...common], { cwd, stdout: listOutput, fetchImpl });
+  const listed = JSON.parse(listOutput.value);
+  assert.equal(listed.count, 2);
+  assert.deepEqual(listed.offers.map((o) => o.offer_id), ["0x1", "0x2"]);
+
+  const createOutput = captureOutput();
+  await main(["create", ...common, "--local-only", "--description", "Override name", "--amount", "1000"], { cwd, stdout: createOutput, fetchImpl });
+  createdOfferId = JSON.parse(createOutput.value).offer_id;
+  await main(["register", createdOfferId, ...common, "--username", "override-shop"], { cwd, stdout: captureOutput(), fetchImpl });
+  assert.deepEqual(seenUsernames, ["override-shop"]);
+});
