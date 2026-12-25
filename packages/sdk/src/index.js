@@ -665,7 +665,7 @@ export class FiberOffersClient {
       method: options.method ?? "GET",
       headers: {
         accept: "text/csv, text/plain",
-        ...authHeaders(this.apiKey)
+        ...(baseUrl === this.resolverUrl ? authHeaders(this.apiKey) : {})
       }
     });
 
