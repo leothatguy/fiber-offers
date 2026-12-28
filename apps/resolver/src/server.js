@@ -3170,14 +3170,21 @@ function offerListItem(entry, origin, username = undefined, options = {}) {
 
 // The node this resolver issues invoices from. The adapter reuses a recent
 // answer; `fresh` makes it ask the node now.
+//
+// A node that cannot be asked who it is fails the request the way a failed
+// invoice does (specification 7.2), because it is the same node failing in the
+// same way: one that cannot be reached is worth trying again, and one that
+// refuses the resolver's credentials is not.
 async function configuredNodeIdentity(context, options = {}) {
   if (typeof context.invoiceAdapter.getNodeIdentity !== "function") return undefined;
   try {
     return await context.invoiceAdapter.getNodeIdentity(options);
   } catch (error) {
     if (!context.enforceNodeOwnership) return undefined;
-    throw httpError(503, "FIBER_NODE_ID_UNAVAILABLE", "recipient node identity is temporarily unavailable", {
-      cause_code: error.code
+    const failure = classifyInvoiceFailure(error);
+    throw httpError(failure.status, failure.code, failure.message, {
+      retryable: failure.retryable,
+      ...(failure.cause_code !== undefined ? { cause_code: failure.cause_code } : {})
     });
   }
 }

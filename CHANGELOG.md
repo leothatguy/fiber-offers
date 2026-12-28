@@ -161,6 +161,11 @@ Read this before upgrading. Each item says who it affects.
 
 - Invoices are created with the network's real currency, the token's type
   script and an expiry; permanent node errors are no longer reported as `503`.
+- A resolver whose node refused its token outright, because the token was
+  missing or signed with another key, answered `503 FIBER_NODE_ID_UNAVAILABLE`
+  as if the node were briefly down. It now answers `502 FIBER_RPC_UNAUTHORIZED`,
+  not retryable, and a node that cannot be reached answers
+  `503 RECIPIENT_UNAVAILABLE` on every path, as the specification says.
 - A single-use offer could be exhausted by anyone requesting invoices; a
   recurring offer's caps could be spent by anyone.
 - The SDK paid invoices it had not checked against the offer.

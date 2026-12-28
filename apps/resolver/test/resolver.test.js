@@ -1817,6 +1817,72 @@ test("tells payers whether an invoice failure is worth retrying", async () => {
   }, { invoiceAdapter });
 });
 
+test("a node that cannot say who it is fails a request the way a failed invoice does", async () => {
+  const nodeId = "02" + "c".repeat(64);
+  // node_info is the first thing a resolver asks its node, to check that an
+  // offer is this node's. A node with token authentication refuses even that
+  // when the token is missing or was signed with another key.
+  let nodeInfo = async () => rpcResult({ pubkey: nodeId });
+  const invoiceAdapter = new FiberRpcInvoiceAdapter({
+    url: "http://fiber.test",
+    timeoutMs: 1000,
+    // Ask the node every time, as a resolver does once its answer is 30 seconds old.
+    nodeInfoTtlMs: 0,
+    fetchImpl: async (_url, init) => {
+      const { method } = JSON.parse(init.body);
+      if (method === "node_info") return nodeInfo();
+      return rpcResult({ invoice_address: "fibt1identity", invoice: { data: { payment_hash: "0x" + "4".repeat(64) } } });
+    }
+  });
+
+  await withServer(async (baseUrl) => {
+    // A classical offer, so that registering it again needs nothing but the offer.
+    const created = await postJson(`${baseUrl}/demo/offers`, { amount: "1000", post_quantum: false });
+    const invoiceUrl = `${baseUrl}/offers/${created.body.offer_id}/invoice`;
+    const request = { amount: "1000", asset: { asset_type: "ckb", symbol: "CKB" } };
+
+    nodeInfo = async () => rpcFailure(-32999, "Unauthorized");
+    const tokenRefused = await postJson(invoiceUrl, request);
+    const registration = await postJson(`${baseUrl}/offers`, { encoded_offer: created.body.encoded_offer });
+
+    nodeInfo = async () => new Response("Forbidden", { status: 403 });
+    const proxyRefused = await postJson(invoiceUrl, request);
+
+    nodeInfo = async () => {
+      throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+    };
+    const unreachable = await postJson(invoiceUrl, request);
+
+    nodeInfo = async () => rpcResult({ version: "0.10.1" });
+    const noIdentity = await postJson(invoiceUrl, request);
+
+    nodeInfo = async () => rpcResult({ pubkey: nodeId });
+    const recovered = await postJson(invoiceUrl, request);
+
+    // Refused credentials will go on being refused: not worth a retry.
+    for (const refused of [tokenRefused, registration, proxyRefused]) {
+      assert.equal(refused.status, 502);
+      assert.equal(refused.body.error.code, "FIBER_RPC_UNAUTHORIZED");
+      assert.equal(refused.body.error.details.retryable, false);
+    }
+    assert.equal(tokenRefused.body.error.details.cause_code, "-32999");
+
+    // A node that is down, or answers without its identity, may be back.
+    for (const down of [unreachable, noIdentity]) {
+      assert.equal(down.status, 503);
+      assert.equal(down.body.error.code, "RECIPIENT_UNAVAILABLE");
+      assert.equal(down.body.error.details.retryable, true);
+    }
+    assert.equal(unreachable.body.error.details.cause_code, "FIBER_RPC_UNREACHABLE");
+    assert.equal(noIdentity.body.error.details.cause_code, "FIBER_NODE_ID_UNAVAILABLE");
+
+    assert.equal(recovered.status, 201);
+    // None of the failures left a resolution behind.
+    const resolutions = await getJson(`${baseUrl}/offers/${created.body.offer_id}/resolutions`);
+    assert.equal(resolutions.body.resolutions.length, 1);
+  }, { invoiceAdapter });
+});
+
 test("a hung Fiber node times out instead of holding the offer's invoice lock", async () => {
   const nodeId = "02" + "b".repeat(64);
   let hang = true;

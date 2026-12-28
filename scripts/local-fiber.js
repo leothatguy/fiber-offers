@@ -33,7 +33,7 @@ import { ckbHash, ckbScriptHash, serializeCkbScript } from "../packages/protocol
 const execFileAsync = promisify(execFile);
 const scriptPath = fileURLToPath(import.meta.url);
 const repoRoot = resolve(dirname(scriptPath), "..");
-const home = resolve(process.env.FIBER_LOCAL_HOME ?? join(repoRoot, ".fiber-offers/local-fiber"));
+export const home = resolve(process.env.FIBER_LOCAL_HOME ?? join(repoRoot, ".fiber-offers/local-fiber"));
 const TESTNET_CHAIN_HASH = "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606";
 const DEFAULT_CKB_TESTNET_RPC_URL = "https://testnet.ckbapp.dev/";
 const DEFAULT_FAUCET_URL = "https://faucet-api.nervos.org/claim_events";
@@ -60,7 +60,7 @@ const TX_FEE_SHANNONS = 100_000n;
 
 // Official x86_64 Linux builds, pinned by the SHA-256 GitHub publishes for each
 // asset. A download that does not match is discarded.
-const DEFAULT_VERSION = "v0.10.1";
+export const DEFAULT_VERSION = "v0.10.1";
 const RELEASES = {
   "v0.10.1": "a60206ba5f7056ba939cb889c9468f9892f9279c4e735ff3cdd555a692586bd7",
   "v0.9.1": "6425bc90ce971a5b8f10bd93667227cc932ee2e50a70f584e2c07590ce446d0d"
@@ -155,7 +155,7 @@ async function install(version) {
 
 // curl when it is available (much faster than Node's fetch on some links),
 // otherwise fetch. The caller verifies the checksum either way.
-async function download(url, destination) {
+export async function download(url, destination) {
   try {
     await execFileAsync("curl", [
       "--fail", "--location", "--silent", "--show-error",
@@ -193,17 +193,7 @@ async function createNode({ name, rpcPort, p2pPort, version }) {
     return;
   }
   const template = await readFile(join(releaseDirectory(version), "config/testnet/config.yml"), "utf8");
-  // Loopback only: these nodes dial out to the testnet but accept no inbound
-  // connections and do not announce an address.
-  const config = replaceOnce(
-    replaceOnce(
-      replaceOnce(template, /listening_addr: "\/ip4\/0\.0\.0\.0\/tcp\/\d+"/, `listening_addr: "/ip4/127.0.0.1/tcp/${p2pPort}"`),
-      /listening_addr: "127\.0\.0\.1:\d+"/,
-      `listening_addr: "127.0.0.1:${rpcPort}"`
-    ),
-    /announce_listening_addr: true/,
-    "announce_listening_addr: false"
-  );
+  const config = localNodeConfig(template, { rpcPort, p2pPort });
 
   await mkdir(join(directory, "ckb"), { recursive: true, mode: 0o700 });
   await writeFile(join(directory, "config.yml"), config);
@@ -214,6 +204,33 @@ async function createNode({ name, rpcPort, p2pPort, version }) {
   await writeFile(join(directory, "node.json"), `${JSON.stringify({ name, version, rpcPort, p2pPort }, null, 2)}\n`);
   await chmod(directory, 0o700);
   console.log(`${name}: created (Fiber ${version}, RPC 127.0.0.1:${rpcPort}, P2P 127.0.0.1:${p2pPort})`);
+}
+
+// A release's testnet configuration, for a node on this machine. Loopback
+// only: the node dials out to the testnet but accepts no inbound connections
+// and does not announce an address. With `biscuitPublicKey`
+// ("ed25519/<64 hex>") its RPC asks every caller for a Biscuit token signed by
+// that key, as a production node's does.
+export function localNodeConfig(template, { rpcPort, p2pPort, biscuitPublicKey }) {
+  const config = replaceOnce(
+    replaceOnce(
+      replaceOnce(template, /listening_addr: "\/ip4\/0\.0\.0\.0\/tcp\/\d+"/, `listening_addr: "/ip4/127.0.0.1/tcp/${p2pPort}"`),
+      /listening_addr: "127\.0\.0\.1:\d+"/,
+      `listening_addr: "127.0.0.1:${rpcPort}"`
+    ),
+    /announce_listening_addr: true/,
+    "announce_listening_addr: false"
+  );
+  if (biscuitPublicKey === undefined) return config;
+  if (!/^ed25519\/[0-9a-f]{64}$/.test(biscuitPublicKey)) {
+    throw new Error("biscuitPublicKey must be ed25519/ followed by 64 hex characters");
+  }
+  // Beside the RPC's own listening address, in the same section.
+  return replaceOnce(
+    config,
+    new RegExp(`^([ \\t]+)listening_addr: "127\\.0\\.0\\.1:${rpcPort}"$`, "m"),
+    `$1listening_addr: "127.0.0.1:${rpcPort}"\n$1biscuit_public_key: "${biscuitPublicKey}"`
+  );
 }
 
 async function start(selected) {
@@ -992,7 +1009,7 @@ function port(value, flag) {
   return parsed;
 }
 
-function releaseDirectory(version) {
+export function releaseDirectory(version) {
   return join(home, "releases", version);
 }
 

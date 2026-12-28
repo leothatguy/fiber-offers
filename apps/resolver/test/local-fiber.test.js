@@ -10,6 +10,7 @@ import {
   encodeU128Le,
   ensureNodeFunded,
   extractPeerId,
+  localNodeConfig,
   serializeRawTransaction,
   serializeWitnessArgs,
   signSecp256k1Witness,
@@ -218,6 +219,47 @@ test("upsertUdtWhitelistYaml preserves RUSD and updates TESTUDT idempotently", (
   assert.match(updated, new RegExp(scriptB.args));
   assert.doesNotMatch(updated, new RegExp(scriptA.args));
   assert.match(updated, /services:\n  - fiber/);
+});
+
+// The lines of a release's config.yml that localNodeConfig rewrites.
+const RELEASE_CONFIG = [
+  "fiber:",
+  '  listening_addr: "/ip4/0.0.0.0/tcp/8228"',
+  "  announce_listening_addr: true",
+  "",
+  "rpc:",
+  "  # By default RPC only binds to localhost.",
+  '  listening_addr: "127.0.0.1:8227"',
+  "",
+  "ckb:",
+  '  rpc_url: "https://testnet.ckbapp.dev/"',
+  ""
+].join("\n");
+
+test("localNodeConfig keeps a node on loopback, on its own ports, unannounced", () => {
+  const config = localNodeConfig(RELEASE_CONFIG, { rpcPort: 18227, p2pPort: 18228 });
+  assert.match(config, /^  listening_addr: "\/ip4\/127\.0\.0\.1\/tcp\/18228"$/m);
+  assert.match(config, /^  listening_addr: "127\.0\.0\.1:18227"$/m);
+  assert.match(config, /^  announce_listening_addr: false$/m);
+  assert.doesNotMatch(config, /biscuit_public_key|0\.0\.0\.0/);
+});
+
+test("localNodeConfig gives the RPC a Biscuit public key, in the rpc section", () => {
+  const key = `ed25519/${"ab".repeat(32)}`;
+  const config = localNodeConfig(RELEASE_CONFIG, { rpcPort: 18227, p2pPort: 18228, biscuitPublicKey: key });
+  assert.ok(
+    config.includes(`rpc:\n  # By default RPC only binds to localhost.\n  listening_addr: "127.0.0.1:18227"\n  biscuit_public_key: "${key}"\n\nckb:`),
+    config
+  );
+  // Only a key in the form Fiber reads is written.
+  for (const bad of ["", "ed25519/abc", `ed25519-private/${"ab".repeat(32)}`, `${"ab".repeat(32)}`, `ed25519/${"AB".repeat(32)}`]) {
+    assert.throws(() => localNodeConfig(RELEASE_CONFIG, { rpcPort: 18227, p2pPort: 18228, biscuitPublicKey: bad }), /biscuitPublicKey/, bad);
+  }
+});
+
+test("localNodeConfig stops when a release's config has changed shape", () => {
+  const changed = RELEASE_CONFIG.replace('listening_addr: "127.0.0.1:8227"', 'listen: "127.0.0.1:8227"');
+  assert.throws(() => localNodeConfig(changed, { rpcPort: 18227, p2pPort: 18228 }), /release config no longer contains/);
 });
 
 function jsonResponse(body, status = 200) {

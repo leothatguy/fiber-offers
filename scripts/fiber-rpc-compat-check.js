@@ -4,6 +4,13 @@
 // because it needs no funds, no channels, and no private keys.
 //
 //   FIBER_RPC_URL=http://127.0.0.1:8227 npm run fiber:compat-check
+//
+// One contract is about who may call what: the token the deployment guide
+// gives a resolver. That check starts a second, throwaway node of the same
+// release whose RPC asks for a token (scripts/guarded-fiber-node.js). It runs
+// where that release and the Biscuit CLI are installed, and is reported as
+// skipped where they are not. With FIBER_GUARDED_FNN_DIR set, as in CI, it must
+// run: a missing release or CLI then fails it.
 import { randomBytes } from "node:crypto";
 import {
   ckbScriptHash,
@@ -18,6 +25,7 @@ import {
   networkForChainHash,
   verifyInvoiceForOffer
 } from "../packages/sdk/src/index.js";
+import { biscuitProgram, fnnDirectory, RESOLVER_TOKEN_FACTS, resolverTokenScope, startGuardedNode } from "./guarded-fiber-node.js";
 
 const rpcUrl = process.env.FIBER_RPC_URL ?? process.env.MERCHANT_FIBER_RPC_URL ?? "http://127.0.0.1:8227";
 const rpc = new FiberRpcClient({
@@ -198,6 +206,55 @@ try {
     }
     assertCond(rejected, "get_payment rejected unknown hash");
     return { error: message };
+  });
+
+  await runCheck("token-permissions", "A node that asks for a token gives the resolver's token its five methods and nothing else", async () => {
+    // Named explicitly, the release must be usable; found by itself, a check
+    // that cannot run here is skipped.
+    const required = Boolean(process.env.FIBER_GUARDED_FNN_DIR);
+    const fnn = fnnDirectory(`v${info.version}`);
+    if (!fnn) {
+      assertCond(!required, "FIBER_GUARDED_FNN_DIR holds fnn and config/testnet/config.yml");
+      return { skipped: true, reason: `no Fiber ${info.version} release here to start a token-protected node from` };
+    }
+    if (!biscuitProgram()) {
+      assertCond(!required, "the Biscuit CLI is installed (npm run fiber:guarded -- install)");
+      return { skipped: true, reason: "the Biscuit CLI is not installed (npm run fiber:guarded -- install)" };
+    }
+
+    const node = await startGuardedNode({ fnn });
+    try {
+      // What the node allows the token and what it refuses, asked directly.
+      const scope = await resolverTokenScope(node);
+      assertCond(scope.problems.length === 0, "the node treats the token as the deployment guide says", scope.problems);
+
+      // The five methods with real requests, as the resolver makes them.
+      const guarded = new FiberRpcClient({ url: node.rpcUrl, token: scope.token });
+      const [guardedInfo, peers, channels] = await Promise.all([
+        guarded.call("node_info", []),
+        guarded.call("list_peers", []),
+        guarded.call("list_channels", [{}])
+      ]);
+      assertCond(typeof guardedInfo?.pubkey === "string", "node_info answers the token");
+      assertCond(Array.isArray(peers?.peers) && Array.isArray(channels?.channels), "list_peers and list_channels answer the token");
+      const created = await guarded.call("new_invoice", [
+        { amount: "0x5f5e100", currency, description: "token permissions check", expiry: "0x3c" }
+      ]);
+      const paymentHash = created?.invoice?.data?.payment_hash;
+      assertCond(typeof paymentHash === "string", "new_invoice answers the token");
+      const open = await guarded.call("get_invoice", [{ payment_hash: paymentHash }]);
+      assertCond(open?.status === "Open", "get_invoice answers the token", open?.status);
+
+      return {
+        node: { version: guardedInfo.version, commit_hash: guardedInfo.commit_hash, rpc_asks_for_token: true },
+        token_facts: [...RESOLVER_TOKEN_FACTS],
+        refused_to_the_token: scope.refused_to_the_token,
+        refused_without_each_fact: scope.refused_without_each_fact,
+        refused_without_a_valid_token: scope.refused_without_a_valid_token
+      };
+    } finally {
+      await node.stop();
+    }
   });
 
   const failed = checks.filter((item) => item.status === "failed").length;

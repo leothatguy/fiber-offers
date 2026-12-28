@@ -1185,15 +1185,26 @@ read("channels");
    where `resolver.bc` holds the five lines above.
 4. Set `FIBER_RPC_TOKEN=<token>` for the resolver and the worker.
 
-Checked against Fiber `v0.10.1`: with this token the resolver creates and
-tracks invoices and reports diagnostics, while `send_payment`, `get_payment`,
-`open_channel`, `shutdown_channel`, `connect_peer` and `graph_nodes` are refused
-with JSON-RPC error `-32999 Unauthorized`. `write("invoices")` also covers
-`cancel_invoice` and `settle_invoice`; Fiber has no narrower permission.
+With this token the resolver creates and tracks invoices and reports
+diagnostics, while `send_payment`, `get_payment`, `open_channel`,
+`shutdown_channel`, `connect_peer` and `graph_nodes` are refused with JSON-RPC
+error `-32999 Unauthorized`. Each of the five permissions is needed: without
+one, the node refuses the method that asks for it. `write("invoices")` also
+covers `cancel_invoice` and `settle_invoice`; Fiber has no narrower permission.
 
-If the node refuses the token, invoice requests fail with
-`502 FIBER_RPC_UNAUTHORIZED` (not retryable) and `GET /diagnostics` shows the
-node as unreachable with cause `-32999`.
+This section is checked against a real node, on Fiber `v0.10.1` and then on
+each new release. The live end-to-end run and `npm run fiber:compat-check`
+each start a node with `rpc.biscuit_public_key`, sign tokens as above, and
+hold the node and the resolver to what is written here
+([Live Fiber Testing](live-fiber-testing.md#a-node-that-asks-for-a-token)).
+The compatibility check runs weekly against the newest Fiber release.
+
+If the node refuses the resolver's token, the request that needed the node
+fails with `502 FIBER_RPC_UNAUTHORIZED` (not retryable): an invoice request, or
+registering an offer, which asks the node who it is. That is so whether the
+token is missing, signed with another key, or lacks the one permission the
+call needs. A token refused outright also shows in `GET /diagnostics`, as a
+node that is unreachable with cause `-32999`.
 
 `FIBER_RPC_USERNAME` and `FIBER_RPC_PASSWORD` send HTTP Basic credentials
 instead, for a node behind a proxy that checks them. A Fiber node itself does
