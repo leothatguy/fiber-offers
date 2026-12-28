@@ -46,9 +46,11 @@ the nodes, so treat them as test nodes and never fund them with mainnet assets.
 
 Without funds the nodes already answer everything the resolver needs to mint
 and read invoices (`node_info`, `new_invoice`, `parse_invoice`, `get_invoice`,
-`cancel_invoice`). Run `npm run fiber:compat-check` to verify all seven RPC
-contracts against any unfunded node; `.github/workflows/fiber-compatibility.yml`
-runs this check weekly against the latest upstream Fiber release.
+`cancel_invoice`). Run `npm run fiber:compat-check` to verify the RPC contracts
+against any unfunded node: seven about the calls themselves, and one about who
+may make them ([a node that asks for a token](#a-node-that-asks-for-a-token)).
+`.github/workflows/fiber-compatibility.yml` runs this check weekly against the
+latest upstream Fiber release.
 To send a real payment, the payer needs a channel to the merchant: run
 `npm run fiber:local -- fund` (or send testnet CKB from the
 [Nervos faucet](https://faucet.nervos.org) to each node's `funding_address`
@@ -62,6 +64,31 @@ npm run fiber:local -- add merchant-09 --version v0.9.1 --rpc-port 8327 --p2p-po
 
 Pinned releases: `v0.10.1` (default) and `v0.9.1`, x86_64 Linux. On another
 platform, install `fnn` yourself and point `FIBER_RPC_URL` at it.
+
+### A node that asks for a token
+
+A production node checks every RPC call against a Biscuit token
+([Fiber RPC Access](deployment.md#fiber-rpc-access)); the two local nodes do
+not. `scripts/guarded-fiber-node.js` starts a third node that does, so the
+token the guide gives a resolver can be tried against a real node:
+
+```bash
+npm run fiber:guarded -- install   # once: the official Biscuit CLI, checked by SHA-256
+npm run fiber:guarded -- start     # runs until Ctrl-C
+```
+
+`start` prints the node's RPC address and a token holding exactly the guide's
+five permissions, ready for `FIBER_RPC_URL` and `FIBER_RPC_TOKEN`. The node is
+new each time: a fresh CKB key with no funds, no channels, a fresh Biscuit key
+pair, and two free loopback ports. It runs from a temporary directory that is
+removed when it stops. It uses the Fiber release `fiber:local` installed, and
+signs tokens with the Biscuit CLI as the guide tells an operator to. The CLI's
+pinned build is x86_64 Linux, version `0.6.0`, built on the `biscuit-auth`
+library Fiber `0.10.1` checks tokens with. On another platform, install
+`biscuit-cli` yourself and name the program with `FIBER_GUARDED_BISCUIT`.
+
+The live end-to-end check (section 8) and `npm run fiber:compat-check` both
+start such a node for one of their cases and stop it again.
 
 | Fiber | Where | Status |
 | --- | --- | --- |
@@ -89,6 +116,7 @@ Observed on Fiber `v0.10.1`, testnet, on 2026-11-22:
 | Dry-run with no channel | `-32000 … max outbound liquidity 0 is insufficient` |
 | `open_channel` right after `connect_peer` | Refused until the peers have exchanged Init messages (`… waiting for peer to send Init message`); the fixture script retries |
 | RPC authentication | `fnn-cli` takes `--auth-token`: the node's own RPC auth is a bearer token, not HTTP Basic |
+| A call without a token the node accepts | Refused before the parameters are read: `-32999 Unauthorized`, over HTTP 200 (observed 2026-12-28) |
 
 With a 1,000 CKB channel from the payer node to the merchant node, the same day:
 
@@ -342,6 +370,7 @@ case sends real payments.
 
 ```bash
 npm run fiber:local -- start
+npm run fiber:guarded -- install   # once, for the token-protected-node case
 DATABASE_URL=postgresql:///fiber_offers_test?host=/var/run/postgresql \
 npm run fiber:e2e-check
 ```
@@ -364,11 +393,16 @@ npm run fiber:e2e-check
 | `webhook-delivery` | `invoice.created` and `invoice.paid` reach a merchant endpoint with valid HMAC signatures |
 | `access-control` | A payer without the resolver's API key reads its own resolution and receipt, and is refused on every merchant route |
 | `network-mismatch` | An offer signed for another network is refused |
+| `token-protected-node` | Against a node whose RPC asks for a Biscuit token: a resolver holding the token of [Fiber RPC Access](deployment.md#fiber-rpc-access) registers an offer, has an invoice made that the payer's node verifies, asks after it and lists peers and channels. The node refuses that token every other method, and a token one permission short exactly the method that needs it. A resolver with another key's token, or none, answers `502 FIBER_RPC_UNAUTHORIZED` and shows the refusal in its diagnostics |
 
 A case that cannot run in the current setup is reported as skipped with its
-reason: `two-replicas-single-use` without `DATABASE_URL`, and the payment half of
-`token-invoice` without a token channel. The command exits non-zero if any case
-fails.
+reason: `two-replicas-single-use` without `DATABASE_URL`, the payment half of
+`token-invoice` without a token channel, and `token-protected-node` without the
+Biscuit CLI. The command exits non-zero if any case fails.
+
+`token-protected-node` pays nothing. It starts
+[a node of its own](#a-node-that-asks-for-a-token), from the merchant node's
+Fiber release, and stops it when the case ends.
 
 Add `--evidence <path>` to save a transcript of the run: the git commit, each
 node's version and identity, and for every case the offer IDs, invoices, payment
@@ -395,9 +429,6 @@ A full run makes nine payments of `FIBER_E2E_AMOUNT` and takes about a minute.
 
 ### What the live run does not cover yet
 
-- **A node whose RPC requires a token.** Access with a Biscuit token was
-  checked once by hand ([Fiber RPC Access](deployment.md#fiber-rpc-access)); it
-  is not a case of the repeatable run.
 - **A payer the project does not operate (in the repeatable local run).** Both
   local nodes run on one machine with a direct channel between them, so
   `npm run fiber:e2e-check` does not exercise multi-hop routing through the
