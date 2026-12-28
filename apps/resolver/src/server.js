@@ -65,6 +65,13 @@ import { assertWebhookUrlAllowed } from "./webhook-target.js";
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
 const defaultStaticRoot = resolve(currentDir, "../../demo/public");
+// The files of the protocol package that the demo page loads as they are: the
+// form of a subscription proof and the canonical serializer under it. They are
+// served at the path they have in the repository, so the page's relative
+// import names the same files in a browser as in the tests.
+const protocolSourceRoot = resolve(currentDir, "../../../packages/protocol/src");
+const PROTOCOL_PAGE_MODULES = new Set(["recurrence-proof.js", "canonical.js", "errors.js"]);
+const PROTOCOL_PAGE_PREFIX = "/packages/protocol/src/";
 const defaultDataPath = resolve(currentDir, "../data/offers.json");
 const maxJsonBytes = 1024 * 1024;
 const resolutionStatuses = new Set(PUBLIC_RESOLUTION_STATUSES);
@@ -3462,6 +3469,8 @@ async function serveStatic(pathname, request, response, staticRoot) {
     filePath = join(staticRoot, "docs-highlight.js");
   } else if (pathname === "/favicon.svg") {
     filePath = join(staticRoot, "favicon.svg");
+  } else if (pathname.startsWith(PROTOCOL_PAGE_PREFIX) && PROTOCOL_PAGE_MODULES.has(pathname.slice(PROTOCOL_PAGE_PREFIX.length))) {
+    filePath = join(protocolSourceRoot, pathname.slice(PROTOCOL_PAGE_PREFIX.length));
   } else {
     return false;
   }
