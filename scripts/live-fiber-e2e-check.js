@@ -9,6 +9,8 @@
 // Every case sends real payments unless FIBER_E2E_DRY_RUN_ONLY=true.
 //
 //   npm run fiber:local -- start          # merchant on 8227, payer on 8229
+//   npm run fiber:guarded -- install      # once: the Biscuit CLI, for the
+//                                         # token-protected node case
 //   npm run fiber:e2e-check
 //   npm run fiber:e2e-check -- --evidence docs/evidence/live-fiber-run.json
 //
@@ -23,8 +25,11 @@
 //   FIBER_E2E_DRY_RUN_ONLY  true: verify and dry-run every invoice, send nothing
 //   FIBER_E2E_MAX_FEE_AMOUNT, FIBER_E2E_MAX_FEE_RATE, FIBER_E2E_TRAMPOLINE_HOPS
 //
+// The token-protected node case starts a third node of its own, from the
+// merchant's Fiber release, and stops it again (scripts/guarded-fiber-node.js).
+//
 // Exits 0 when no case failed. A case that cannot run here (no token channel,
-// no PostgreSQL) is reported as skipped, with the reason.
+// no PostgreSQL, no Biscuit CLI) is reported as skipped, with the reason.
 import { execFile } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
@@ -48,8 +53,17 @@ import {
   FiberPaymentFlowClient,
   FiberRecurringPaymentScheduler,
   FiberRpcClient,
-  InMemoryRecurringApprovalStore
+  InMemoryRecurringApprovalStore,
+  verifyInvoiceForOffer
 } from "../packages/sdk/src/index.js";
+import {
+  biscuitProgram,
+  fnnDirectory,
+  RESOLVER_TOKEN_FACTS,
+  resolverTokenScope,
+  startGuardedNode,
+  UNAUTHORIZED_RPC_CODE
+} from "./guarded-fiber-node.js";
 
 const { values: flags } = parseArgs({ options: { evidence: { type: "string" } } });
 const merchantRpcUrl = process.env.MERCHANT_FIBER_RPC_URL ?? process.env.FIBER_RPC_URL ?? "http://127.0.0.1:8227";
@@ -551,6 +565,105 @@ try {
     return { node_network: replicaA.network, offer_network: otherNetwork, outcome };
   });
 
+  await runCase(
+    "token-protected-node",
+    "A node that asks for a token serves a resolver holding the guide's token, and refuses that token anything else",
+    async () => {
+      const fnn = fnnDirectory(`v${merchantInfo.version}`);
+      if (!fnn) {
+        return skip(`no Fiber ${merchantInfo.version} release here to start a token-protected node from (npm run fiber:local -- install)`);
+      }
+      if (!biscuitProgram()) return skip("the Biscuit CLI is not installed (npm run fiber:guarded -- install)");
+
+      // A new node of the merchant's release whose RPC checks a Biscuit token,
+      // as a production node's does. It has no funds, so nothing is paid here:
+      // what is checked is who may call what.
+      const node = await startGuardedNode({ fnn });
+      closers.push(node.stop);
+      const token = await node.mint(RESOLVER_TOKEN_FACTS);
+      const store = new InMemoryOfferStore();
+      const resolver = await startResolver({ rpcUrl: node.rpcUrl, rpcAuth: { token }, store });
+
+      // With the token of "Fiber RPC Access" in docs/deployment.md, a resolver
+      // does all its work: it reads the node's identity to register an offer,
+      // has an invoice made, asks after it, and reports on peers and channels.
+      const created = await resolver.merchant.createAndRegisterOfferFromNode(
+        { resolver_url: resolver.url, amount_min: amount, amount_max: amount, assets: [ckb], description: "E2E token-protected node offer" },
+        { fiberRpcUrl: node.rpcUrl, fiberRpcToken: token }
+      );
+      const offerId = created.offer.offer_id;
+      expect(created.offer.node_id === node.info.pubkey, "the offer names the protected node", created.offer.node_id);
+      const invoice = await resolver.client.requestInvoice(offerId, { amount, asset: ckb });
+      // The payer's own node reads the invoice, as it would before paying.
+      const verified = verifyInvoiceForOffer({
+        parsed: await payer.parseInvoice(invoice.invoice),
+        offer: created.offer,
+        request: { amount, asset: ckb },
+        expectedPaymentHash: invoice.payment_hash,
+        expectedResolutionId: invoice.resolution_id
+      });
+      expect(verified.ok, "the invoice is the protected node's, for this offer and request", verified.failure);
+      const synced = await resolver.merchant.syncResolutions(offerId);
+      const [asked] = synced.results;
+      expect(
+        synced.results.length === 1 && asked.invoice_source?.fiber_status === "Open" && asked.resolution?.status === "invoice_created",
+        "the resolver asks the node after the invoice, which the node reports as open",
+        synced.results.map((result) => ({ node: result.invoice_source?.fiber_status, resolver: result.resolution?.status ?? result.status }))
+      );
+      const source = (await resolver.merchant.diagnostics()).invoice_source;
+      const unlisted = (source.warnings ?? []).filter((warning) => warning.code.endsWith("_DIAGNOSTICS_UNAVAILABLE"));
+      expect(source.reachable === true && source.node?.pubkey === node.info.pubkey, "diagnostics reach the node", source.error);
+      expect(Boolean(source.peers && source.channels) && unlisted.length === 0, "diagnostics list its peers and channels", unlisted);
+
+      // Asked directly, the node refuses the same token paying, reading
+      // payments, opening and closing channels, connecting peers and reading
+      // the graph. The token is also the least that works: without any one of
+      // its facts, the method that needs that fact is refused, and only that.
+      const scope = await resolverTokenScope(node);
+      expect(scope.problems.length === 0, "the node gives the token its five methods and nothing else", scope.problems);
+
+      // A resolver whose token the node does not accept, or that has none,
+      // says so: to the payer, and to the operator in its diagnostics.
+      const withoutValidToken = {};
+      for (const [name, rpcAuth] of [
+        ["signed_with_another_key", { token: await node.mintWithAnotherKey(RESOLVER_TOKEN_FACTS) }],
+        ["no_token", {}]
+      ]) {
+        const stranger = await startResolver({ rpcUrl: node.rpcUrl, rpcAuth, store, identify: false });
+        const outcome = await statusAndCode(stranger.client.requestInvoice(offerId, { amount, asset: ckb }));
+        const strangerSource = (await stranger.merchant.diagnostics()).invoice_source;
+        expect(outcome === "502 FIBER_RPC_UNAUTHORIZED", `${name}: the invoice request fails as unauthorized`, outcome);
+        expect(
+          strangerSource.reachable === false && strangerSource.error?.code === UNAUTHORIZED_RPC_CODE,
+          `${name}: diagnostics show the node's refusal`,
+          strangerSource
+        );
+        withoutValidToken[name] = { invoice_request: outcome, diagnostics_error_code: strangerSource.error.code };
+        await stranger.close();
+      }
+
+      await resolver.close();
+      await node.stop();
+      return {
+        offer_id: offerId,
+        node: { ...pick(node.info, ["version", "commit_hash", "pubkey", "chain_hash"]), rpc_asks_for_token: true },
+        token_facts: [...RESOLVER_TOKEN_FACTS],
+        with_the_token: {
+          resolution_id: invoice.resolution_id,
+          invoice: invoice.invoice,
+          payment_hash: invoice.payment_hash,
+          invoice_verified_on_payer_node: verified.ok,
+          merchant_get_invoice: { status: asked.invoice_source.fiber_status },
+          resolver_statuses: [asked.resolution.status],
+          diagnostics: { reachable: source.reachable, peers: source.peers.count, channels: source.channels.total }
+        },
+        refused_to_the_token: scope.refused_to_the_token,
+        refused_without_each_fact: scope.refused_without_each_fact,
+        without_a_valid_token: withoutValidToken
+      };
+    }
+  );
+
   const report = {
     generated_at: new Date().toISOString(),
     command: "npm run fiber:e2e-check",
@@ -627,10 +740,16 @@ function expect(condition, message, details = undefined) {
 }
 
 // A resolver exactly as deployed, in this process: the real server and the
-// real invoice adapter, talking to the real merchant node.
-async function startResolver() {
-  const store = databaseUrl ? new PostgresOfferStore({ connectionString: databaseUrl }) : new InMemoryOfferStore();
-  const invoiceAdapter = new FiberRpcInvoiceAdapter({ url: merchantRpcUrl, ...merchantRpcAuth, invoiceTtlSeconds });
+// real invoice adapter, talking to the real merchant node, or to the node and
+// with the credentials given. `identify: false` is for a resolver whose node
+// refuses it, which cannot learn the node's network.
+async function startResolver({
+  rpcUrl = merchantRpcUrl,
+  rpcAuth = merchantRpcAuth,
+  store = databaseUrl ? new PostgresOfferStore({ connectionString: databaseUrl }) : new InMemoryOfferStore(),
+  identify = true
+} = {}) {
+  const invoiceAdapter = new FiberRpcInvoiceAdapter({ url: rpcUrl, ...rpcAuth, invoiceTtlSeconds });
   const server = createServer({
     store,
     invoiceAdapter,
@@ -650,13 +769,12 @@ async function startResolver() {
       server.close(() => resolveClose());
     });
   closers.push(close);
-  const identity = await invoiceAdapter.getNodeIdentity();
   return {
     url,
     close,
     client: new FiberOffersClient({ resolverUrl: url }),
     merchant: new FiberOffersClient({ resolverUrl: url, apiKey: resolverApiKey }),
-    network: identity.network
+    network: identify ? (await invoiceAdapter.getNodeIdentity()).network : undefined
   };
 }
 
