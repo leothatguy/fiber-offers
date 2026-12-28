@@ -4,7 +4,15 @@
 # every RPC contract Fiber Offers relies on (node_info, list_peers, list_channels,
 # new_invoice for CKB and whitelisted UDT, parse_invoice, get_invoice, expiry,
 # cancel_invoice, wrong-currency rejection, and unknown get_payment error).
-# No funds or private node keys are ever placed on GitHub runners (F-046).
+#
+# It also checks who may call what. The check starts a second node of the same
+# release whose RPC asks for a Biscuit token, and holds it to "Fiber RPC
+# Access" in docs/deployment.md: the token the guide gives a resolver gets the
+# five methods the resolver calls and is refused the rest. The tokens are
+# signed with the official Biscuit CLI, downloaded here by a pinned SHA-256.
+#
+# No funds or private node keys are ever placed on GitHub runners (F-046): both
+# nodes make their keys on the runner and are thrown away with it.
 name: Fiber RPC compatibility
 
 on:
@@ -86,6 +94,12 @@ jobs:
           tar --extract --gzip --file "$RUNNER_TEMP/fiber/$FIBER_ASSET_NAME" --directory "$RUNNER_TEMP/fiber"
           "$RUNNER_TEMP/fiber/fnn" --version
 
+      # For the token permissions check; the script checks the download's SHA-256.
+      - name: Install the Biscuit CLI
+        env:
+          FIBER_LOCAL_HOME: ${{ runner.temp }}/fiber-tools
+        run: node scripts/guarded-fiber-node.js install
+
       - name: Start unfunded loopback Fiber node
         run: |
           mkdir -p "$RUNNER_TEMP/node/ckb"
@@ -114,9 +128,14 @@ jobs:
           tail -n 50 "$RUNNER_TEMP/node/fnn.log" || true
           exit 1
 
+      # FIBER_GUARDED_FNN_DIR names the release for the token permissions
+      # check's own node, and makes that check fail rather than be skipped if
+      # it cannot run.
       - name: Run RPC compatibility check
         env:
           FIBER_RPC_URL: http://127.0.0.1:8227
+          FIBER_LOCAL_HOME: ${{ runner.temp }}/fiber-tools
+          FIBER_GUARDED_FNN_DIR: ${{ runner.temp }}/fiber
         run: npm run fiber:compat-check
 
       - name: Stop Fiber node
