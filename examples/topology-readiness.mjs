@@ -11,7 +11,20 @@ if (!merchant || !payer) {
   throw new Error("Set MERCHANT_FIBER_RPC_URL and PAYER_FIBER_RPC_URL before running this read-only example.");
 }
 
-const topologyClient = new FiberTopologyClient({ merchant, payer });
+const topologyClient = new FiberTopologyClient({
+  merchant: {
+    url: merchant,
+    token: process.env.MERCHANT_FIBER_RPC_TOKEN ?? process.env.FIBER_RPC_TOKEN,
+    username: process.env.MERCHANT_FIBER_RPC_USERNAME ?? process.env.FIBER_RPC_USERNAME,
+    password: process.env.MERCHANT_FIBER_RPC_PASSWORD ?? process.env.FIBER_RPC_PASSWORD
+  },
+  payer: {
+    url: payer,
+    token: process.env.PAYER_FIBER_RPC_TOKEN ?? process.env.FIBER_RPC_TOKEN,
+    username: process.env.PAYER_FIBER_RPC_USERNAME ?? process.env.FIBER_RPC_USERNAME,
+    password: process.env.PAYER_FIBER_RPC_PASSWORD ?? process.env.FIBER_RPC_PASSWORD
+  }
+});
 const topology = await topologyClient.inspectPair();
 const readiness = analyzePaymentReadiness({
   amount: process.env.FIBER_PAYMENT_AMOUNT ?? "1200",

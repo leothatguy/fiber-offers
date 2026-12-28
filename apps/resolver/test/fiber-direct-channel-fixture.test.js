@@ -179,3 +179,48 @@ test("fails with UDT_SCRIPT_NOT_FOUND when named UDT is absent from merchant whi
     }
   );
 });
+
+test("forwards distinct Biscuit bearer tokens to merchant and payer nodes", async () => {
+  const merchantAuth = [];
+  const payerAuth = [];
+  const startAuthNode = async (seen, pubkey) => {
+    const server = createServer((request, response) => {
+      seen.push(request.headers.authorization);
+      let body = "";
+      request.on("data", (chunk) => (body += chunk));
+      request.on("end", () => {
+        const { id, method } = JSON.parse(body);
+        const result =
+          method === "node_info"
+            ? { pubkey, udt_cfg_infos: [] }
+            : method === "list_peers"
+              ? { peers: [{ pubkey: pubkey === "03merchant" ? "02payer" : "03merchant", address: "/ip4/127.0.0.1/tcp/8228" }] }
+              : { channels: [] };
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return {
+      url: `http://127.0.0.1:${server.address().port}`,
+      close: () => new Promise((resolve) => server.close(resolve))
+    };
+  };
+
+  const merchant = await startAuthNode(merchantAuth, "03merchant");
+  const payer = await startAuthNode(payerAuth, "02payer");
+  try {
+    const result = await runFixture({
+      MERCHANT_FIBER_RPC_URL: merchant.url,
+      PAYER_FIBER_RPC_URL: payer.url,
+      MERCHANT_FIBER_RPC_TOKEN: "merchant-biscuit",
+      PAYER_FIBER_RPC_TOKEN: "payer-biscuit",
+      FIBER_DIRECT_CHANNEL_FUNDING_AMOUNT: "10000000000"
+    });
+    assert.equal(result.code, 0);
+    assert.ok(merchantAuth.length > 0 && merchantAuth.every((header) => header === "Bearer merchant-biscuit"));
+    assert.ok(payerAuth.length > 0 && payerAuth.every((header) => header === "Bearer payer-biscuit"));
+  } finally {
+    await Promise.all([merchant.close(), payer.close()]);
+  }
+});

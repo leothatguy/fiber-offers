@@ -13,8 +13,13 @@ if (!invoice) {
   process.exit(1);
 }
 
-const diagnosticsClient = new FiberNodeDiagnosticsClient({ url: payerRpcUrl });
-const paymentClient = new FiberPaymentClient({ url: payerRpcUrl });
+const payerRpcAuth = {
+  token: process.env.PAYER_FIBER_RPC_TOKEN ?? process.env.FIBER_RPC_TOKEN,
+  username: process.env.PAYER_FIBER_RPC_USERNAME ?? process.env.FIBER_RPC_USERNAME,
+  password: process.env.PAYER_FIBER_RPC_PASSWORD ?? process.env.FIBER_RPC_PASSWORD
+};
+const diagnosticsClient = new FiberNodeDiagnosticsClient({ url: payerRpcUrl, ...payerRpcAuth });
+const paymentClient = new FiberPaymentClient({ url: payerRpcUrl, ...payerRpcAuth });
 
 try {
   const diagnostics = await diagnosticsClient.payerDiagnostics();

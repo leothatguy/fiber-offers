@@ -40,7 +40,7 @@ import {
               <thead><tr><th>Client</th><th>Use it for</th></tr></thead>
               <tbody>
                 <tr><td><code>FiberOffersClient</code></td><td>Resolver offers, readiness, invoices, addresses, resolutions, webhooks, receipts, and reconciliation. For operators, also the offer switch and resolver keys.</td></tr>
-                <tr><td><code>FiberPaymentClient</code></td><td>Payer-side Fiber <code>send_payment</code>, dry-runs, and payment status calls.</td></tr>
+                <tr><td><code>FiberPaymentClient</code></td><td>Payer-side Fiber <code>parseInvoice</code>, <code>send_payment</code>, dry-runs, and payment status / <code>waitForPayment</code> calls.</td></tr>
                 <tr><td><code>FiberPaymentFlowClient</code></td><td>The composed wallet path from readiness to invoice to route confidence to explicitly opted-in payment.</td></tr>
                 <tr><td><code>FiberTopologyClient</code></td><td>Merchant and payer node pair inspection plus direct-channel diagnostics.</td></tr>
                 <tr><td><code>FiberRecurringPaymentScheduler</code></td><td>Payer-owned capped approvals, due-cycle execution, retries, and revocation.</td></tr>
@@ -87,9 +87,10 @@ const resolver = new FiberOffersClient({
 });
 
 const registered = await resolver.registerOffer(created.offer, {
-  username: "coffee"
+  username: "coffee",
+  pqProof: created.pq_proof
 });</code></pre>
-            <p>Keep <code>created.offer_private_key_pem</code> under merchant control. The resolver verifies that the signed <code>node_id</code> matches its configured Fiber node before registration and invoice minting. <code>apiKey</code> takes <code>RESOLVER_API_KEY</code> or a named key; a shop's backend needs only the manage scope.</p>
+            <p><code>createOffer</code> generates a hybrid post-quantum offer key (Ed25519 + ML-DSA-65) by default and can sign fallback resolver URLs into <code>extensions.fallback_resolvers</code>. Always pass <code>pqProof: created.pq_proof</code> when registering a hybrid offer so resolvers keep and serve the proof; <code>registerOffer</code> fails with <code>PQ_PROOF_NOT_KEPT</code> if the resolver drops it. Keep <code>created.offer_private_key_pem</code> under merchant control. The resolver verifies that the signed <code>node_id</code> matches its configured Fiber node before registration and invoice minting. <code>apiKey</code> takes <code>RESOLVER_API_KEY</code> or a named key; a shop's backend needs only the manage scope.</p>
           </section>
 
           <section id="wallet-sdk">
@@ -183,7 +184,7 @@ const route = await payer.checkPaymentRoute(invoice.invoice, {
   maxFeeAmount: 100000,
   diagnostics: report.diagnostics
 });</code></pre>
-            <p><code>checkPaymentRoute</code> performs a dry-run. Use <code>sendPayment</code> only after application confirmation logic has explicitly approved the payment.</p>
+            <p><code>checkPaymentRoute</code> performs a dry-run. <code>FiberPaymentClient.parseInvoice()</code> reads an invoice on the payer's node so the payment flow can verify payee, amount, currency, asset script, expiry, and order binding before sending. Use <code>sendPayment</code> (or <code>FiberPaymentFlowClient.payOffer(..., { execute: true, confirm: true })</code>) only after application confirmation logic has explicitly approved the payment; <code>confirm: true</code> polls <code>waitForPayment()</code> until <code>payment_succeeded</code>, <code>payment_failed</code>, or <code>payment_pending</code>.</p>
           </section>
 
           <div class="docs-pagination"><a href="/docs/fiber"><span>Previous</span><strong>Fiber integration</strong></a><a href="/docs/production"><span>Next</span><strong>Production and security</strong></a></div>

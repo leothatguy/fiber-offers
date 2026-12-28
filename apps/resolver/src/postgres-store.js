@@ -1126,6 +1126,9 @@ function normalizePostgresError(error) {
   if (error.code === "23505" && error.constraint === "fiber_resolutions_recurrence_cycle_idx") {
     return storeError("recurrence cycle already exists", "INVALID_RECURRENCE_CYCLE", 409);
   }
+  if (error.code === "23503" && error.constraint?.startsWith("fiber_addresses_")) {
+    return storeError("offer_id does not exist", "OFFER_NOT_FOUND", 404);
+  }
   return error;
 }
 

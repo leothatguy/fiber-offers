@@ -14,8 +14,9 @@ const store = new JsonFileRecurringApprovalStore(
 const resolver = new FiberOffersClient({ resolverUrl });
 const paymentClient = new FiberPaymentClient({
   url: payerRpcUrl,
-  username: process.env.PAYER_FIBER_RPC_USERNAME,
-  password: process.env.PAYER_FIBER_RPC_PASSWORD
+  token: process.env.PAYER_FIBER_RPC_TOKEN ?? process.env.FIBER_RPC_TOKEN,
+  username: process.env.PAYER_FIBER_RPC_USERNAME ?? process.env.FIBER_RPC_USERNAME,
+  password: process.env.PAYER_FIBER_RPC_PASSWORD ?? process.env.FIBER_RPC_PASSWORD
 });
 const paymentFlow = new FiberPaymentFlowClient({ resolverClient: resolver, paymentClient });
 const scheduler = new FiberRecurringPaymentScheduler({

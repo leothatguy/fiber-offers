@@ -39,6 +39,7 @@ const invoice = await resolver.requestInvoice(offer.offer_id, {
 
 await payer.sendPayment(invoice.invoice);</code></pre>
             <p>The merchant shares the address repeatedly, but every call to <code>requestInvoice</code> produces a payment-attempt-specific <code>fibt...</code> invoice. The payer never needs the merchant API key or Fiber RPC credentials.</p>
+            <div class="callout callout-warning"><strong>Testnet wallet peer selection</strong><span>On Fiber <code>0.10.1</code> testnet, the newer WSS bootnodes (<code>onyxia.fiber.channel</code> and <code>thrall.fiber.channel</code>) add <code>0</code> inbound CKB on channels opened to them and sit disconnected from the 191-node <code>CkbaNode-1</code> component. Wallets testing multi-hop testnet payments should connect and open channels through <code>bottle.fiber.channel</code> (<code>CkbaNode-1</code>).</span></div>
           </section>
 
           <section id="responsibilities">
@@ -104,14 +105,17 @@ if (!prepared.ok) {
 
 showConfirmation(prepared.invoice.invoice);</code></pre>
             <p>An offer may list fallback resolvers in <code>extensions.fallback_resolvers</code>. When the resolver in use cannot be reached, times out or answers with a <code>5xx</code>, the flow sends the same request, with the same idempotency key, to the offer's next resolver. It never moves on after a <code>4xx</code>. The result names the resolver that answered (<code>resolver_url</code>) and any it skipped (<code>resolver_failures</code>). Every invoice is verified the same way whichever resolver issued it.</p>
-            <p>After confirmation, opt into actual payment. This explicit flag protects application code from accidentally sending funds while it is only testing readiness.</p>
+            <p>After confirmation, opt into actual payment with <code>confirm: true</code> so the flow polls <code>get_payment</code> to a final outcome before your UI reports success. Before sending, <code>preparePayment</code> and <code>payOffer</code> call <code>FiberPaymentClient.parseInvoice()</code> on the payer's own node and verify payee, amount, currency, asset script, expiry, and order binding.</p>
             <pre><code>const result = await flow.payOffer(offerId, request, {
   idempotencyKey: "checkout-order-42",
-  execute: true
+  execute: true,
+  confirm: true
 });
 
-if (result.status === "payment_sent") {
+if (result.status === "payment_succeeded") {
   showSuccess(result.payment_hash, result.fee);
+} else if (result.status === "payment_failed") {
+  showPaymentProblem(result.failure);
 }</code></pre>
           </section>
 

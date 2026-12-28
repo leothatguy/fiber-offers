@@ -276,7 +276,9 @@ export async function merchantOperations(offer: SignedFiberOffer, revocation: Of
   const whoamiScope: OperatorScope | null = whoami.scope;
   void whoamiScope;
 
-  const found = await merchant.resolveFiberAddress("shop@offers.merchant.example");
+  const found = await merchant.resolveFiberAddress("shop@offers.merchant.example", {
+    baseUrl: "https://offers.merchant.example"
+  });
   const { username, domain } = parseFiberAddress(found.address);
   void [username, domain];
 
@@ -314,10 +316,11 @@ export async function subscriptions(offer: SignedFiberOffer, flow: FiberPaymentF
 }
 
 export async function nodeAccess(): Promise<void> {
-  const rpc = new FiberRpcClient({ url: "http://127.0.0.1:8227", timeoutMs: 5_000 });
+  const rpc = new FiberRpcClient({ url: "http://127.0.0.1:8227", token: "biscuit", timeoutMs: 5_000 });
+  const token: string | undefined = rpc.token;
   const info = await rpc.call<{ node_id?: string }>("node_info");
   const nodeId: string | undefined = info.node_id;
-  void nodeId;
+  void [token, nodeId];
   // @ts-expect-error a node's address is required
   void new FiberRpcClient({});
 }

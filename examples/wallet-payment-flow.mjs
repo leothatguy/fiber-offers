@@ -5,7 +5,14 @@ const payerRpcUrl = process.env.PAYER_FIBER_RPC_URL;
 
 // The wallet's client holds no credentials: paying needs none.
 const resolver = new FiberOffersClient({ resolverUrl });
-const paymentClient = payerRpcUrl ? new FiberPaymentClient({ url: payerRpcUrl }) : undefined;
+const paymentClient = payerRpcUrl
+  ? new FiberPaymentClient({
+      url: payerRpcUrl,
+      token: process.env.PAYER_FIBER_RPC_TOKEN ?? process.env.FIBER_RPC_TOKEN,
+      username: process.env.PAYER_FIBER_RPC_USERNAME ?? process.env.FIBER_RPC_USERNAME,
+      password: process.env.PAYER_FIBER_RPC_PASSWORD ?? process.env.FIBER_RPC_PASSWORD
+    })
+  : undefined;
 const flow = new FiberPaymentFlowClient({ resolverClient: resolver, paymentClient });
 
 // Something to pay: a sample offer from a resolver in demo mode

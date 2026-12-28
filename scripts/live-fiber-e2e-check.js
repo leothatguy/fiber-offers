@@ -53,7 +53,17 @@ import {
 
 const { values: flags } = parseArgs({ options: { evidence: { type: "string" } } });
 const merchantRpcUrl = process.env.MERCHANT_FIBER_RPC_URL ?? process.env.FIBER_RPC_URL ?? "http://127.0.0.1:8227";
+const merchantRpcAuth = {
+  token: process.env.MERCHANT_FIBER_RPC_TOKEN ?? process.env.FIBER_RPC_TOKEN,
+  username: process.env.MERCHANT_FIBER_RPC_USERNAME ?? process.env.FIBER_RPC_USERNAME,
+  password: process.env.MERCHANT_FIBER_RPC_PASSWORD ?? process.env.FIBER_RPC_PASSWORD
+};
 const payerRpcUrl = process.env.PAYER_FIBER_RPC_URL ?? "http://127.0.0.1:8229";
+const payerRpcAuth = {
+  token: process.env.PAYER_FIBER_RPC_TOKEN ?? process.env.FIBER_RPC_TOKEN,
+  username: process.env.PAYER_FIBER_RPC_USERNAME ?? process.env.FIBER_RPC_USERNAME,
+  password: process.env.PAYER_FIBER_RPC_PASSWORD ?? process.env.FIBER_RPC_PASSWORD
+};
 const amount = process.env.FIBER_E2E_AMOUNT ?? "100000000";
 const invoiceTtlSeconds = Number(process.env.FIBER_E2E_INVOICE_TTL ?? 10);
 const execute = process.env.FIBER_E2E_DRY_RUN_ONLY !== "true";
@@ -67,8 +77,8 @@ const routeOptions = clean({
   trampolineHops: process.env.FIBER_E2E_TRAMPOLINE_HOPS
 });
 
-const merchantRpc = new FiberRpcClient({ url: merchantRpcUrl });
-const payerRpc = new FiberRpcClient({ url: payerRpcUrl });
+const merchantRpc = new FiberRpcClient({ url: merchantRpcUrl, ...merchantRpcAuth });
+const payerRpc = new FiberRpcClient({ url: payerRpcUrl, ...payerRpcAuth });
 const payer = new FiberPaymentClient({ rpc: payerRpc });
 const cases = [];
 const closers = [];
@@ -89,7 +99,13 @@ try {
   const newOffer = (input, options = {}) =>
     merchant.createAndRegisterOfferFromNode(
       { resolver_url: replicaA.url, amount_min: amount, amount_max: amount, assets: [ckb], ...input },
-      { fiberRpcUrl: merchantRpcUrl, ...options }
+      {
+        fiberRpcUrl: merchantRpcUrl,
+        fiberRpcToken: merchantRpcAuth.token,
+        fiberRpcUsername: merchantRpcAuth.username,
+        fiberRpcPassword: merchantRpcAuth.password,
+        ...options
+      }
     );
   const done = execute ? "payment_succeeded" : "ready_to_send";
 
@@ -115,8 +131,25 @@ try {
 
   await runCase("token-invoice", "A token invoice is minted with the token's script, verified, and settled when funded", async () => {
     const diagnostics = await merchant.diagnostics();
-    const token = diagnostics.invoice_source?.assets?.udt?.[0];
-    if (!token) return skip("the merchant node whitelists no token with an exact type script");
+    const udtTokens = diagnostics.invoice_source?.assets?.udt ?? [];
+    if (udtTokens.length === 0) return skip("the merchant node whitelists no token with an exact type script");
+    const readyChannelFor = (candidate) =>
+      (payerChannels.channels ?? []).find((channel) => {
+        if (!channel.funding_udt_type_script || channel.state?.state_name !== "ChannelReady" || channel.enabled === false) {
+          return false;
+        }
+        try {
+          return (
+            ckbScriptHash(channel.funding_udt_type_script) === candidate.type_script_hash &&
+            BigInt(channel.local_balance ?? "0x0") >= BigInt(amount)
+          );
+        } catch {
+          return false;
+        }
+      });
+    const fundedToken = udtTokens.find((candidate) => Boolean(readyChannelFor(candidate)));
+    const token = fundedToken ?? udtTokens[0];
+    const matchingChannel = readyChannelFor(token);
     const asset = { asset_type: "udt", symbol: token.name ?? "UDT", type_script_hash: token.type_script_hash };
     const created = await newOffer({ description: "E2E token offer", assets: [ckb, asset] });
     const prepared = await flow.preparePayment(created.offer, { amount, asset }, { requireInitialReadiness: false });
@@ -125,19 +158,6 @@ try {
       prepared.invoice_verification.invoice.type_script_hash === token.type_script_hash,
       "the invoice's script hashes to the offer's type_script_hash"
     );
-    const matchingChannel = (payerChannels.channels ?? []).find((channel) => {
-      if (!channel.funding_udt_type_script || channel.state?.state_name !== "ChannelReady" || channel.enabled === false) {
-        return false;
-      }
-      try {
-        return (
-          ckbScriptHash(channel.funding_udt_type_script) === token.type_script_hash &&
-          BigInt(channel.local_balance ?? "0x0") >= BigInt(amount)
-        );
-      } catch {
-        return false;
-      }
-    });
     if (!matchingChannel || !execute) {
       return {
         offer_id: created.offer.offer_id,
@@ -414,7 +434,12 @@ try {
         single_use: true,
         assets: [ckb]
       },
-      { fiberRpcUrl: merchantRpcUrl }
+      {
+        fiberRpcUrl: merchantRpcUrl,
+        fiberRpcToken: merchantRpcAuth.token,
+        fiberRpcUsername: merchantRpcAuth.username,
+        fiberRpcPassword: merchantRpcAuth.password
+      }
     );
     // The wallet holds the encoded offer, as from a QR code, and was pointed
     // at the first resolver, which then goes down.
@@ -605,7 +630,7 @@ function expect(condition, message, details = undefined) {
 // real invoice adapter, talking to the real merchant node.
 async function startResolver() {
   const store = databaseUrl ? new PostgresOfferStore({ connectionString: databaseUrl }) : new InMemoryOfferStore();
-  const invoiceAdapter = new FiberRpcInvoiceAdapter({ url: merchantRpcUrl, invoiceTtlSeconds });
+  const invoiceAdapter = new FiberRpcInvoiceAdapter({ url: merchantRpcUrl, ...merchantRpcAuth, invoiceTtlSeconds });
   const server = createServer({
     store,
     invoiceAdapter,

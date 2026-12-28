@@ -21,11 +21,13 @@ const waitTimeoutMs = Number(process.env.FIBER_DIRECT_CHANNEL_WAIT_TIMEOUT_MS ??
 const topologyClient = new FiberTopologyClient({
   merchant: {
     url: merchantRpcUrl,
+    token: process.env.MERCHANT_FIBER_RPC_TOKEN ?? process.env.FIBER_RPC_TOKEN,
     username: process.env.MERCHANT_FIBER_RPC_USERNAME ?? process.env.FIBER_RPC_USERNAME,
     password: process.env.MERCHANT_FIBER_RPC_PASSWORD ?? process.env.FIBER_RPC_PASSWORD
   },
   payer: {
     url: payerRpcUrl,
+    token: process.env.PAYER_FIBER_RPC_TOKEN ?? process.env.FIBER_RPC_TOKEN,
     username: process.env.PAYER_FIBER_RPC_USERNAME ?? process.env.FIBER_RPC_USERNAME,
     password: process.env.PAYER_FIBER_RPC_PASSWORD ?? process.env.FIBER_RPC_PASSWORD
   }
@@ -33,11 +35,13 @@ const topologyClient = new FiberTopologyClient({
 
 const payerRpc = new FiberRpcClient({
   url: payerRpcUrl,
+  token: process.env.PAYER_FIBER_RPC_TOKEN ?? process.env.FIBER_RPC_TOKEN,
   username: process.env.PAYER_FIBER_RPC_USERNAME ?? process.env.FIBER_RPC_USERNAME,
   password: process.env.PAYER_FIBER_RPC_PASSWORD ?? process.env.FIBER_RPC_PASSWORD
 });
 const merchantRpc = new FiberRpcClient({
   url: merchantRpcUrl,
+  token: process.env.MERCHANT_FIBER_RPC_TOKEN ?? process.env.FIBER_RPC_TOKEN,
   username: process.env.MERCHANT_FIBER_RPC_USERNAME ?? process.env.FIBER_RPC_USERNAME,
   password: process.env.MERCHANT_FIBER_RPC_PASSWORD ?? process.env.FIBER_RPC_PASSWORD
 });

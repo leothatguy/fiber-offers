@@ -18,6 +18,7 @@ const state = {
   operatorLoginResolve: undefined,
   operatorLoginDismissible: false,
   operatorSession: undefined,
+  busyCount: 0,
   // Whether this resolver serves the /demo routes (RESOLVER_DEMO_MODE).
   demoMode: false
 };
@@ -2172,14 +2173,27 @@ function shortHash(value) {
 }
 
 function setBusy(isBusy) {
-  for (const button of document.querySelectorAll("button")) {
-    if (isBusy) {
+  if (isBusy) {
+    state.busyCount += 1;
+    if (state.busyCount !== 1) return;
+    for (const button of document.querySelectorAll("button")) {
+      if (button.closest?.("#operatorLoginDialog")) continue;
       button.dataset.disabledBeforeBusy = String(button.disabled);
       button.disabled = true;
-    } else if (button.dataset.disabledBeforeBusy !== undefined) {
+    }
+    return;
+  }
+  state.busyCount = Math.max(0, state.busyCount - 1);
+  if (state.busyCount !== 0) return;
+  for (const button of document.querySelectorAll("button")) {
+    if (button.closest?.("#operatorLoginDialog")) continue;
+    if (button.dataset.disabledBeforeBusy !== undefined) {
       button.disabled = button.dataset.disabledBeforeBusy === "true";
       delete button.dataset.disabledBeforeBusy;
     }
+  }
+  if (state.offerResponse?.offer) {
+    renderRecurrenceApproval(state.offerResponse.offer);
   }
 }
 

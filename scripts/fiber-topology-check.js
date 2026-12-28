@@ -12,11 +12,13 @@ const trampolineHops = csvList(process.env.FIBER_ROUTE_TRAMPOLINE_HOPS);
 const topology = new FiberTopologyClient({
   merchant: {
     url: merchantRpcUrl,
+    token: process.env.MERCHANT_FIBER_RPC_TOKEN ?? process.env.FIBER_RPC_TOKEN,
     username: process.env.MERCHANT_FIBER_RPC_USERNAME ?? process.env.FIBER_RPC_USERNAME,
     password: process.env.MERCHANT_FIBER_RPC_PASSWORD ?? process.env.FIBER_RPC_PASSWORD
   },
   payer: {
     url: payerRpcUrl,
+    token: process.env.PAYER_FIBER_RPC_TOKEN ?? process.env.FIBER_RPC_TOKEN,
     username: process.env.PAYER_FIBER_RPC_USERNAME ?? process.env.FIBER_RPC_USERNAME,
     password: process.env.PAYER_FIBER_RPC_PASSWORD ?? process.env.FIBER_RPC_PASSWORD
   }

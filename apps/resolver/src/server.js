@@ -663,7 +663,12 @@ async function handleRequest(request, response, context) {
     return;
   }
 
-  const url = new URL(request.url, requestOrigin(request));
+  let url;
+  try {
+    url = new URL(request.url, requestOrigin(request));
+  } catch {
+    throw httpError(400, "INVALID_HOST", "request host header is invalid");
+  }
   if (request.method === "GET" && (await serveStatic(url.pathname, request, response, context.staticRoot))) {
     return;
   }
@@ -948,8 +953,9 @@ async function registerOffer({ request, response, context, origin }) {
     ownership,
     ...(verification.post_quantum ? { pqProof } : {})
   });
+  const username = body.username ?? (await context.store.getUsernameForOffer(entry.offer.offer_id));
 
-  sendJson(response, 201, offerResponse(entry, origin, body.username, { operator: await isOperator(request, context) }));
+  sendJson(response, 201, offerResponse(entry, origin, username, { operator: await isOperator(request, context) }));
 }
 
 async function bindFiberAddress({ request, response, context, origin }) {
@@ -2170,11 +2176,26 @@ async function sendReconciliationCsv(response, store, offerId, origin) {
     });
     // Wait when the client reads more slowly than the store answers.
     if (lines.length > 0 && !response.write(`${lines.join("\n")}\n`)) {
-      await new Promise((resolve) => response.once("drain", resolve));
+      await waitForDrain(response);
     }
     cursor = page.next_cursor;
   } while (cursor && !response.destroyed);
-  response.end();
+  if (!response.destroyed) response.end();
+}
+
+function waitForDrain(response) {
+  if (response.destroyed || response.writableEnded) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      response.off("drain", done);
+      response.off("close", done);
+      response.off("error", done);
+      resolve();
+    };
+    response.once("drain", done);
+    response.once("close", done);
+    response.once("error", done);
+  });
 }
 
 function receiptResponse(entry, record, origin) {
@@ -2322,6 +2343,7 @@ function createBackgroundWorkers(context, options = {}) {
   };
   let settlementTimer;
   let webhookTimer;
+  let startTimer;
 
   // Passes in progress, so shutdown can wait for them before closing the store.
   const inFlight = new Set();
@@ -2386,12 +2408,15 @@ function createBackgroundWorkers(context, options = {}) {
         webhookTimer.unref?.();
       }
       if (config.runOnStart) {
-        setTimeout(() => workers.runOnce(), 0).unref?.();
+        startTimer = setTimeout(() => workers.runOnce(), 0);
+        startTimer.unref?.();
       }
     },
     stop() {
+      if (startTimer) clearTimeout(startTimer);
       if (settlementTimer) clearInterval(settlementTimer);
       if (webhookTimer) clearInterval(webhookTimer);
+      startTimer = undefined;
       settlementTimer = undefined;
       webhookTimer = undefined;
       state.running = false;
@@ -3479,6 +3504,10 @@ function sendError(response, error, logger) {
   const message = status >= 500 && !error.expose ? "internal server error" : error.message;
 
   if (status >= 500) logError(logger, error, { event: "request_failed", status, code });
+  if (response.headersSent || response.writableEnded) {
+    if (!response.destroyed) response.destroy();
+    return;
+  }
   // The standard way to say when to come back, beside the same number in the body.
   if (Number.isFinite(error.details?.retry_after_seconds)) {
     response.setHeader("retry-after", String(error.details.retry_after_seconds));

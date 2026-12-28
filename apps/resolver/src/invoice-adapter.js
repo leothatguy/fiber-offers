@@ -251,14 +251,7 @@ export class FiberRpcInvoiceAdapter {
         reachable: false,
         status: "error",
         method: this.probeMethod,
-        error: {
-          code: error.code ?? "FIBER_RPC_PROBE_FAILED",
-          // How the call failed (timeout, transport, http, rpc or
-          // invalid_response), as the RPC client says for every call.
-          ...(error.kind ? { kind: error.kind } : {}),
-          message: error.message,
-          details: error.details
-        }
+        error: publicRpcError(error)
       };
     }
   }

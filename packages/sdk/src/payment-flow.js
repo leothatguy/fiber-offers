@@ -52,6 +52,11 @@ export class FiberPaymentFlowClient {
   }
 
   async preparePayment(offerOrId, request, givenOptions = {}) {
+    const candidateOffer = peekSignedOffer(offerOrId);
+    if (candidateOffer) {
+      const mismatch = this.#checkResolverMismatch(candidateOffer, request, givenOptions);
+      if (mismatch) return mismatch;
+    }
     const { offerId: offerReference, offer } = await this.#signedOffer(offerOrId);
 
     if (offer) {
@@ -382,9 +387,14 @@ export class FiberPaymentFlowClient {
 
   // Checks that need no network: the resolver being used is one the offer
   // signed, and the request fits the offer's signed terms.
-  #checkBeforeContact(offer, request, options) {
+  #checkResolverMismatch(offer, request, options) {
+    let signed;
+    try {
+      signed = offerResolverUrls(offer).map(originOf);
+    } catch {
+      return undefined;
+    }
     const contacted = originOf(this.resolver.resolverUrl);
-    const signed = offerResolverUrls(offer).map(originOf);
     if (
       contacted &&
       !signed.includes(contacted) &&
@@ -408,6 +418,12 @@ export class FiberPaymentFlowClient {
         next_action: "do_not_pay"
       });
     }
+    return undefined;
+  }
+
+  #checkBeforeContact(offer, request, options) {
+    const mismatch = this.#checkResolverMismatch(offer, request, options);
+    if (mismatch) return mismatch;
 
     try {
       validateResolutionRequest(offer, request);
@@ -484,6 +500,18 @@ export class FiberPaymentFlowClient {
       ...(outcome.failure ? { failure: outcome.failure } : {})
     };
   }
+}
+
+function peekSignedOffer(offerOrId) {
+  if (isEncodedOffer(offerOrId)) {
+    try {
+      return decodeOffer(offerOrId);
+    } catch {
+      return undefined;
+    }
+  }
+  const candidate = offerOrId && typeof offerOrId === "object" ? offerOrId.offer ?? offerOrId : undefined;
+  return candidate?.scheme && candidate?.signature ? candidate : undefined;
 }
 
 function settledResult(paymentHash, payment, status) {

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { sign as cryptoSign } from "node:crypto";
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2185,7 +2185,7 @@ function rpcFailure(code, message) {
 
 async function withServer(callback, options = {}) {
   const server = createServer({
-    store: new InMemoryOfferStore(),
+    store: options.store ?? new InMemoryOfferStore(),
     invoiceAdapter: options.invoiceAdapter ?? new MockInvoiceAdapter(),
     apiKey: options.apiKey,
     // These tests create their offers through the demo offer route for brevity,
@@ -2307,3 +2307,119 @@ async function deleteJsonBody(url, body, headers = {}) {
   });
   return { status: response.status, body: await response.json() };
 }
+
+test("probe redacts internal RPC URL on connection error", async () => {
+  const adapter = new FiberRpcInvoiceAdapter({
+    url: "http://127.0.0.1:19999/secret-rpc",
+    fetchImpl: async () => {
+      const error = new Error("connect ECONNREFUSED");
+      error.cause = { code: "ECONNREFUSED" };
+      throw error;
+    }
+  });
+  const probe = await adapter.probe();
+  assert.equal(probe.reachable, false);
+  assert.equal(probe.error.details?.url, undefined);
+});
+
+test("malformed Host header returns 400 INVALID_HOST", async () => {
+  await withServer(async (baseUrl) => {
+    const parsed = new URL(baseUrl);
+    const result = await new Promise((resolve, reject) => {
+      const req = httpRequest(
+        {
+          hostname: parsed.hostname,
+          port: parsed.port,
+          path: "/health",
+          method: "GET",
+          setHost: false,
+          headers: { host: "bad host:invalid" }
+        },
+        (res) => {
+          let body = "";
+          res.on("data", (chunk) => (body += chunk));
+          res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(body) }));
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(result.status, 400);
+    assert.equal(result.body.error.code, "INVALID_HOST");
+  });
+});
+
+test("re-registering an offer without username preserves fiber_address in response", async () => {
+  await withServer(async (baseUrl) => {
+    const keys = generateOfferKeyPair();
+    const offer = createSignedOffer(
+      {
+        node_id: `02${"f".repeat(64)}`,
+        public_key: keys.publicKeyPem,
+        resolver_url: baseUrl,
+        network: "testnet",
+        assets: [{ asset_type: "ckb", symbol: "CKB" }],
+        amount_min: "1000"
+      },
+      keys.privateKeyPem
+    );
+    const encoded_offer = encodeOffer(offer);
+    const first = await postJson(`${baseUrl}/offers`, { encoded_offer, username: "keepme" });
+    assert.equal(first.status, 201);
+    assert.match(first.body.fiber_address, /^keepme@/);
+
+    const second = await postJson(`${baseUrl}/offers`, { encoded_offer });
+    assert.equal(second.status, 201);
+    assert.match(second.body.fiber_address, /^keepme@/);
+  }, { enforceNodeOwnership: false });
+});
+
+test("InMemoryOfferStore.upsertOffer rejects claimed username without storing orphaned offer", async () => {
+  const store = new InMemoryOfferStore();
+  const makeOffer = (byte) => {
+    const keys = generateOfferKeyPair();
+    return createSignedOffer(
+      {
+        node_id: `02${byte.repeat(64)}`,
+        public_key: keys.publicKeyPem,
+        resolver_url: "https://resolver.example",
+        assets: [{ asset_type: "ckb", symbol: "CKB" }],
+        amount_min: "1000"
+      },
+      keys.privateKeyPem
+    );
+  };
+  const first = makeOffer("a");
+  const second = makeOffer("b");
+  await store.upsertOffer(first, encodeOffer(first), { username: "taken" });
+  await assert.rejects(
+    () => store.upsertOffer(second, encodeOffer(second), { username: "taken" }),
+    { code: "USERNAME_ALREADY_CLAIMED" }
+  );
+  assert.equal(await store.getOffer(second.offer_id), undefined);
+});
+
+test("reconciliation CSV export handles a store failure after headers are sent without crashing", async () => {
+  const store = new InMemoryOfferStore();
+  const keys = generateOfferKeyPair();
+  const offer = createSignedOffer(
+    {
+      node_id: `02${"d".repeat(64)}`,
+      public_key: keys.publicKeyPem,
+      resolver_url: "https://resolver.example",
+      assets: [{ asset_type: "ckb", symbol: "CKB" }],
+      amount_min: "1000"
+    },
+    keys.privateKeyPem
+  );
+  await store.upsertOffer(offer, encodeOffer(offer));
+  store.listResolutionsPage = async () => {
+    throw new Error("boom after headers");
+  };
+  await withServer(async (baseUrl) => {
+    await assert.rejects(() => fetch(`${baseUrl}/offers/${offer.offer_id}/reconciliation.csv`).then((r) => r.text()));
+    // Server remains healthy after the aborted stream.
+    const health = await getJson(`${baseUrl}/health`);
+    assert.equal(health.status, 200);
+  }, { store });
+});

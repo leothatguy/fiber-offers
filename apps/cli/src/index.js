@@ -66,7 +66,7 @@ export async function main(argv = process.argv.slice(2), runtime = {}) {
   if (command === "init") return initCommand(options, { cwd, stdout, envPath });
   if (command === "doctor") return doctorCommand(config, { stdout, fetchImpl });
   if (command === "create") return createCommand(options, config, { stdout, fetchImpl });
-  if (command === "register") return registerCommand(requiredId(id), config, { stdout, fetchImpl });
+  if (command === "register") return registerCommand(requiredId(id), options, config, { stdout, fetchImpl });
   if (command === "list") return listCommand(config, { stdout, fetchImpl });
   if (command === "revoke") return revokeCommand(requiredId(id), options, config, { stdout, fetchImpl });
   if (command === "disable") return disableCommand(requiredId(id), options, config, { stdout, fetchImpl });
@@ -107,7 +107,7 @@ async function initCommand(options, context) {
   const keysDir = resolve(context.cwd, options["keys-dir"] ?? ".fiber-offers/keys");
   await mkdir(keysDir, { recursive: true, mode: 0o700 });
   await chmod(keysDir, 0o700);
-  await writePrivateFile(resolve(dirname(keysDir), ".gitignore"), "*\n", { force: true, mode: 0o600 });
+  await writePrivateFile(resolve(keysDir, ".gitignore"), "*\n", { force: true, mode: 0o600 });
   print(context.stdout, {
     ok: true,
     env_file: context.envPath,
@@ -127,7 +127,8 @@ async function doctorCommand(config, context) {
     // The resolver names the node behind it to operators only, so the
     // management key goes with this request (and with no other).
     jsonRequest(context.fetchImpl, `${config.resolverUrl}/health`, {
-      headers: config.apiKey ? { "x-api-key": config.apiKey } : {}
+      headers: config.apiKey ? { "x-api-key": config.apiKey } : {},
+      allowStatuses: [503]
     }),
     jsonRequest(context.fetchImpl, config.fiberRpcUrl, {
       method: "POST",
@@ -225,10 +226,10 @@ async function createCommand(options, config, context) {
   });
 }
 
-async function registerCommand(offerId, config, context) {
+async function registerCommand(offerId, options, config, context) {
   const record = await readKeyRecord(config.keysDir, offerId);
   const registered = await resolverClient(config, context.fetchImpl).registerOffer(record.offer, {
-    username: record.username,
+    username: options.username ?? record.username,
     pqProof: record.pq_proof
   });
   print(context.stdout, {
@@ -241,8 +242,8 @@ async function registerCommand(offerId, config, context) {
 }
 
 async function listCommand(config, context) {
-  const result = await resolverClient(config, context.fetchImpl).listOffers();
-  print(context.stdout, { ok: true, count: result.offers.length, offers: result.offers });
+  const offers = await resolverClient(config, context.fetchImpl).listAllOffers();
+  print(context.stdout, { ok: true, count: offers.length, offers });
 }
 
 async function revokeCommand(offerId, options, config, context) {
@@ -468,8 +469,14 @@ async function jsonRequest(fetchImpl, url, options = {}) {
     throw cliError(`cannot reach ${url}: ${error.message}`, "CONNECTION_FAILED");
   }
   const text = await response.text();
-  const body = text ? JSON.parse(text) : undefined;
-  if (!response.ok || body?.error) {
+  let body;
+  try {
+    body = text ? JSON.parse(text) : undefined;
+  } catch {
+    throw cliError(`non-JSON response from ${url} (HTTP ${response.status})`, "INVALID_RESPONSE");
+  }
+  const allowed = options.allowStatuses?.includes(response.status);
+  if ((!response.ok && !allowed) || body?.error) {
     const error = cliError(body?.error?.message ?? `request failed with HTTP ${response.status}`, body?.error?.code ?? "REQUEST_FAILED");
     const requestId = response.headers?.get?.("x-request-id");
     if (requestId) error.request_id = requestId;
