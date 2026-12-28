@@ -201,7 +201,8 @@ Browser link:  https://fiber-offers.leothatguy.me/pay/0x5e76ba68ea260e2db9813fa3
 ## Independent Merchant Quickstart
 
 Bring an FNN on host loopback, generate private deployment secrets, start the
-horizontal resolver, and verify that both sides see the same node:
+horizontal resolver, and verify that both sides see the same node. The Compose
+stack needs Docker Engine 25 or newer:
 
 ```bash
 npm install

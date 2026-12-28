@@ -300,6 +300,14 @@ with `OFFER_DISABLED`. `GET /offers/:offer_id` adds who switched it off and why
 
 ## Docker
 
+The Compose stack needs Docker Engine 25 or newer, with its Compose plugin.
+While a service starts, its health check runs every second
+(`start_interval`), so the services waiting for it start sooner and the stack
+serves in about 5 seconds instead of 20. An older engine has no such setting
+and refuses to start the stack: `can't set healthcheck.start_interval as
+feature require Docker Engine v25 or later`. `docker version` shows which one
+you have. Running the image on its own has no such requirement.
+
 For a local stack, with the example secrets:
 
 ```bash

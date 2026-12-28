@@ -6,6 +6,19 @@ x-logging: &logging
     max-size: "10m"
     max-file: "5"
 
+# Each service waits for the health check of the one before it: the relay, then
+# the proxy, then the resolvers, then the gateway. At the checks' usual pace of
+# 5 or 10 seconds that took 20 seconds. While a service is starting its check
+# runs every second, so the stack serves in about 5 seconds. The usual pace
+# takes over once a check passes or 30 seconds have gone by.
+#
+# start_interval needs Docker Engine 25 or newer. An older one refuses to start
+# the stack: "can't set healthcheck.start_interval as feature require Docker
+# Engine v25 or later".
+x-while-starting: &while-starting
+  start_period: 30s
+  start_interval: 1s
+
 services:
   postgres:
     logging: *logging
@@ -19,6 +32,7 @@ services:
     volumes:
       - fiber-offers-postgres:/var/lib/postgresql/data
     healthcheck:
+      <<: *while-starting
       # Over TCP: on a new volume the image first runs a setup server that
       # listens on the local socket only, and a socket check would pass then.
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U fiber_offers -d fiber_offers"]
@@ -35,6 +49,7 @@ services:
     volumes:
       - fiber-offers-redis:/data
     healthcheck:
+      <<: *while-starting
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
@@ -95,6 +110,7 @@ services:
       fiber-rpc-proxy:
         condition: service_healthy
     healthcheck:
+      <<: *while-starting
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 10s
       timeout: 5s
@@ -136,6 +152,7 @@ services:
       fiber-rpc-host-relay:
         condition: service_healthy
     healthcheck:
+      <<: *while-starting
       test: ["CMD", "node", "-e", "const s=require('node:net').connect(18227,'127.0.0.1',()=>{s.end();process.exit(0)});s.setTimeout(2000,()=>process.exit(1));s.on('error',()=>process.exit(1))"]
       interval: 5s
       timeout: 3s
@@ -154,6 +171,7 @@ services:
     volumes:
       - fiber-rpc-relay:/run/fiber-rpc
     healthcheck:
+      <<: *while-starting
       test: ["CMD", "node", "-e", "const s=require('node:net').connect('/run/fiber-rpc/merchant.sock',()=>{s.end();process.exit(0)});s.setTimeout(2000,()=>process.exit(1));s.on('error',()=>process.exit(1))"]
       interval: 5s
       timeout: 3s
