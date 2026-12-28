@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { serializeCkbScript } from "../../../packages/protocol/src/index.js";
+import { writeFakeFiberTools } from "./helpers/fake-fiber-tools.js";
 
 const SCRIPT = fileURLToPath(new URL("../../../scripts/fiber-rpc-compat-check.js", import.meta.url));
 const PUBKEY = "02bd8800dca042f068f733848eecf248f66d72b1c4aceb58100852d9be228c9ccf";
@@ -108,22 +112,85 @@ async function withMockFiberNode({ breakPayee = false } = {}, callback) {
   }
 }
 
+// An empty home for the script's tools: it never finds a Fiber release or the
+// Biscuit CLI that a developer has installed.
+const emptyHome = await mkdtemp(join(tmpdir(), "fiber-compat-test-home-"));
+// Stand-ins for both, for the check that starts a node of its own.
+const tools = await writeFakeFiberTools();
+test.after(async () => {
+  await tools.remove();
+  await rm(emptyHome, { recursive: true, force: true });
+});
+
 function runCheck(env) {
   return new Promise((resolve) => {
-    execFile(process.execPath, [SCRIPT], { env: { PATH: process.env.PATH, ...env } }, (error, stdout) => {
+    execFile(process.execPath, [SCRIPT], { env: { PATH: process.env.PATH, FIBER_LOCAL_HOME: emptyHome, ...env } }, (error, stdout) => {
       resolve({ code: error ? error.code : 0, report: JSON.parse(stdout.trim()) });
     });
   });
 }
 
-test("passes all 7 RPC compatibility checks against a conforming node", async () => {
+test("passes the 7 RPC checks against a conforming node, and skips the token check without its tools", async () => {
   await withMockFiberNode({}, async (url) => {
     const { code, report } = await runCheck({ FIBER_RPC_URL: url, FIBER_COMPAT_EXPIRY_SECONDS: "1" });
     assert.equal(code, 0);
     assert.equal(report.ok, true);
     assert.equal(report.summary.passed, 7);
     assert.equal(report.summary.failed, 0);
-    assert.equal(report.summary.skipped, 0);
+    assert.equal(report.summary.skipped, 1);
+    const tokenCheck = report.checks.find((item) => item.id === "token-permissions");
+    assert.equal(tokenCheck.status, "skipped");
+    assert.match(tokenCheck.reason, /no Fiber 0\.10\.1-mock release here/);
+  });
+});
+
+test("with a release and the Biscuit CLI, checks what a token-protected node allows the resolver's token", async () => {
+  await withMockFiberNode({}, async (url) => {
+    const { code, report } = await runCheck({
+      FIBER_RPC_URL: url,
+      FIBER_COMPAT_EXPIRY_SECONDS: "1",
+      FIBER_GUARDED_FNN_DIR: tools.fnn,
+      FIBER_GUARDED_BISCUIT: tools.biscuit
+    });
+    assert.equal(code, 0, JSON.stringify(report.checks.at(-1)));
+    assert.deepEqual(report.summary, { passed: 8, failed: 0, skipped: 0 });
+    const tokenCheck = report.checks.find((item) => item.id === "token-permissions");
+    assert.equal(tokenCheck.status, "passed");
+    assert.equal(tokenCheck.node.rpc_asks_for_token, true);
+    assert.equal(tokenCheck.token_facts.length, 5);
+    assert.deepEqual(Object.values(tokenCheck.refused_to_the_token), [-32999, -32999, -32999, -32999, -32999, -32999]);
+    assert.deepEqual(tokenCheck.refused_without_each_fact['read("invoices")'], ["get_invoice"]);
+    assert.equal(tokenCheck.refused_without_a_valid_token.no_token.length, 5);
+    // No token and no key is written to the report.
+    assert.doesNotMatch(JSON.stringify(report), /fake\.[0-9a-f]{64}\.|ed25519-private/);
+  });
+});
+
+test("exits 1 when a node lets the resolver's token read payments", async () => {
+  await withMockFiberNode({}, async (url) => {
+    const { code, report } = await runCheck({
+      FIBER_RPC_URL: url,
+      FIBER_COMPAT_EXPIRY_SECONDS: "1",
+      FIBER_GUARDED_FNN_DIR: tools.fnn,
+      FIBER_GUARDED_BISCUIT: tools.biscuit,
+      FAKE_FNN: "lenient"
+    });
+    assert.equal(code, 1);
+    const tokenCheck = report.checks.find((item) => item.id === "token-permissions");
+    assert.equal(tokenCheck.status, "failed");
+    assert.deepEqual(tokenCheck.error.details, ["the token is not refused get_payment"]);
+  });
+});
+
+test("a release that was named must be usable: the token check then fails, and is not skipped", async () => {
+  await withMockFiberNode({}, async (url) => {
+    const noRelease = await runCheck({ FIBER_RPC_URL: url, FIBER_COMPAT_EXPIRY_SECONDS: "1", FIBER_GUARDED_FNN_DIR: emptyHome });
+    assert.equal(noRelease.code, 1);
+    assert.match(noRelease.report.checks.at(-1).error.message, /FIBER_GUARDED_FNN_DIR holds fnn/);
+
+    const noBiscuit = await runCheck({ FIBER_RPC_URL: url, FIBER_COMPAT_EXPIRY_SECONDS: "1", FIBER_GUARDED_FNN_DIR: tools.fnn });
+    assert.equal(noBiscuit.code, 1);
+    assert.match(noBiscuit.report.checks.at(-1).error.message, /the Biscuit CLI is installed/);
   });
 });
 
