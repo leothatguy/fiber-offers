@@ -55,6 +55,9 @@ rotation.
 
 ## 3. Start And Verify
 
+The stack needs Docker Engine 25 or newer; see
+[Docker](deployment.md#docker) in the deployment guide.
+
 ```bash
 docker compose up -d --build
 npm run cli -- doctor
