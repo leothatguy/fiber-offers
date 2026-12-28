@@ -31,7 +31,6 @@ on:
       - "packages/sdk/test/post-quantum-tls.test.js"
       - "packages/sdk/test/helpers/self-signed-certificate.js"
       - ".github/workflows/docker.yml"
-      - ".github/compose.ci.yml"
   schedule:
     # Mondays at 05:37 UTC.
     - cron: "37 5 * * 1"
@@ -133,11 +132,9 @@ jobs:
 
       # The whole stack: gateway, two resolver replicas, worker, PostgreSQL,
       # Redis and the RPC relay, with mock invoices because CI has no Fiber
-      # node. compose.ci.yml only makes the health checks run every second
-      # while the stack starts.
+      # node. It is docker-compose.yml as an operator starts it.
       - name: The Compose stack
         env:
-          COMPOSE_FILE: docker-compose.yml:.github/compose.ci.yml
           NODE_ENV: development
           FIBER_INVOICE_MODE: mock
         run: |
@@ -167,7 +164,6 @@ jobs:
       # start again and read the offer the stack check registered.
       - name: Back up and restore the stack's database
         env:
-          COMPOSE_FILE: docker-compose.yml:.github/compose.ci.yml
           NODE_ENV: development
           FIBER_INVOICE_MODE: mock
           BACKUP_DIR: ${{ runner.temp }}/backups
@@ -186,7 +182,6 @@ jobs:
       - name: Logs of the stack
         if: always()
         env:
-          COMPOSE_FILE: docker-compose.yml:.github/compose.ci.yml
           NODE_ENV: development
           FIBER_INVOICE_MODE: mock
         run: |
