@@ -25,15 +25,15 @@ import {
   utf8Length
 } from "./crypto.js";
 import { FiberOfferError } from "./errors.js";
+import { RECURRENCE_REQUEST_SCHEME, recurrenceSigningText, subscriptionIdFromKeyHash } from "./recurrence-proof.js";
 
-export { canonicalize, canonicalStringify, FiberOfferError };
+export { canonicalize, canonicalStringify, FiberOfferError, RECURRENCE_REQUEST_SCHEME };
 export { ckbHash, ckbScriptHash, normalizeCkbScript, parseCkbScript, serializeCkbScript } from "./ckb-script.js";
 
 export const OFFER_PREFIX = "fbroffer1";
 export const OFFER_SCHEME = "fiberoffer-v1";
 export const OFFER_HRP = "fbroffer";
 export const REVOCATION_SCHEME = "fiberoffer-revocation-v1";
-export const RECURRENCE_REQUEST_SCHEME = "fiberoffer-recurrence-v1";
 // The post-quantum signature algorithm of a hybrid offer key (specification
 // 2.9). Each signature it makes names what it signs in its FIPS 204 context
 // string: the scheme of the object signed.
@@ -701,7 +701,7 @@ function assertRecurrenceTerms(offer, request) {
 export function subscriptionId(publicKeyPem, pqPublicKey = undefined) {
   const der = ed25519SpkiDer(ed25519PublicKey(publicKeyPem, "subscriber_public_key"));
   const input = pqPublicKey === undefined ? der : concatBytes(der, pqPublicKeyBytes(pqPublicKey, "subscriber_pq_public_key"));
-  return `sub_${hex(sha256Bytes(input)).slice(0, 40)}`;
+  return subscriptionIdFromKeyHash(hex(sha256Bytes(input)));
 }
 
 // Adds the subscription proof to a cycle request: `approval_id`,
@@ -808,20 +808,10 @@ export function verifyRecurrenceRequest(offer, request) {
   }
 }
 
-// Everything the subscriber commits to for one cycle. Binding the offer ID
-// means a signature cannot be replayed against another offer.
+// The bytes a subscriber signs for one cycle. Their form is in
+// recurrence-proof.js, which has no cryptography in it.
 function recurrenceSigningPayload(offer, fields) {
-  return utf8Bytes(
-    canonicalStringify({
-      scheme: RECURRENCE_REQUEST_SCHEME,
-      offer_id: offer.offer_id,
-      approval_id: fields.approval_id,
-      recurrence_cycle: fields.recurrence_cycle,
-      amount: fields.amount,
-      asset: fields.asset,
-      scheduled_for: fields.scheduled_for
-    })
-  );
+  return utf8Bytes(recurrenceSigningText(offer.offer_id, fields));
 }
 
 // The 32 bytes of an Ed25519 public key given as PEM. The signature scheme is

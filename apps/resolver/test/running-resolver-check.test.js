@@ -3,6 +3,9 @@
 // change which breaks the script shows up here and not first in the image job.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
@@ -43,6 +46,8 @@ test("the running-resolver check passes against a resolver without a key", async
     assert.equal(result.store, "memory");
     assert.equal(result.api_key_enforced, false);
     assert.match(result.offer_id, /^0x[0-9a-f]{64}$/);
+    // The page's two scripts, and the three protocol files its module imports.
+    assert.equal(result.page_scripts, 5);
 
     // It leaves the offer it made revoked.
     const offer = await (await fetch(`${url}/offers/${result.offer_id}`)).json();
@@ -80,4 +85,21 @@ test("the running-resolver check fails, and says why, when it cannot do its work
   const nothingThere = await check("http://127.0.0.1:9", {});
   assert.equal(nothingThere.code, 1);
   assert.match(nothingThere.stderr, /was not healthy within 2s/);
+});
+
+test("the running-resolver check fails when the page imports a file that is not served", async () => {
+  // A page whose module imports a file the resolver does not have: the page
+  // itself answers, and a browser would then fail to load the module.
+  const staticRoot = await mkdtemp(join(tmpdir(), "fiber-offers-page-"));
+  try {
+    await writeFile(join(staticRoot, "index.html"), '<script type="module" src="/subscription.js"></script>\n');
+    await writeFile(join(staticRoot, "subscription.js"), 'import { missing } from "./not-served.js";\nexport { missing };\n');
+    await withResolver({ staticRoot }, async (url) => {
+      const { code, stderr } = await check(url);
+      assert.equal(code, 1);
+      assert.match(stderr, /\/not-served\.js answered 404/);
+    });
+  } finally {
+    await rm(staticRoot, { recursive: true, force: true });
+  }
 });
