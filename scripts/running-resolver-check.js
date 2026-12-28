@@ -101,6 +101,9 @@ try {
   assert.equal(revoked.revoked, true);
   await refused(() => wallet.requestInvoice(offer.offer_id, { amount: "1200", asset: ckb }), 410, "an invoice for a revoked offer");
 
+  // The console page's scripts are all there, with the files they import.
+  const pageScripts = await loadPageScripts();
+
   console.log(
     JSON.stringify({
       ok: true,
@@ -111,6 +114,7 @@ try {
       fiber_address: `${username}@${host}`,
       resolution_id: first.resolution_id,
       invoices: 2,
+      page_scripts: pageScripts,
       api_key_enforced: Boolean(apiKey)
     })
   );
@@ -136,6 +140,39 @@ async function waitUntilHealthy(seconds) {
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
   }
+}
+
+// Fetches the console page's scripts as a browser does: each script the page
+// names and, for a module, every file it imports, each one a URL relative to
+// the module that names it. A file that is missing, or not served as
+// JavaScript, would leave the page without it. Returns how many were loaded.
+async function loadPageScripts() {
+  const page = await fetch(`${resolverUrl}/`);
+  assert.equal(page.status, 200, `the console page answered ${page.status}`);
+  const pending = [];
+  for (const [, attributes] of (await page.text()).matchAll(/<script\b([^>]*)>/g)) {
+    const src = /\bsrc="([^"]+)"/.exec(attributes)?.[1];
+    assert.ok(src, "the console page has a script with no src, which its content policy blocks");
+    pending.push({ url: new URL(src, `${resolverUrl}/`).href, module: /\btype="module"/.test(attributes) });
+  }
+  assert.ok(pending.length > 0, "the console page names no script");
+
+  const loaded = new Set();
+  while (pending.length > 0) {
+    const { url, module } = pending.pop();
+    if (loaded.has(url)) continue;
+    loaded.add(url);
+    const response = await fetch(url);
+    assert.equal(response.status, 200, `${url} answered ${response.status}`);
+    assert.match(response.headers.get("content-type") ?? "", /^text\/javascript/, `${url} is not served as JavaScript`);
+    if (!module) continue;
+    const source = await response.text();
+    for (const [, specifier] of source.matchAll(/^\s*(?:import|export)\b(?:[^"']*\bfrom)?\s*["']([^"']+)["']/gm)) {
+      assert.match(specifier, /^\.{0,2}\//, `${url} imports ${specifier}, which a browser cannot resolve`);
+      pending.push({ url: new URL(specifier, url).href, module: true });
+    }
+  }
+  return loaded.size;
 }
 
 async function refused(call, status, what) {
