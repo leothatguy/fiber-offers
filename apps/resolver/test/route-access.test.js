@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { connect } from "node:net";
 import test from "node:test";
 import { createSignedOffer, encodeOffer, generateOfferKeyPair } from "../../../packages/protocol/src/index.js";
 import { MockInvoiceAdapter } from "../src/invoice-adapter.js";
@@ -203,6 +205,65 @@ test("an unknown path or method is not found", async () => {
     assert.equal((await fetch(`${baseUrl}/offers/${sample.offerId}/everything`)).status, 404);
     assert.equal((await fetch(`${baseUrl}/diagnostics`, { method: "POST" })).status, 404);
     assert.equal((await fetch(`${baseUrl}/admin`)).status, 404);
+  });
+});
+
+test("HEAD is answered as GET is, with the same access and headers", async () => {
+  await withResolver({ demoMode: true }, async ({ baseUrl, sample }) => {
+    const reader = await postJson(`${baseUrl}/operator/keys`, { name: "reader", scope: "read" }, { "x-api-key": API_KEY });
+    const callers = {
+      anonymous: {},
+      "read key": { "x-api-key": reader.body.token },
+      "root key": { "x-api-key": API_KEY }
+    };
+    const routes = describeRoutes().filter((route) => route.method === "GET");
+    const pages = ["/", "/docs", "/app.js", "/docs/system-design.png", `/pay/${sample.offerId}`];
+    const paths = [...routes.map((route) => samplePath(route, sample)), ...pages, "/nothing-here"];
+    // What differs between any two answers, or belongs to how one was sent.
+    const varying = ["date", "x-request-id", "transfer-encoding", "content-length", "connection", "keep-alive"];
+
+    const seen = new Set();
+    for (const path of paths) {
+      for (const [caller, headers] of Object.entries(callers)) {
+        const [get, head] = await Promise.all(
+          ["GET", "HEAD"].map(async (method) => {
+            const response = await fetch(`${baseUrl}${path}`, { method, headers });
+            await response.arrayBuffer();
+            const kept = [...response.headers].filter(([name]) => !varying.includes(name));
+            return { status: response.status, headers: Object.fromEntries(kept) };
+          })
+        );
+        assert.deepEqual(head, get, `${path}, ${caller}`);
+        seen.add(head.status);
+      }
+    }
+    // The comparison covered answers, missing keys, low scopes and unknown paths.
+    assert.deepEqual([...seen].sort(), [200, 401, 403, 404]);
+  });
+});
+
+test("the answer to a HEAD ends with its headers", async () => {
+  await withResolver({ demoMode: false }, async ({ baseUrl, sample }) => {
+    // Read from the socket, because fetch() hides a body sent to a HEAD.
+    for (const [path, status] of [["/", 200], ["/health", 200], [`/offers/${sample.offerId}`, 200], ["/offers", 401], ["/nothing-here", 404]]) {
+      const answer = await rawRequest(baseUrl, "HEAD", path);
+      assert.ok(answer.startsWith(`HTTP/1.1 ${status} `), `${path}: ${answer.split("\r\n")[0]}`);
+      assert.equal(answer.indexOf("\r\n\r\n"), answer.length - 4, `${path} sent a body`);
+    }
+  });
+});
+
+test("HEAD does not reach a route that makes changes", async () => {
+  await withResolver({ demoMode: true }, async ({ baseUrl, sample }) => {
+    const readable = new Set(describeRoutes().filter((route) => route.method === "GET").map((route) => samplePath(route, sample)));
+    const paths = describeRoutes().map((route) => samplePath(route, sample)).filter((path) => !readable.has(path));
+    assert.ok(paths.includes(`/offers/${sample.offerId}/disable`));
+    for (const path of paths) {
+      const answer = await fetch(`${baseUrl}${path}`, { method: "HEAD", headers: { "x-api-key": API_KEY } });
+      assert.equal(answer.status, 404, path);
+    }
+    const offer = await fetch(`${baseUrl}/offers/${sample.offerId}`).then((response) => response.json());
+    assert.equal(offer.disabled, false);
   });
 });
 
@@ -524,8 +585,24 @@ async function withResolver(options, callback) {
   }
 }
 
+// A route's path with IDs that exist in place of its parameters.
+function samplePath(route, sample) {
+  return route.path.replace(/:([a-zA-Z_]+)/g, (_match, name) => sample[name]);
+}
+
+// Everything the resolver sends back for one request, byte for byte.
+async function rawRequest(baseUrl, method, path) {
+  const { hostname, port } = new URL(baseUrl);
+  const socket = connect(Number(port), hostname);
+  const chunks = [];
+  socket.on("data", (chunk) => chunks.push(chunk));
+  socket.write(`${method} ${path} HTTP/1.1\r\nHost: ${hostname}:${port}\r\nConnection: close\r\n\r\n`);
+  await once(socket, "close");
+  return Buffer.concat(chunks).toString("latin1");
+}
+
 function call(baseUrl, route, sample, headers = {}) {
-  const path = route.path.replace(/:([a-zA-Z_]+)/g, (_match, name) => sample[name]);
+  const path = samplePath(route, sample);
   const hasBody = route.method !== "GET";
   return fetch(`${baseUrl}${path}`, {
     method: route.method,
