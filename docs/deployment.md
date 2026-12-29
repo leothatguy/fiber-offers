@@ -464,8 +464,9 @@ returns `503` when one of them is down (in live mode, when FNN cannot be
 reached). Anonymous callers get `ok`, `service` and `invoice_mode` only; with
 a key or session the response also names the failing dependency and the node.
 One probe answers health checks for five seconds, so they cannot be used to
-load the node. `GET /diagnostics` (the `read` scope) has the detailed peer and
-channel report.
+load the node. An uptime monitor may ask with `HEAD` instead: the status is the
+same, without the body. `GET /diagnostics` (the `read` scope) has the detailed
+peer and channel report.
 
 Scale API or worker processes independently:
 
