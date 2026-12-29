@@ -201,7 +201,13 @@ async function withDatabases(callback) {
     for (const name of Object.values(names)) await admin.query(`CREATE DATABASE ${name}`);
     await callback({ source: databaseUrl(names.source), target: databaseUrl(names.target), work });
   } finally {
-    for (const name of Object.values(names)) await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+    // A plain drop waits for connections that are still closing. FORCE cuts them
+    // off, which fails the test, so it is kept for one that left some open.
+    for (const name of Object.values(names)) {
+      await admin
+        .query(`DROP DATABASE IF EXISTS ${name}`)
+        .catch(() => admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`));
+    }
     await admin.end();
     await rm(work, { recursive: true, force: true });
   }
