@@ -8,6 +8,7 @@ import { createSignedOffer, encodeOffer, generateOfferKeyPair } from "../../../p
 import { PostgresOfferStore } from "../src/postgres-store.js";
 import { SecretCipher } from "../src/secret-cipher.js";
 import { JsonOfferStore } from "../src/store.js";
+import { isolatedPostgresStore } from "./helpers/isolated-postgres.js";
 
 const OLD_KEY = "old-encryption-key-for-tests-0123456789";
 const NEW_KEY = "new-encryption-key-for-tests-9876543210";
@@ -123,12 +124,12 @@ test("the JSON store re-encrypts every secret under a new key", async () => {
 });
 
 test("the PostgreSQL store re-encrypts every secret under a new key", { skip: !connectionString }, async () => {
-  const original = new PostgresOfferStore({ connectionString, encryptionKey: OLD_KEY });
-  const rotating = new PostgresOfferStore({ connectionString, encryptionKey: NEW_KEY, previousEncryptionKey: OLD_KEY });
-  const rotated = new PostgresOfferStore({ connectionString, encryptionKey: NEW_KEY });
+  const database = await isolatedPostgresStore(connectionString, { encryptionKey: OLD_KEY });
+  const { store: original, pool } = database;
+  const rotating = new PostgresOfferStore({ pool, encryptionKey: NEW_KEY, previousEncryptionKey: OLD_KEY });
+  const rotated = new PostgresOfferStore({ pool, encryptionKey: NEW_KEY });
   const offer = signedOffer();
   try {
-    await original.pool.query("DELETE FROM fiber_webhooks");
     await original.upsertOffer(offer, encodeOffer(offer));
     const first = await original.addWebhook(offer.offer_id, { url: "https://a.example/hook", events: ["invoice.paid"], secret: "whsec_one" });
     await original.addWebhook(offer.offer_id, { url: "https://b.example/hook", events: ["invoice.paid"], secret: "whsec_two" });
@@ -160,8 +161,7 @@ test("the PostgreSQL store re-encrypts every secret under a new key", { skip: !c
     await assert.rejects(rotating.reencryptSecrets(), { code: "SECRET_DECRYPTION_FAILED" });
     assert.deepEqual((await original.pool.query("SELECT secret FROM fiber_webhooks ORDER BY webhook_id")).rows, untouched);
   } finally {
-    await original.pool.query("DELETE FROM fiber_offers WHERE offer_id=$1", [offer.offer_id]);
-    await Promise.all([original.close(), rotating.close(), rotated.close()]);
+    await database.close();
   }
 });
 
