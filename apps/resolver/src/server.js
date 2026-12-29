@@ -2176,6 +2176,11 @@ async function sendReconciliationCsv(response, store, offerId, origin) {
     "content-disposition": `attachment; filename="fiber-offers-${offerId.slice(2, 10)}.csv"`,
     "cache-control": "no-store"
   });
+  // A HEAD gets no rows, so none are read for it.
+  if (response.req.method === "HEAD") {
+    response.end();
+    return;
+  }
   response.write(`${RECONCILIATION_CSV_COLUMNS.join(",")}\n`);
   let cursor;
   do {
