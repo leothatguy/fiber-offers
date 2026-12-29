@@ -3,28 +3,26 @@ import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { createSignedOffer, encodeOffer, generateOfferKeyPair } from "../../../packages/protocol/src/index.js";
 import { PostgresOfferStore } from "../src/postgres-store.js";
+import { isolatedPostgresStore } from "./helpers/isolated-postgres.js";
 
 const connectionString = process.env.TEST_DATABASE_URL;
 const enabled = Boolean(connectionString);
+let database;
+// Two replicas of one resolver: the same tables, each through its own pool.
 let primary;
 let replica;
 
 before(async () => {
   if (!enabled) return;
-  primary = new PostgresOfferStore({ connectionString, encryptionKey: "test-encryption-key" });
-  replica = new PostgresOfferStore({ connectionString, encryptionKey: "test-encryption-key" });
-  await primary.pool.query(
-    "TRUNCATE fiber_webhook_deliveries, fiber_webhook_events, fiber_webhooks, fiber_resolutions, fiber_addresses, fiber_offers CASCADE"
-  );
+  const encryptionKey = "test-encryption-key";
+  database = await isolatedPostgresStore(connectionString, { encryptionKey });
+  primary = database.store;
+  replica = new PostgresOfferStore({ connectionString: database.connectionString, encryptionKey });
 });
 
 after(async () => {
-  if (primary) {
-    await primary.pool.query(
-      "TRUNCATE fiber_webhook_deliveries, fiber_webhook_events, fiber_webhooks, fiber_resolutions, fiber_addresses, fiber_offers CASCADE"
-    );
-  }
-  await Promise.all([primary?.close(), replica?.close()]);
+  await replica?.close();
+  await database?.close();
 });
 
 test("PostgreSQL store serializes single-use reservations across pools", { skip: !enabled }, async () => {
