@@ -137,17 +137,22 @@ test("each API request is logged once by its route pattern, never by its path", 
     const read = await fetch(`${baseUrl}/offers/${created.body.offer_id}/resolutions/${resolutionId}`);
     await read.arrayBuffer();
     // Left out unless they fail: pages, preflights and health checks.
-    for (const path of ["/", "/health"]) await (await fetch(`${baseUrl}${path}`)).arrayBuffer();
+    for (const path of ["/", "/health"]) {
+      for (const method of ["GET", "HEAD"]) await (await fetch(`${baseUrl}${path}`, { method })).arrayBuffer();
+    }
     await (await fetch(`${baseUrl}/offers`, { method: "OPTIONS" })).arrayBuffer();
+    // A HEAD is logged as one, under the GET route that answers it.
+    await fetch(`${baseUrl}/offers/${created.body.offer_id}`, { method: "HEAD" });
     await (await fetch(`${baseUrl}/no-such-route`)).arrayBuffer();
 
-    const requests = await settledRequestLines(lines, 4);
+    const requests = await settledRequestLines(lines, 5);
     assert.deepEqual(
       requests.map(({ method, route, status }) => `${method} ${route} ${status}`),
       [
         "POST POST /demo/offers 201",
         "POST POST /offers/:offerId/invoice 201",
         "GET GET /offers/:offerId/resolutions/:resolutionId 200",
+        "HEAD GET /offers/:offerId 200",
         "GET unmatched 404"
       ]
     );

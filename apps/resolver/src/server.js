@@ -676,11 +676,14 @@ async function handleRequest(request, response, context) {
   } catch {
     throw httpError(400, "INVALID_HOST", "request host header is invalid");
   }
-  if (request.method === "GET" && (await serveStatic(url.pathname, request, response, context.staticRoot))) {
+  // HEAD asks for what GET would answer, without the body: it takes the same
+  // route, with the same access and rate limit, and Node leaves the body out.
+  const method = request.method === "HEAD" ? "GET" : request.method;
+  if (method === "GET" && (await serveStatic(url.pathname, request, response, context.staticRoot))) {
     return;
   }
 
-  const matched = matchRoute(request.method, url);
+  const matched = matchRoute(method, url);
   // On a resolver that is not in demo mode, a demo route does not exist.
   if (!matched || (matched.route.demo && !context.demoMode)) {
     throw httpError(404, "NOT_FOUND", "route was not found");
@@ -709,7 +712,7 @@ async function handleRequest(request, response, context) {
   }
   await selected.handler(call);
   // Every change an operator makes is logged with the key that made it.
-  if (operator && request.method !== "GET") {
+  if (operator && method !== "GET") {
     logOperatorAction(context, request, operator, `${selected.method} ${selected.path}`, {
       params,
       status: response.statusCode
@@ -2173,6 +2176,11 @@ async function sendReconciliationCsv(response, store, offerId, origin) {
     "content-disposition": `attachment; filename="fiber-offers-${offerId.slice(2, 10)}.csv"`,
     "cache-control": "no-store"
   });
+  // A HEAD gets no rows, so none are read for it.
+  if (response.req.method === "HEAD") {
+    response.end();
+    return;
+  }
   response.write(`${RECONCILIATION_CSV_COLUMNS.join(",")}\n`);
   let cursor;
   do {

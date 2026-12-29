@@ -166,6 +166,9 @@ Read this before upgrading. Each item says who it affects.
   as if the node were briefly down. It now answers `502 FIBER_RPC_UNAUTHORIZED`,
   not retryable, and a node that cannot be reached answers
   `503 RECIPIENT_UNAVAILABLE` on every path, as the specification says.
+- The resolver answered `HEAD` with `404` on every route and page, so an uptime
+  monitor that uses it took a working resolver for a missing one. `HEAD` now
+  gets the status and headers that `GET` gets.
 - A single-use offer could be exhausted by anyone requesting invoices; a
   recurring offer's caps could be spent by anyone.
 - The SDK paid invoices it had not checked against the offer.

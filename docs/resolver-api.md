@@ -28,6 +28,12 @@ characters from `A-Z a-z 0-9 . _ : = + / -`, the resolver uses that ID instead,
 so the proxy's log and the resolver's share it. The Nginx configurations in
 `deploy/` send one.
 
+## HEAD requests
+
+`HEAD` works wherever `GET` does. It needs the same key, counts against the
+same rate limit, and answers with the same status and headers, without the
+body.
+
 ## Registering a hybrid offer
 
 `POST /offers` takes the offer's post-quantum proof beside it when the offer is

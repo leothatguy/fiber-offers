@@ -145,6 +145,29 @@ test("the CSV export has every row, however many pages that takes", async () => 
   });
 });
 
+test("a HEAD of the CSV export reads none of the history", async () => {
+  await withResolver(async ({ store, url }) => {
+    const offer = await registerOffer(store);
+    await addInvoice(store, offer, 0);
+    let reads = 0;
+    const listResolutionsPage = store.listResolutionsPage.bind(store);
+    store.listResolutionsPage = (...args) => {
+      reads += 1;
+      return listResolutionsPage(...args);
+    };
+
+    const exportUrl = `${url}/offers/${offer.offer_id}/reconciliation.csv`;
+    const head = await fetch(exportUrl, { method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.match(head.headers.get("content-type"), /^text\/csv/);
+    assert.match(head.headers.get("content-disposition"), /^attachment; /);
+    assert.equal(reads, 0);
+
+    assert.equal((await (await fetch(exportUrl)).text()).trimEnd().split("\n").length, 2);
+    assert.equal(reads, 1);
+  });
+});
+
 test("the routes a payer uses never read an offer's whole history", async () => {
   await withResolver(async ({ store, url }) => {
     // Any attempt to load every resolution or every event fails the request.
