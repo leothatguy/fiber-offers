@@ -1207,6 +1207,16 @@ token is missing, signed with another key, or lacks the one permission the
 call needs. A token refused outright also shows in `GET /diagnostics`, as a
 node that is unreachable with cause `-32999`.
 
+A node can also refuse a good token because it was too slow to check it. Fiber
+allows a check 10 ms and has no setting for that (seen on `v0.10.1`), so a node
+held up for a moment, as a container at its CPU limit is, answers `-32999
+Unauthorized: Biscuit authorization timed out`. It has not run the call, so the
+resolver, the worker and the SDK send it again, up to three times within
+`FIBER_RPC_TIMEOUT_MS`. The node logs each refusal as `run_limit: Timeout`; a
+few a day do no harm. If the node keeps refusing, an invoice request fails with
+`503 RECIPIENT_UNAVAILABLE` (retryable) and `/health` answers `503`: give the
+node more CPU.
+
 `FIBER_RPC_USERNAME` and `FIBER_RPC_PASSWORD` send HTTP Basic credentials
 instead, for a node behind a proxy that checks them. A Fiber node itself does
 not understand them, and they cannot limit which methods are called. When a
