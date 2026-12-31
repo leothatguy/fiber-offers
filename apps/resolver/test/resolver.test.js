@@ -784,6 +784,58 @@ test("reports unhealthy when the live Fiber invoice source is unreachable", asyn
   }, { invoiceAdapter, enforceNodeOwnership: false });
 });
 
+test("a node held up while it checks the resolver's token fails neither a health check nor an invoice", async () => {
+  const timedOut = () => rpcFailure(-32999, "Unauthorized: Biscuit authorization timed out");
+  // How many more times the node will run out of time on each method.
+  const slowChecks = new Map();
+  const invoiceAdapter = new FiberRpcInvoiceAdapter({
+    url: "http://fiber.test",
+    token: "biscuit",
+    nodeInfoTtlMs: 0,
+    fetchImpl: async (_url, init) => {
+      const { method } = JSON.parse(init.body);
+      const left = slowChecks.get(method) ?? 0;
+      if (left > 0) {
+        slowChecks.set(method, left - 1);
+        return timedOut();
+      }
+      if (method === "node_info") return rpcResult({ pubkey: "02" + "e".repeat(64) });
+      if (method === "list_peers") return rpcResult({ peers: [] });
+      if (method === "list_channels") return rpcResult({ channels: [] });
+      return rpcResult({ invoice_address: "fibt1heldup", invoice: { data: { payment_hash: "0x" + "7".repeat(64) } } });
+    }
+  });
+
+  await withServer(async (baseUrl) => {
+    const created = await postJson(`${baseUrl}/demo/offers`, { amount: "1000", post_quantum: false });
+    const invoiceUrl = `${baseUrl}/offers/${created.body.offer_id}/invoice`;
+    const request = { amount: "1000", asset: { asset_type: "ckb", symbol: "CKB" } };
+
+    // One late check on every method the health check and the invoice use.
+    for (const method of ["node_info", "list_peers", "list_channels"]) slowChecks.set(method, 1);
+    const health = await getJson(`${baseUrl}/health`);
+    assert.equal(health.status, 200);
+    assert.equal(health.body.dependencies.invoice_source.ok, true);
+    assert.deepEqual([...slowChecks.values()], [0, 0, 0]);
+
+    slowChecks.set("node_info", 1).set("new_invoice", 1);
+    const invoice = await postJson(invoiceUrl, request);
+    assert.equal(invoice.status, 201);
+    assert.equal(slowChecks.get("new_invoice"), 0);
+
+    // A node that is always late is busy, not refusing the resolver: the payer
+    // is told to try again, and no resolution is left behind.
+    slowChecks.set("new_invoice", Infinity);
+    const busy = await postJson(invoiceUrl, request);
+    assert.equal(busy.status, 503);
+    assert.equal(busy.body.error.code, "RECIPIENT_UNAVAILABLE");
+    assert.equal(busy.body.error.details.retryable, true);
+    assert.equal(busy.body.error.details.cause_code, "-32999");
+    const resolutions = await getJson(`${baseUrl}/offers/${created.body.offer_id}/resolutions`);
+    assert.equal(resolutions.body.resolutions.length, 1);
+  }, { invoiceAdapter });
+});
+
 test("reports unconfigured Fiber topology when payer RPC is missing", async () => {
   await withServer(async (baseUrl) => {
     const topology = await getJson(`${baseUrl}/topology`);
