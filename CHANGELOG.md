@@ -169,6 +169,11 @@ Read this before upgrading. Each item says who it affects.
 - The resolver answered `HEAD` with `404` on every route and page, so an uptime
   monitor that uses it took a working resolver for a missing one. `HEAD` now
   gets the status and headers that `GET` gets.
+- A Fiber node that needed more than its fixed 10 ms to check a token refused a
+  good one, and the resolver reported the node as down or its token as refused.
+  `FiberRpcClient` now sends such a call again, up to three times within its
+  timeout; the node has not run it. If the node stays that busy, the error is
+  `retryable` and the resolver answers `503 RECIPIENT_UNAVAILABLE`.
 - A single-use offer could be exhausted by anyone requesting invoices; a
   recurring offer's caps could be spent by anyone.
 - The SDK paid invoices it had not checked against the offer.

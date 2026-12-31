@@ -1397,6 +1397,97 @@ test("FiberRpcClient classifies failures so callers know whether to retry", asyn
   assert.match(hung.message, /timed out after 20ms/);
 });
 
+// What a Fiber node answers when its own 10 ms limit for checking a token ran
+// out, and when the token itself is refused.
+const TOKEN_CHECK_TIMED_OUT = { code: -32999, message: "Unauthorized: Biscuit authorization timed out" };
+const TOKEN_REFUSED = { code: -32999, message: "Unauthorized" };
+
+// A node that gives these answers in turn, the last one for good: a JSON-RPC
+// error object, "hang", or anything else as the result.
+function answeringNode(...answers) {
+  const requests = [];
+  const fetchImpl = async (_url, init) => {
+    const answer = answers[Math.min(requests.length, answers.length - 1)];
+    requests.push(JSON.parse(init.body));
+    if (answer === "hang") return new Promise(() => {});
+    const body = answer?.code ? { error: answer } : { result: answer };
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, ...body }), { status: 200 });
+  };
+  return { requests, fetchImpl };
+}
+
+test("FiberRpcClient asks again when the node ran out of time checking its token", async () => {
+  const node = answeringNode(TOKEN_CHECK_TIMED_OUT, TOKEN_CHECK_TIMED_OUT, { invoice_address: "fibt1again" });
+  const rpc = new FiberRpcClient({ url: "http://fiber.test", token: "biscuit", fetchImpl: node.fetchImpl });
+
+  // The node refused before running the method, so this holds for one that
+  // changes something too.
+  const result = await rpc.call("new_invoice", [{ amount: "0x1" }]);
+
+  assert.deepEqual(result, { invoice_address: "fibt1again" });
+  assert.deepEqual(
+    node.requests.map(({ method, params }) => [method, params]),
+    Array.from({ length: 3 }, () => ["new_invoice", [{ amount: "0x1" }]])
+  );
+  assert.equal(new Set(node.requests.map(({ id }) => id)).size, 3);
+});
+
+test("FiberRpcClient gives up on a node that keeps running out of time, and says a retry may help", async () => {
+  const node = answeringNode(TOKEN_CHECK_TIMED_OUT);
+  const rpc = new FiberRpcClient({ url: "http://fiber.test", token: "biscuit", fetchImpl: node.fetchImpl });
+
+  await assert.rejects(rpc.call("node_info"), (error) => {
+    assert.deepEqual([error.kind, error.code, error.retryable], ["rpc", -32999, true]);
+    assert.deepEqual(error.details.error, TOKEN_CHECK_TIMED_OUT);
+    return true;
+  });
+  assert.equal(node.requests.length, 4);
+});
+
+test("FiberRpcClient sends a call once when the node refuses the token or the request", async () => {
+  const refusals = [
+    TOKEN_REFUSED,
+    // The other limits of the node's token check depend on the token, not on time.
+    { code: -32999, message: "Unauthorized: Biscuit authorization generated too many facts" },
+    // The same words with another code are not the token check.
+    { code: -32000, message: TOKEN_CHECK_TIMED_OUT.message },
+    { code: -32602, message: "Invalid params" }
+  ];
+  for (const refusal of refusals) {
+    const node = answeringNode(refusal, {});
+    const rpc = new FiberRpcClient({ url: "http://fiber.test", token: "biscuit", fetchImpl: node.fetchImpl });
+    await assert.rejects(rpc.call("new_invoice", [{}]), { kind: "rpc", code: refusal.code, retryable: false });
+    assert.equal(node.requests.length, 1, refusal.message);
+  }
+});
+
+test("FiberRpcClient asks again only within the call's timeout", async () => {
+  // No time left to wait and ask again: the node's refusal is the answer.
+  const short = answeringNode(TOKEN_CHECK_TIMED_OUT, {});
+  const shortCall = new FiberRpcClient({ url: "http://fiber.test", fetchImpl: short.fetchImpl, timeoutMs: 60 }).call("node_info");
+  await assert.rejects(shortCall, { kind: "rpc", code: -32999, retryable: true });
+  assert.equal(short.requests.length, 1);
+
+  // The second attempt gets what the first left of the time, not all of it
+  // again: this call ends after 1000 ms, not 1700.
+  const hung = answeringNode(TOKEN_CHECK_TIMED_OUT, "hang");
+  const slowFetch = async (...request) => {
+    if (hung.requests.length === 0) await new Promise((resolve) => setTimeout(resolve, 600));
+    return hung.fetchImpl(...request);
+  };
+  const started = performance.now();
+  const hungCall = new FiberRpcClient({ url: "http://fiber.test", fetchImpl: slowFetch, timeoutMs: 1000 }).call("node_info");
+  await assert.rejects(hungCall, { kind: "timeout", code: "FIBER_RPC_TIMEOUT", message: /timed out after 1000ms/ });
+  const elapsed = performance.now() - started;
+  assert.equal(hung.requests.length, 2);
+  assert.ok(elapsed < 1500, `the call took ${Math.round(elapsed)} ms`);
+
+  // Zero disables the timeout, for the second attempt as for the first.
+  const patient = answeringNode(TOKEN_CHECK_TIMED_OUT, { ok: true });
+  const patientCall = new FiberRpcClient({ url: "http://fiber.test", fetchImpl: patient.fetchImpl, timeoutMs: 0 }).call("node_info");
+  assert.deepEqual(await patientCall, { ok: true });
+});
+
 test("FiberRpcClient accepts a null JSON-RPC result", async () => {
   const rpc = new FiberRpcClient({
     url: "http://fiber.test",

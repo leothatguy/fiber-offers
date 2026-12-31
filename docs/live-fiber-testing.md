@@ -117,6 +117,7 @@ Observed on Fiber `v0.10.1`, testnet, on 2026-11-22:
 | `open_channel` right after `connect_peer` | Refused until the peers have exchanged Init messages (`… waiting for peer to send Init message`); the fixture script retries |
 | RPC authentication | `fnn-cli` takes `--auth-token`: the node's own RPC auth is a bearer token, not HTTP Basic |
 | A call without a token the node accepts | Refused before the parameters are read: `-32999 Unauthorized`, over HTTP 200 (observed 2026-12-28) |
+| A call whose token the node could not check within 10 ms | Refused before the method runs, though the token is good: `-32999 Unauthorized: Biscuit authorization timed out`, over HTTP 200. Seen on a node at its CPU limit (observed 2026-12-31) |
 
 With a 1,000 CKB channel from the payer node to the merchant node, the same day:
 

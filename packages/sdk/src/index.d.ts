@@ -566,6 +566,11 @@ export class FiberRpcClient {
   fetchImpl: FetchLike;
   timeoutMs: number;
   constructor(options: FiberRpcClientOptions);
+  /**
+   * Calls a method of the node. A call the node refused because its check of
+   * the token timed out was never run, and is sent again up to three times
+   * within `timeoutMs`; every other failure is thrown at once.
+   */
   call<T = unknown>(method: string, params?: unknown[]): Promise<T>;
 }
 

@@ -39,6 +39,8 @@ export function invoiceRequestError(code, message, details = undefined, status =
 
 // A Fiber node with token authentication answers a missing, invalid or
 // insufficient token with this JSON-RPC error, over HTTP 200 (seen on v0.10.1).
+// It uses the same code when it ran out of time checking a token, which says
+// nothing about the token: the RPC client marks that one retryable.
 const FIBER_RPC_UNAUTHORIZED_CODE = -32999;
 
 const unauthorized = {
@@ -78,7 +80,9 @@ export function classifyInvoiceFailure(error) {
         cause_code: causeCode
       };
     case "rpc":
-      if (error.code === FIBER_RPC_UNAUTHORIZED_CODE) return { ...unauthorized, cause_code: causeCode };
+      if (error.code === FIBER_RPC_UNAUTHORIZED_CODE) {
+        return { ...(error.retryable ? unavailable : unauthorized), cause_code: causeCode };
+      }
       return {
         status: 502,
         code: "FIBER_INVOICE_REJECTED",
