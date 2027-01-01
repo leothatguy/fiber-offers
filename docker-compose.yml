@@ -180,7 +180,7 @@ services:
 
   gateway:
     logging: *logging
-    image: nginx:1.30-alpine
+    image: nginx:1.31-alpine
     ports:
       - "8787:8080"
     volumes:
